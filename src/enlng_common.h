@@ -173,6 +173,7 @@ typedef struct {
   double float_val;
   int line;
   int col;
+  bool from_at;
 } Token;
 
 /* --- AST Node Types --- */

@@ -1,0 +1,107 @@
+type enlng
+
+# Regression parity tests for:
+# - Bug A: float literal precision in --native (%.17g + .0)
+# - Bug B: fail f"..." and fail ("..." + ...) without breaking user fail/@fail
+# - Bug C: x is not a <Class> / x is not an <Class> / x is not <Class>
+# - Bug D: check that (<expr>) is ... while preserving check(cond, msg)
+
+function add2 with a, b:
+    give a plus b
+
+# --- Bug A: float literals ---
+remember tiny as 0.000000001
+remember pi_exact as 3.141592653589793
+remember whole_f as 1.0
+remember zero_f as 0.0
+check that tiny > 0.0
+check that tiny < 0.000000002
+check that pi_exact > 3.14159265358979
+check that pi_exact < 3.14159265358980
+check that whole_f is 1.0
+check that zero_f is 0.0
+show "float=" (pi_exact > 3.14159265358979) "tiny=" (tiny > 0.0)
+
+# --- Bug B: fail f"..." and fail (expr) ---
+function fail_fstr with k:
+    fail f"bad key={k} sum={add2(1, 2)}"
+
+function fail_empty_fstr:
+    fail f""
+
+function fail_paren with msg:
+    fail ("prefix: " + msg)
+
+try:
+    fail_fstr("x")
+on error as e1:
+    show "e1=" e1
+
+try:
+    fail_empty_fstr()
+on error as e2:
+    show "e2=" e2
+
+try:
+    fail_paren("boom")
+on error as e3:
+    show "e3=" e3
+
+# User function and @fail must still work
+function @fail with v:
+    give v plus 10
+
+show "at_fail=" @fail(5)
+
+# --- Bug C: x is not a/an <Class> ---
+class Animal:
+    remember name as "anon"
+
+class Dog extends Animal:
+    remember breed as "mutt"
+
+class Cat extends Animal:
+    remember indoor as true
+
+remember rex as new Dog with name as "Rex"
+remember kitty as new Cat with name as "Kitty"
+remember num as 42
+
+check that rex is a Dog
+check that rex is an Animal
+check that rex is not a Cat
+check that rex is not Cat
+check that kitty is not a Dog
+check that kitty is an Animal
+check that num is not a Dog
+check that num is not an Animal
+check that null is not a Dog
+
+remember a as 7
+remember y as 9
+remember x as 7
+show "cls=" (rex is not a Cat) (kitty is not a Dog) (num is not a Dog) (x is not a) (x is a)
+show "neq_var=" (x is not y)
+
+# --- Bug D: check that (<expr>) is ... & check(cond, msg) ---
+remember p as 4
+remember q as 6
+check that (p plus q) is 10
+check that (add2(p, q)) is 10
+check that (p plus q is 10)
+check that (p < q) and (q > 0)
+check that f"{p}+{q}" is "4+6"
+check that [1, 2] is [1, 2]
+check(1 is 1, "fine")
+
+try:
+    check(1 is 2, "one is not two")
+on error as ce1:
+    show "ce1=" ce1
+
+try:
+    check that (p plus q) is 99
+on error as ce2:
+    show "ce2=" ce2
+
+show "parser_edge_fixes ok"

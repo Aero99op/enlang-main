@@ -99,6 +99,48 @@ static void skip_ignorable(Parser *p) {
   }
 }
 
+static bool paren_call_info(Parser *p, int lparen_off, int *out_close_off,
+                            bool *out_empty, bool *out_has_top_comma) {
+  if (peek(p, lparen_off)->type != ENLNG_TOKEN_LPAREN)
+    return false;
+  int k = lparen_off + 1;
+  int depth = 1;
+  *out_empty = (peek(p, k)->type == ENLNG_TOKEN_RPAREN);
+  *out_has_top_comma = false;
+  while (peek(p, k)->type != ENLNG_TOKEN_EOF) {
+    EnlngTokenType tt = peek(p, k)->type;
+    if (tt == ENLNG_TOKEN_LPAREN || tt == ENLNG_TOKEN_LBRACKET ||
+        tt == ENLNG_TOKEN_LBRACE) {
+      depth++;
+    } else if (tt == ENLNG_TOKEN_RPAREN || tt == ENLNG_TOKEN_RBRACKET ||
+               tt == ENLNG_TOKEN_RBRACE) {
+      depth--;
+      if (depth == 0) {
+        if (tt != ENLNG_TOKEN_RPAREN)
+          return false;
+        *out_close_off = k;
+        return true;
+      }
+    } else if (tt == ENLNG_TOKEN_COMMA && depth == 1) {
+      *out_has_top_comma = true;
+    }
+    k++;
+  }
+  return false;
+}
+
+static bool is_fstring_lparen(Parser *p, int lparen_off) {
+  Token *lp = peek(p, lparen_off);
+  Token *empty_str = peek(p, lparen_off + 1);
+  Token *after_str = peek(p, lparen_off + 2);
+  return lp->type == ENLNG_TOKEN_LPAREN &&
+         empty_str->type == ENLNG_TOKEN_STRING_LITERAL &&
+         empty_str->text && empty_str->text[0] == '\0' &&
+         lp->line == empty_str->line && lp->col == empty_str->col &&
+         (after_str->type == ENLNG_TOKEN_ADD ||
+          after_str->type == ENLNG_TOKEN_RPAREN);
+}
+
 static bool has_token_on_line(Parser *p, EnlngTokenType type) {
   int i = 0;
   while (true) {
@@ -1795,20 +1837,23 @@ static ASTNode *parse_comparison(Parser *p) {
         continue;
       }
     }
-    /* "x is a Dog": the article a / an is skipped when a word follows it */
-    if (op->type == ENLNG_TOKEN_EQ &&
+    /* "x is a Dog" / "x is not a Dog": skip a / an when a known class follows */
+    if ((op->type == ENLNG_TOKEN_EQ || negated) &&
         (oop_is_ident(peek(p, 0), "a") || oop_is_ident(peek(p, 0), "an")) &&
-        peek(p, 1)->type == ENLNG_TOKEN_IDENTIFIER)
+        peek(p, 1)->type == ENLNG_TOKEN_IDENTIFIER &&
+        oop_find_class(peek(p, 1)->text) >= 0)
       advance(p);
     ASTNode *right = parse_additive(p);
-    if (op->type == ENLNG_TOKEN_EQ && right && right->type == AST_EXPR_VARIABLE &&
+    if ((op->type == ENLNG_TOKEN_EQ || negated) && right &&
+        right->type == AST_EXPR_VARIABLE &&
         oop_find_class(right->as.variable.name) >= 0) {
       char fname[300];
       oop_note_is(right->as.variable.name, op->line);
       snprintf(fname, sizeof(fname), "oop_is_%s", right->as.variable.name);
       ASTNode **cargs = (ASTNode **)malloc(sizeof(ASTNode *));
       cargs[0] = left;
-      left = oop_call_node(fname, cargs, 1, op->line);
+      ASTNode *is_cls = oop_call_node(fname, cargs, 1, op->line);
+      left = negated ? not_node(is_cls, op->line) : is_cls;
       continue;
     }
     ASTNode *n = ast_new(AST_EXPR_BINARY, op->line);
@@ -3023,38 +3068,66 @@ static ASTNode *parse_statement(Parser *p) {
   }
 
   /* check that total is 10 -- stops with a message when it does not hold */
-  if (tok_is(t, "check") && peek(p, 1)->type != ENLNG_TOKEN_LPAREN &&
-      peek(p, 1)->type != ENLNG_TOKEN_ASSIGN && peek(p, 1)->type != ENLNG_TOKEN_AS &&
-      peek(p, 1)->type != ENLNG_TOKEN_NEWLINE) {
-    advance(p);
-    ASTNode *cond = parse_expression(p);
-    ASTNode *w = ast_new(AST_WHEN, t->line);
-    ASTNode *f = ast_new(AST_FAIL, t->line);
-    if (cond && cond->type == AST_EXPR_BINARY && cond->as.binary_expr.op == ENLNG_TOKEN_EQ) {
-      /* keep both sides, so the message can say what came out */
-      char *l = hidden_name("check_got");
-      char *r = hidden_name("check_want");
-      ASTNode *first = decl_node(l, cond->as.binary_expr.left, false, t->line);
-      oop_queue_extra(decl_node(r, cond->as.binary_expr.right, false, t->line));
-      w->as.when_stmt.condition =
-          not_node(binary_node(ENLNG_TOKEN_EQ, var_node(l, t->line), var_node(r, t->line), t->line), t->line);
-      ASTNode *msg = binary_node(ENLNG_TOKEN_ADD, str_node("Expected ", t->line),
-                                 call1("to_text", var_node(r, t->line), t->line), t->line);
-      msg = binary_node(ENLNG_TOKEN_ADD, msg, str_node(" but got ", t->line), t->line);
-      msg = binary_node(ENLNG_TOKEN_ADD, msg, call1("to_text", var_node(l, t->line), t->line), t->line);
-      f->as.fail_stmt.message = msg;
+  if (tok_is(t, "check") && !t->from_at) {
+    Token *n1 = peek(p, 1);
+    bool is_check_stmt = false;
+    if (n1->type == ENLNG_TOKEN_LPAREN) {
+      int close_off = 0;
+      bool empty = false, has_comma = false;
+      if (paren_call_info(p, 1, &close_off, &empty, &has_comma) &&
+          !empty && !has_comma) {
+        EnlngTokenType after = peek(p, close_off + 1)->type;
+        if ((after != ENLNG_TOKEN_NEWLINE && after != ENLNG_TOKEN_DEDENT &&
+             after != ENLNG_TOKEN_EOF) ||
+            n1->col > t->col + 5) {
+          is_check_stmt = true;
+        }
+      }
+    } else if (n1->type != ENLNG_TOKEN_ASSIGN &&
+               n1->type != ENLNG_TOKEN_INC_BY &&
+               n1->type != ENLNG_TOKEN_DEC_BY &&
+               n1->type != ENLNG_TOKEN_AS &&
+               !(n1->type == ENLNG_TOKEN_LBRACKET && n1->col == t->col + 5) &&
+               !(n1->type == ENLNG_TOKEN_DOT && n1->col == t->col + 5) &&
+               n1->type != ENLNG_TOKEN_OF &&
+               n1->type != ENLNG_TOKEN_AT &&
+               n1->type != ENLNG_TOKEN_WITH &&
+               n1->type != ENLNG_TOKEN_NEWLINE &&
+               n1->type != ENLNG_TOKEN_DEDENT &&
+               n1->type != ENLNG_TOKEN_EOF) {
+      is_check_stmt = true;
+    }
+    if (is_check_stmt) {
+      advance(p);
+      ASTNode *cond = parse_expression(p);
+      ASTNode *w = ast_new(AST_WHEN, t->line);
+      ASTNode *f = ast_new(AST_FAIL, t->line);
+      if (cond && cond->type == AST_EXPR_BINARY && cond->as.binary_expr.op == ENLNG_TOKEN_EQ) {
+        /* keep both sides, so the message can say what came out */
+        char *l = hidden_name("check_got");
+        char *r = hidden_name("check_want");
+        ASTNode *first = decl_node(l, cond->as.binary_expr.left, false, t->line);
+        oop_queue_extra(decl_node(r, cond->as.binary_expr.right, false, t->line));
+        w->as.when_stmt.condition =
+            not_node(binary_node(ENLNG_TOKEN_EQ, var_node(l, t->line), var_node(r, t->line), t->line), t->line);
+        ASTNode *msg = binary_node(ENLNG_TOKEN_ADD, str_node("Expected ", t->line),
+                                   call1("to_text", var_node(r, t->line), t->line), t->line);
+        msg = binary_node(ENLNG_TOKEN_ADD, msg, str_node(" but got ", t->line), t->line);
+        msg = binary_node(ENLNG_TOKEN_ADD, msg, call1("to_text", var_node(l, t->line), t->line), t->line);
+        f->as.fail_stmt.message = msg;
+        w->as.when_stmt.then_body = (ASTNode **)malloc(sizeof(ASTNode *));
+        w->as.when_stmt.then_body[0] = f;
+        w->as.when_stmt.then_count = 1;
+        oop_queue_extra(w);
+        return first;
+      }
+      w->as.when_stmt.condition = not_node(cond, t->line);
+      f->as.fail_stmt.message = str_node("This check did not hold.", t->line);
       w->as.when_stmt.then_body = (ASTNode **)malloc(sizeof(ASTNode *));
       w->as.when_stmt.then_body[0] = f;
       w->as.when_stmt.then_count = 1;
-      oop_queue_extra(w);
-      return first;
+      return w;
     }
-    w->as.when_stmt.condition = not_node(cond, t->line);
-    f->as.fail_stmt.message = str_node("This check did not hold.", t->line);
-    w->as.when_stmt.then_body = (ASTNode **)malloc(sizeof(ASTNode *));
-    w->as.when_stmt.then_body[0] = f;
-    w->as.when_stmt.then_count = 1;
-    return w;
   }
 
   /* test "adding works": a named group of checks */
@@ -3287,15 +3360,35 @@ static ASTNode *parse_statement(Parser *p) {
   }
 
   /* fail "message": stop the current try block (or the program) with an error */
-  if (t->type == ENLNG_TOKEN_IDENTIFIER && t->text &&
-      strcmp(t->text, "fail") == 0 &&
-      (peek(p, 1)->type == ENLNG_TOKEN_STRING_LITERAL ||
-       peek(p, 1)->type == ENLNG_TOKEN_IDENTIFIER ||
-       peek(p, 1)->type == ENLNG_TOKEN_INT_LITERAL)) {
-    advance(p); /* fail */
-    ASTNode *n = ast_new(AST_FAIL, t->line);
-    n->as.fail_stmt.message = parse_expression(p);
-    return n;
+  if (t->type == ENLNG_TOKEN_IDENTIFIER && !t->from_at && t->text &&
+      strcmp(t->text, "fail") == 0) {
+    Token *n1 = peek(p, 1);
+    bool is_fail_stmt = false;
+    if (n1->type == ENLNG_TOKEN_STRING_LITERAL ||
+        n1->type == ENLNG_TOKEN_IDENTIFIER ||
+        n1->type == ENLNG_TOKEN_INT_LITERAL ||
+        n1->type == ENLNG_TOKEN_FLOAT_LITERAL ||
+        n1->type == ENLNG_TOKEN_BOOL_LITERAL ||
+        n1->type == ENLNG_TOKEN_NULL) {
+      is_fail_stmt = true;
+    } else if (n1->type == ENLNG_TOKEN_LPAREN) {
+      if (is_fstring_lparen(p, 1)) {
+        is_fail_stmt = true;
+      } else {
+        int close_off = 0;
+        bool empty = false, has_comma = false;
+        if (paren_call_info(p, 1, &close_off, &empty, &has_comma) &&
+            !empty && !has_comma && n1->col > t->col + 4) {
+          is_fail_stmt = true;
+        }
+      }
+    }
+    if (is_fail_stmt) {
+      advance(p); /* fail */
+      ASTNode *n = ast_new(AST_FAIL, t->line);
+      n->as.fail_stmt.message = parse_expression(p);
+      return n;
+    }
   }
 
   /* when the color is:

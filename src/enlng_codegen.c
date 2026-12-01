@@ -7,6 +7,7 @@
 
 #include "enlng_codegen.h"
 #include "enlangg_version.h"
+#include <math.h>
 #include <stdarg.h>
 
 void codegen_init(CodeGen *cg) {
@@ -338,9 +339,27 @@ static void generate_expression(CodeGen *cg, ASTNode *n) {
     emit(cg, "enlng_make_int(%lldLL)", (long long)n->as.literal.int_val);
     break;
 
-  case AST_EXPR_LITERAL_FLOAT:
-    emit(cg, "enlng_make_float(%f)", n->as.literal.float_val);
+  case AST_EXPR_LITERAL_FLOAT: {
+    double fv = n->as.literal.float_val;
+    if (isnan(fv)) {
+      emit(cg, "enlng_make_float(0.0 / 0.0)");
+    } else if (isinf(fv)) {
+      emit(cg, "enlng_make_float(%s)", fv < 0 ? "(-1.0 / 0.0)" : "(1.0 / 0.0)");
+    } else {
+      char fbuf[64];
+      snprintf(fbuf, sizeof(fbuf), "%.17g", fv);
+      if (!strchr(fbuf, '.') && !strchr(fbuf, 'e') && !strchr(fbuf, 'E')) {
+        size_t fl = strlen(fbuf);
+        if (fl + 2 < sizeof(fbuf)) {
+          fbuf[fl] = '.';
+          fbuf[fl + 1] = '0';
+          fbuf[fl + 2] = '\0';
+        }
+      }
+      emit(cg, "enlng_make_float(%s)", fbuf);
+    }
     break;
+  }
 
   case AST_EXPR_LITERAL_BOOL:
     emit(cg, "enlng_make_bool(%s)", n->as.literal.bool_val ? "true" : "false");

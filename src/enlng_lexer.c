@@ -56,6 +56,7 @@ static void add_token(Lexer *lexer, EnlngTokenType type, const char *text,
   t->float_val = 0.0;
   t->line = line;
   t->col = col;
+  t->from_at = false;
 }
 
 static char peek(Lexer *lexer, int offset) {
@@ -241,6 +242,7 @@ static void lex_fstring(Lexer *lexer, char quote, int line, int col) {
       add_token(lexer, st->type, st->text, line, col);
       lexer->tokens[lexer->token_count - 1].int_val = st->int_val;
       lexer->tokens[lexer->token_count - 1].float_val = st->float_val;
+      lexer->tokens[lexer->token_count - 1].from_at = st->from_at;
     }
     add_token(lexer, ENLNG_TOKEN_RPAREN, ")", line, col);
     lexer_free(&sub);
@@ -1024,6 +1026,7 @@ bool lexer_tokenize(Lexer *lexer) {
       }
       id_buf[id_len] = '\0';
       add_token(lexer, ENLNG_TOKEN_IDENTIFIER, id_buf, start_line, start_col);
+      lexer->tokens[lexer->token_count - 1].from_at = true;
       continue;
     }
 
