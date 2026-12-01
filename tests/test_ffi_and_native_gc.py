@@ -74,15 +74,20 @@ def run_and_measure_peak_mb(cmd, cwd, env=None, timeout=120):
             peak_mb,
         )
     else:
-        import resource
-        p = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
-                           capture_output=True, env=env, timeout=timeout)
-        ru = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-        peak_mb = (ru / (1024.0 * 1024.0)) if sys.platform == "darwin" else (ru / 1024.0)
+        with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+            p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
+                                 stdout=out_f, stderr=err_f, env=env)
+            _, status, ru = os.wait4(p.pid, 0)
+            p.returncode = os.waitstatus_to_exitcode(status)
+            out_f.seek(0)
+            err_f.seek(0)
+            out_b = out_f.read()
+            err_b = err_f.read()
+        peak_mb = (ru.ru_maxrss / (1024.0 * 1024.0)) if sys.platform == "darwin" else (ru.ru_maxrss / 1024.0)
         return (
             p.returncode,
-            p.stdout.decode("utf-8", "replace").replace("\r\n", "\n"),
-            p.stderr.decode("utf-8", "replace").replace("\r\n", "\n"),
+            out_b.decode("utf-8", "replace").replace("\r\n", "\n"),
+            err_b.decode("utf-8", "replace").replace("\r\n", "\n"),
             peak_mb,
         )
 
@@ -144,7 +149,7 @@ def test_temp_c_library(exe, work):
     with open(c_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(C_LIB_SOURCE)
 
-    cmd = ["gcc", "-O2", "-shared"]
+    cmd = ["gcc", "-O2", "-dynamiclib" if sys.platform == "darwin" else "-shared"]
     if os.name != "nt":
         cmd.append("-fPIC")
     cmd += [c_path, "-o", dll_path]
