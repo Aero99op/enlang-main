@@ -28,7 +28,7 @@ if defined CC64 (
   gcc -O2 -s -I. -Isrc -Ienlngdb/c -Ienlng/c enlangg.c enlngdb/c/enlngdb.c enlngdb/c/enlngdb_parser.c enlng/c/enlng_emitter.c -lm -o %STAGE%\bin\enlangg.exe || goto :fail
   gcc -O2 -s -I. -Isrc -Ienlngdb/c enlngdb/c/main.c enlngdb/c/enlngdb.c enlngdb/c/enlngdb_parser.c -lm -o %STAGE%\bin\enlngdb.exe || goto :fail
 )
-gcc -O2 -s -I. -Isrc enlng.c -lm -o %STAGE%\bin\enlng.exe || goto :fail
+gcc -O3 -s -I. -Isrc enlng.c -lm -o %STAGE%\bin\enlng.exe || goto :fail
 gcc -O2 -s -I. -Isrc -Ienlngf/c enlngf.c -lm -lws2_32 -lgdi32 -luser32 -lshell32 -lcomdlg32 -ladvapi32 -o %STAGE%\bin\enlngf.exe || goto :fail
 gcc -O2 -s -I. -Isrc -Ienlngd/c enlngd.c -lm -lws2_32 -lgdi32 -luser32 -lshell32 -lcomdlg32 -ladvapi32 -o %STAGE%\bin\enlngd.exe || goto :fail
 gcc -O2 -s -I. -Isrc -Ienlngs/c enlngs.c -lm -lws2_32 -lgdi32 -luser32 -lshell32 -lcomdlg32 -ladvapi32 -o %STAGE%\bin\enlngs.exe || goto :fail
