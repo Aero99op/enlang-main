@@ -10,6 +10,9 @@ DESTDIR ?=
 CC      ?= cc
 CFLAGS  ?= -O2
 LDFLAGS ?= -lm -pthread
+ifeq ($(shell uname -s),Linux)
+LDFLAGS += -ldl
+endif
 
 BUILD_DIR := build
 BIN_OUT   := $(BUILD_DIR)/bin

@@ -1,0 +1,73 @@
+type enlng
+
+function cos with x from "libm":
+    check that x is a decimal
+    give a decimal
+
+function pow with base, exp from "libm":
+    check that base is a decimal
+    check that exp is a decimal
+    give a decimal
+
+function fabs with x from "libm":
+    check that x is a decimal
+    give a decimal
+
+function strcmp with a, b from "libc":
+    check that a is a text
+    check that b is a text
+    give a small number
+
+function abs with x from "libc":
+    check that x is a small number
+    give a small number
+
+function c_fabs with x from "libm" as "fabs":
+    check that x is a decimal
+    give a decimal
+
+function c_abs with x from "libc" as "abs":
+    check that x is a small number
+    give a small number
+
+show cos(0.0)
+show pow(2.0, 8.0)
+show fabs(-3.5)
+show c_fabs(-7.25)
+show strcmp("abc", "abc")
+show (strcmp("abc", "abd") is less than 0)
+show (strcmp("abd", "abc") is greater than 0)
+show abs(-123)
+show c_abs(-456)
+
+function apply_one with fn, v:
+    give fn(v)
+
+show apply_one(cos, 0.0)
+show apply_one(c_abs, -77)
+remember abs_fn as abs
+show abs_fn(-99)
+
+function dyn with v:
+    give v
+
+try:
+    show cos(dyn("not-a-number"))
+on error as e1:
+    show "kind-err:" (contains(e1, "needs a number"))
+
+function missing_lib_fn from "enlng_no_such_lib_999":
+    give nothing
+
+try:
+    missing_lib_fn()
+on error as e2:
+    show "lib-err:" (contains(e2, "Could not open C library"))
+
+function missing_sym_fn from "libc" as "enlng_no_such_sym_999":
+    give nothing
+
+try:
+    missing_sym_fn()
+on error as e3:
+    show "sym-err:" (contains(e3, "Could not find C function"))

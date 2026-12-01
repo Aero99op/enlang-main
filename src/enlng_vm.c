@@ -230,6 +230,11 @@ typedef struct {
   int code_len;
   int code_cap;
   int line;
+  bool is_ffi;
+  const char *ffi_lib;
+  const char *ffi_sym;
+  const uint8_t *ffi_arg_types;
+  uint8_t ffi_ret_type;
 } VMFunc;
 
 typedef struct {
@@ -2545,6 +2550,9 @@ static void vm_compile_func(VM *vm, int fn_id, ASTNode *ast_fn) {
       fc_compile_stmt(&fc, s);
     }
     fc_emit(&fc, OP_HALT, 0, 0, 0);
+  } else if (ast_fn && ast_fn->as.func_def.is_ffi) {
+    fc.cur_line = ast_fn->line;
+    fc_emit(&fc, OP_RETURN_NULL, 0, 0, 0);
   } else {
     fc.cur_line = ast_fn->line;
     int pc = ast_fn->as.func_def.param_count;
@@ -2727,6 +2735,11 @@ static void vm_compile_program(VM *vm, ASTNode *prog) {
       f->min_count = s->as.func_def.min_count;
       f->has_defaults = s->as.func_def.has_defaults;
       f->line = s->line;
+      f->is_ffi = s->as.func_def.is_ffi;
+      f->ffi_lib = s->as.func_def.ffi_lib;
+      f->ffi_sym = s->as.func_def.ffi_sym;
+      f->ffi_arg_types = s->as.func_def.ffi_arg_types;
+      f->ffi_ret_type = s->as.func_def.ffi_ret_type;
       fi++;
     }
   }
@@ -2740,7 +2753,8 @@ static void vm_compile_program(VM *vm, ASTNode *prog) {
   }
   for (int i = 1; i < nfn; i++) {
     ASTNode *f = fn_asts[i];
-    prescan_block(vm, f->as.func_def.body, f->as.func_def.body_count, true);
+    if (!f->as.func_def.is_ffi)
+      prescan_block(vm, f->as.func_def.body, f->as.func_def.body_count, true);
   }
 
   /* Compile <main> and all functions */
@@ -3559,6 +3573,14 @@ static void vm_exec(VM *vm, int entry_fp) {
     uint16_t callee_id = code[ip].u.r.b;
     uint16_t arg_base = code[ip].u.r.c;
     VMFunc *callee = &vm->funcs[callee_id];
+    if (__builtin_expect(callee->is_ffi, 0)) {
+      VM_SAVE_IP();
+      regs[dst] = enlng_ffi_call(
+          callee->ffi_lib, callee->ffi_sym, callee->own_count,
+          callee->ffi_arg_types, callee->ffi_ret_type,
+          callee->own_count > 0 ? &regs[arg_base] : NULL);
+      DISPATCH_NEXT();
+    }
     if (__builtin_expect(vm->fp + 1 >= INTERP_MAX_DEPTH, 0)) {
       VM_FAIL_FMT("'%s' called itself too many times (over %d levels deep). Check that it has a way to stop.",
                   callee->name, INTERP_MAX_DEPTH);
@@ -3657,6 +3679,14 @@ static void vm_exec(VM *vm, int entry_fp) {
       else
         VM_FAIL_FMT("'%s' needs %d to %d inputs but was given %d.", h->shown, lo, own, cd->argc);
     }
+    if (__builtin_expect(callee->is_ffi, 0)) {
+      VM_SAVE_IP();
+      regs[code[ip].a] = enlng_ffi_call(
+          callee->ffi_lib, callee->ffi_sym, cd->argc,
+          callee->ffi_arg_types, callee->ffi_ret_type,
+          cd->argc > 0 ? &regs[cd->arg_base] : NULL);
+      DISPATCH_NEXT();
+    }
     if (vm->fp + 1 >= INTERP_MAX_DEPTH) {
       VM_FAIL_FMT("'%s' called itself too many times (over %d levels deep). Check that it has a way to stop.",
                   h->shown, INTERP_MAX_DEPTH);
@@ -3737,6 +3767,14 @@ static void vm_exec(VM *vm, int entry_fp) {
             VM_FAIL_FMT("'%s' needs %d input%s but was given %d.", h->shown, own, own == 1 ? "" : "s", cd->argc);
           else
             VM_FAIL_FMT("'%s' needs %d to %d inputs but was given %d.", h->shown, lo, own, cd->argc);
+        }
+        if (__builtin_expect(callee->is_ffi, 0)) {
+          VM_SAVE_IP();
+          regs[code[ip].a] = enlng_ffi_call(
+              callee->ffi_lib, callee->ffi_sym, cd->argc,
+              callee->ffi_arg_types, callee->ffi_ret_type,
+              cd->argc > 0 ? &regs[cd->arg_base] : NULL);
+          DISPATCH_NEXT();
         }
         if (vm->fp + 1 >= INTERP_MAX_DEPTH)
           VM_FAIL_FMT("'%s' called itself too many times (over %d levels deep). Check that it has a way to stop.",
@@ -4123,6 +4161,11 @@ static EnlngVal vm_call_value(VM *vm, EnlngFunc *h, EnlngVal *args, int argc, in
                  h->shown, lo, own, argc);
     return enlng_make_null();
   }
+  if (callee->is_ffi) {
+    vm->cur_line = line;
+    return enlng_ffi_call(callee->ffi_lib, callee->ffi_sym, argc,
+                          callee->ffi_arg_types, callee->ffi_ret_type, args);
+  }
   if (vm->fp + 1 >= INTERP_MAX_DEPTH) {
     vm_set_err(vm, line,
                "'%s' called itself too many times (over %d levels deep). Check that it has a way to stop.",
@@ -4208,8 +4251,13 @@ static EnlngVal vm_thread_call_hook(EnlngVal f, char *err, size_t errsz, int *fa
   vm_live_add(t);
 
   int saved_eg = enlng_try_stack.eg_depth;
-  enlng_try_stack.eg_depth = 0;
-  EnlngVal r = vm_call_value(t, f.as.fn, NULL, 0, t->cur_line);
+  enlng_try_stack.eg_depth = 1;
+  EnlngVal r = enlng_make_null();
+  if (setjmp(enlng_try_stack.eg_jb[0]) == 0) {
+    r = vm_call_value(t, f.as.fn, NULL, 0, t->cur_line);
+  } else {
+    vm_set_err(t, t->cur_line, "%s", enlng_try_stack.eg_msg);
+  }
   enlng_try_stack.eg_depth = saved_eg;
 
   if (t->failed) {

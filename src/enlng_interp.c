@@ -537,6 +537,12 @@ static EnlngVal irun_func(Interp *it, ASTNode *fn, const char *name,
           name, INTERP_MAX_DEPTH);
     return result;
   }
+  if (fn->as.func_def.is_ffi) {
+    it->line = line;
+    return enlng_ffi_call(fn->as.func_def.ffi_lib, fn->as.func_def.ffi_sym,
+                          nargs, fn->as.func_def.ffi_arg_types,
+                          fn->as.func_def.ffi_ret_type, args);
+  }
   IVar stackv[16];
   IFrame nf = {stackv, 0, 16, 0, false};
   for (int p = 0; p < own; p++)

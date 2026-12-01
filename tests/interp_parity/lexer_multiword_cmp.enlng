@@ -1,0 +1,35 @@
+type enlng
+
+remember a as 10
+remember b as 20
+remember c as 10
+
+show (a is not equal to b)
+show (a is not equal to c)
+show (b is greater than or equal to a)
+show (a is greater than or equal to c)
+show (a is greater than or equal to b)
+show (a is less than or equal to b)
+show (a is less than or equal to c)
+show (b is less than or equal to a)
+
+when a is not equal to b:
+    show "neq ok"
+otherwise:
+    show "neq fail"
+
+when b is greater than or equal to 20:
+    show "gte eq ok"
+
+when a is greater than or equal to 11:
+    show "gte fail"
+otherwise:
+    show "gte lt ok"
+
+when a is less than or equal to 10:
+    show "lte eq ok"
+
+when b is less than or equal to 10:
+    show "lte fail"
+otherwise:
+    show "lte gt ok"

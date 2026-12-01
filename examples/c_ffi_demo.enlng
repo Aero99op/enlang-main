@@ -13,26 +13,27 @@ function pow with base, exp from "libm":
     check that exp is a decimal
     give a decimal
 
-function strlen with s from "libc":
-    check that s is a text
-    give a whole number
+function strcmp with a, b from "libc":
+    check that a is a text
+    check that b is a text
+    give a small number
 
 # Symbol aliasing with `as "<c_symbol>"`
 function c_cosine with angle from "libm" as "cos":
     check that angle is a decimal
     give a decimal
 
-function c_text_bytes with s from "libc" as "strlen":
-    check that s is a text
-    give a whole number
+function c_abs with n from "libc" as "abs":
+    check that n is a small number
+    give a small number
 
 show "cos(0.0)       =" cos(0.0)
 show "c_cosine(0.0)  =" c_cosine(0.0)
 show "pow(2.0, 10.0) =" pow(2.0, 10.0)
 
 remember greeting as "Enlng Native FFI"
-show "strlen(greeting)       =" strlen(greeting)
-show "c_text_bytes(greeting) =" c_text_bytes(greeting)
+show "strcmp(same)   =" strcmp(greeting, "Enlng Native FFI")
+show "c_abs(-42)     =" c_abs(-42)
 
 # Missing symbols or libraries raise catchable runtime errors
 function missing_c_fn from "libc" as "enlng_nonexistent_symbol_demo":

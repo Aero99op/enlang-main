@@ -685,10 +685,12 @@ int main(int argc, char* argv[]) {
 
     snprintf(cmd, sizeof(cmd), "gcc -O2 -std=c99 -D_DEFAULT_SOURCE -D_GNU_SOURCE -I\"%s\" -I\"src\" -I\".\"%s \"%s\" -o \"%s\" -lm%s",
              temp_dir, extra_inc, temp_c, final_exe_target,
-#ifdef _WIN32
+#if defined(_WIN32)
              "");
-#else
+#elif defined(__APPLE__)
              " -pthread");
+#else
+             " -pthread -ldl");
 #endif
     int compile_ret = system(cmd);
 

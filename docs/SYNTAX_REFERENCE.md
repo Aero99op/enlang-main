@@ -110,7 +110,7 @@ show slc([1, 2, 3], 1)   # still calls built-in slc -> [2, 3]
 
 | Connector | Role(s) in the C Parser | Example |
 |---|---|---|
-| `as` | 1. Variable/constant binding<br>2. Default parameter value<br>3. Named argument in calls<br>4. Object field initialization in `new`<br>5. Module alias<br>6. Error variable binding<br>7. C FFI symbol alias<br>8. Optional connector in `arrange` | `remember x as 10`<br>`function greet with name, greeting as "Hi":`<br>`area with width as 3 and height as 4`<br>`new Dog with name as "Rex"`<br>`use "tools.enlng" as tools`<br>`on error as problem:`<br>`function c_len with s from "libc" as "strlen":` |
+| `as` | 1. Variable/constant binding<br>2. Default parameter value<br>3. Named argument in calls<br>4. Object field initialization in `new`<br>5. Module alias<br>6. Error variable binding<br>7. C FFI symbol alias<br>8. Optional connector in `arrange` | `remember x as 10`<br>`function greet with name, greeting as "Hi":`<br>`area with width as 3 and height as 4`<br>`new Dog with name as "Rex"`<br>`use "tools.enlng" as tools`<br>`on error as problem:`<br>`function c_abs with n from "libc" as "abs":` |
 | `from` | 1. Range loop lower bound<br>2. Destructuring source<br>3. Class inheritance<br>4. Superclass method call<br>5. C FFI library source<br>6. Bytes / socket / string ops | `for i from 1 to 10:`<br>`remember x and y from point`<br>`class Dog inherits from Animal:`<br>`call speak from Animal on rex`<br>`function cos with x from "libm":`<br>`read bytes from "a.bin"`, `accept from server`, `trim spaces from s`, `string_remove from s at 0` |
 | `with` (alias `needs`) | 1. Function / method / lambda parameter list<br>2. Function / OOP / `new` call arguments<br>3. Built-in expression / statement connectors | `function add with a, b:`<br>`add with 2, 3` / `tell rex to learn with "sit"`<br>`split raw with "\|"`, `join words with ", "`, `replace "a" with "b" in s`, `swap a with b` |
 | `is a` / `is an` | 1. Runtime & static kind predicate (`number`, `whole number`, `small number`, `decimal`, `text`, `list`, `map`, `function`, `pointer`)<br>2. OOP `instanceof` check | `5 is a whole number`<br>`3 is not a text`<br>`rex is a Dog` |
@@ -603,16 +603,16 @@ function cos with x from "libm":
 Optional C symbol aliasing is supported via `as "<c_symbol>"` after `from "<lib>"`:
 
 ```enlng
-function c_strlen with s from "libc" as "strlen":
-    check that s is a text
-    give a whole number
+function c_abs with n from "libc" as "abs":
+    check that n is a small number
+    give a small number
 ```
 
 Zero-parameter C functions omit `with ...`:
 
 ```enlng
-function c_clock from "libc" as "clock":
-    give a whole number
+function c_rand from "libc" as "rand":
+    give a small number
 ```
 
 ### Rules for FFI Signature Blocks
@@ -634,6 +634,8 @@ function c_clock from "libc" as "clock":
 | `nothing` (or `void`) | `void` | Return value ignored; Enlng function gives `null` |
 
 > Note: When a parameter is declared with `check that x is a decimal`, pass decimal values such as `0.0` or `2.0` (integer literals like `0` are `whole number` and fail `decimal` kind checks; use `number` if you want both integers and decimals accepted).
+>
+> Portability note: `whole number` maps to fixed-width `int64_t` (`long long`) and `small number` maps to fixed-width `int32_t` (C `int` on both 32-bit MinGW and 64-bit Windows/Linux/macOS). Avoid platform-width `size_t` functions (such as `strlen`) unless you match the host toolchain's pointer/size width.
 
 ### Cross-Platform Library Aliases
 
