@@ -57,7 +57,7 @@ enlng build hello.enlng -o hello  # compile with gcc to a standalone native exec
 
 ## Performance & Key Capabilities
 
-- **6/6 Benchmarks Faster Than Python 3.13.5:** Powered by a pure-C99 register bytecode VM (`src/enlng_vm.c`), Copy-on-Write (CoW) capacity-header strings, and open-addressed Small-String-Optimized (SSO) flat maps (`src/enlng_runtime.h`). Measured on Windows with `enlng version 5.7.2` (`gcc -O3`) vs `Python 3.13.5` (best of 3; median of 10 for startup):
+- **6/6 Benchmarks Faster Than Python 3.13.5:** Powered by a pure-C99 register bytecode VM (`src/enlng_vm.c`), Copy-on-Write (CoW) capacity-header strings, and open-addressed Small-String-Optimized (SSO) flat maps (`src/enlng_runtime.h`). Measured on Windows with `enlng version 5.7.3` (`gcc -O3`) vs `Python 3.13.5` (best of 3; median of 10 for startup):
 
   | Workload | Enlng (`enlng run`) | Python 3.13.5 | Speedup |
   |---|---:|---:|---:|

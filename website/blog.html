@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   
-  <link rel="stylesheet" href="style.css?v=5.7.2" />
+  <link rel="stylesheet" href="style.css?v=5.7.3" />
 </head>
 <body>
 
@@ -62,7 +62,7 @@
 
   <!-- Mobile Drawer -->
   <div class="mobile-drawer" id="mobileDrawer">
-    <a href="https://github.com/Aero99op/enlang-main" target="_blank" rel="noopener" style="color: var(--accent-gold);">Star on GitHub ⭐</a>
+    <a href="https://github.com/Aero99op/enlang-main" target="_blank" rel="noopener" style="color: var(--accent-gold);">Star on GitHub â­</a>
     <a href="index.html">Home</a>
     <a href="install.html">Install</a>
     <a href="docs.html">Documentation & Book</a>
@@ -94,6 +94,25 @@
     
     <div style="display: flex; flex-direction: column; gap: 36px;">
       
+      <!-- Release notes 5.7.3 -->
+      <article style="padding: 32px; background: var(--bg-card); border: 1px solid var(--border-card); border-radius: var(--radius-lg);">
+        <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 14px; font-size: 0.8rem; color: var(--text-muted); flex-wrap: wrap;">
+          <span style="color: var(--accent-emerald); font-weight: 700; background: rgba(16, 185, 129, 0.1); padding: 3px 8px; border-radius: 4px;">Release</span>
+          <span>Toolchain 5.7.3</span>
+        </div>
+        <h2 style="font-size: 1.55rem; font-weight: 700; margin-bottom: 14px; color: var(--text-primary); line-height: 1.3;">
+          Native C FFI, exact <code>--native</code> GC, CoW strings + SSO maps, and VS Code LSP v2.0.0
+        </h2>
+        <p style="font-size: 0.94rem; color: var(--text-secondary); line-height: 1.7; margin-bottom: 16px;">
+          Release 5.7.3 makes Enlng faster than Python 3.13.5 across all 6 core benchmarks (up to 8.94x on string concatenation and 3.53x on 50k map operations), adds direct shared C library calls (<code>function ... from "..."</code>), adds an exact shadow-root garbage collector to <code>enlng run --native</code> and <code>enlng build</code>, and wires VS Code Extension <code>v2.0.0</code> to live <code>enlng lsp</code> diagnostics and navigation.
+        </p>
+        <ul style="font-size: 0.94rem; color: var(--text-secondary); line-height: 1.7; margin-bottom: 16px; padding-left: 20px;">
+          <li>Measured on Windows (<code>enlng version 5.7.3</code> vs Python 3.13.5): <code>fib(30)</code> 81.13 ms vs 155.34 ms (1.91x), 2M loop adds 28.34 ms vs 194.55 ms (6.86x), 50k map ops 24.58 ms vs 86.74 ms (3.53x), 50k sort 19.39 ms vs 87.15 ms (4.50x), 70k string concat 14.70 ms vs 131.39 ms (8.94x), startup 12.93 ms vs 86.85 ms (6.72x).</li>
+          <li>Call native C shared libraries cleanly on Windows, Linux, and macOS via <code>function cos with x from "libm":</code> / <code>check that x is a decimal</code> / <code>give a decimal</code> (with optional <code>as "c_symbol"</code> aliasing and catchable <code>try</code> / <code>on error</code> errors).</li>
+          <li>Verified across 178 parity programs (normal and <code>ENLNG_GC_STRESS=1</code>) and a 2M-iteration <code>--native</code> allocation loop staying under 64 MB RSS.</li>
+        </ul>
+      </article>
+
       <!-- Release notes 5.7.2 -->
       <article style="padding: 32px; background: var(--bg-card); border: 1px solid var(--border-card); border-radius: var(--radius-lg);">
         <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 14px; font-size: 0.8rem; color: var(--text-muted); flex-wrap: wrap;">
@@ -322,8 +341,8 @@ enlng build hello.enlng -o hello # standalone executable (needs gcc)</div>
       </div>
 
       <div class="footer-bottom-bar">
-        <span>© 2026 Enlangg Organization & Contributors. Released under the MIT License.</span>
-        <span>Open-source toolchain · MIT License</span>
+        <span>Â© 2026 Enlangg Organization & Contributors. Released under the MIT License.</span>
+        <span>Open-source toolchain Â· MIT License</span>
       </div>
     </div>
   </footer>

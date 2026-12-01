@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
 
 env:
-  TOOLCHAIN_VERSION: "5.7.2"     # must be ENLANGG_VERSION of src/enlangg_version.h: the job 'version' checks it
+  TOOLCHAIN_VERSION: "5.7.3"     # must be ENLANGG_VERSION of src/enlangg_version.h: the job 'version' checks it
 
 jobs:
   version:
@@ -91,6 +91,7 @@ jobs:
           grep -q "Tom" out.txt
           test -f shop.edb
           for t in enlangg enlng enlngdb enlngf enlngd enlngs enlngm; do test -x "$HOME/.enlangg/bin/$t"; done
+          python3 "$GITHUB_WORKSPACE/tests/test_ffi_and_native_gc.py" "$HOME/.enlangg/bin/enlng"
 
   build-linux-x86_64:
     runs-on: ubuntu-22.04
