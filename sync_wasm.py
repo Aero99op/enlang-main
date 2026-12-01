@@ -17,6 +17,7 @@ Usage: python sync_wasm.py [--no-build]
 
 import glob
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,9 +27,10 @@ ROOT_DIR = os.path.abspath(os.path.dirname(__file__))
 SITE = os.path.join(ROOT_DIR, 'website')
 WASM = os.path.join(SITE, 'enlng_engine.wasm')
 
-# Programs that touch the clock, files, the network or the keyboard differ by nature.
+# Programs that touch the clock, files, the network, the keyboard or C libraries differ by nature.
 SKIP_WORDS = ("random_number", "time_now", "sleep(", "ask ", "http", "serve", "read_file", "write ",
               "delete_file", "run_command", "listen", "connect", "read bytes", "list_dir", "make_folder")
+FFI_DECL_RE = re.compile(r'^\s*(?:function|define|action)\b[^\n]*\bfrom\s+"', re.M)
 
 
 def log(msg):
@@ -95,7 +97,7 @@ def verify_parity():
     checked = 0
     for f in sorted(glob.glob(os.path.join(ROOT_DIR, 'tests', 'interp_parity', '*.enlng'))):
         src = open(f, encoding='utf-8').read()
-        if any(w in src for w in SKIP_WORDS):
+        if any(w in src for w in SKIP_WORDS) or FFI_DECL_RE.search(src):
             continue
         work = tempfile.mkdtemp(prefix='enlng-wasm-')
         try:
