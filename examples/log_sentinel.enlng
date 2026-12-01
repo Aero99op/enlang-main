@@ -1,0 +1,279 @@
+type enlng
+
+# ==============================================================================
+# Enlangg Real-World Example: HTTP Access Log Sentinel
+# Demonstrates: Native C FFI (libm sqrt), OOP Classes, Regex Parsing,
+#               List Comprehensions, Try/On Error, JSON Round-Trip, File I/O
+#
+# Usage:
+#   enlng run examples/log_sentinel.enlng
+#   enlng run --native examples/log_sentinel.enlng
+#   enlng run examples/log_sentinel.enlng path/to/access.log [report.json]
+# ==============================================================================
+
+function c_sqrt with x from "libm" as "sqrt":
+    check that x is a decimal
+    give a decimal
+
+function round2 with value:
+    check that value is a number
+    remember scaled as round(value times 100.0)
+    give scaled divided by 100.0
+
+class EndpointStats:
+    remember route as "/"
+    remember hits as 0
+    remember errors as 0
+    remember auth_fails as 0
+    remember total_ms as 0.0
+    remember total_bytes as 0
+    remember latencies as []
+
+    method record with status, latency_ms, body_bytes:
+        check that status is a number
+        check that latency_ms is a number
+        hits of self increases by 1
+        total_ms of self increases by latency_ms
+        total_bytes of self increases by body_bytes
+        when status is at least 500:
+            errors of self increases by 1
+        when status is 401 or status is 403:
+            auth_fails of self increases by 1
+        append(latencies of self, latency_ms)
+
+    method avg_ms:
+        when hits of self is 0:
+            give 0.0
+        give (total_ms of self) divided by (hits of self)
+
+    method error_rate_pct:
+        when hits of self is 0:
+            give 0.0
+        give ((errors of self) times 100.0) divided by (hits of self)
+
+    method p95_ms:
+        remember samples as copy(latencies of self)
+        remember n as count of samples
+        when n is 0:
+            give 0.0
+        sort samples
+        remember idx as to_number(floor((n minus 1) times 0.95))
+        give samples[idx]
+
+    method std_dev_ms:
+        remember n as count of latencies of self
+        when n is at most 1:
+            give 0.0
+        remember mean as ask self to avg_ms
+        remember sq_sum as 0.0
+        for each ms in latencies of self:
+            remember diff as ms minus mean
+            sq_sum increases by (diff times diff)
+        give c_sqrt(sq_sum divided by n)
+
+    method outlier_count:
+        remember n as count of latencies of self
+        when n is at most 1:
+            give 0
+        remember mean as ask self to avg_ms
+        remember sd as ask self to std_dev_ms
+        remember threshold as mean plus (2.0 times sd)
+        remember spikes as every ms in latencies of self where ms is greater than threshold
+        give count of spikes
+
+    method health_grade:
+        remember err_pct as ask self to error_rate_pct
+        remember p95 as ask self to p95_ms
+        when err_pct is at least 15.0:
+            give "CRITICAL"
+        when err_pct is at least 5.0 or p95 is at least 400:
+            give "DEGRADED"
+        when auth_fails of self is at least 4:
+            give "ALERT"
+        give "HEALTHY"
+
+function build_sample_log:
+    remember lines as [
+        "198.51.100.10 GET /api/health 200 4 128",
+        "198.51.100.11 GET /api/health 200 5 128",
+        "198.51.100.12 GET /api/health 200 3 128",
+        "198.51.100.15 GET /api/products 200 24 4096",
+        "198.51.100.16 GET /api/products 200 29 4120",
+        "198.51.100.17 GET /api/products 200 31 3980",
+        "198.51.100.18 GET /api/products 200 26 4096",
+        "198.51.100.19 GET /api/products 304 12 0",
+        "203.0.113.42 POST /api/login 401 42 210",
+        "203.0.113.42 POST /api/login 401 38 210",
+        "203.0.113.42 POST /api/login 401 41 210",
+        "203.0.113.42 POST /api/login 403 39 210",
+        "203.0.113.42 POST /api/login 401 40 210",
+        "198.51.100.20 POST /api/login 200 55 512",
+        "198.51.100.21 POST /api/login 200 49 512",
+        "198.51.100.30 GET /api/search 200 88 8192",
+        "198.51.100.31 GET /api/search 200 94 8450",
+        "198.51.100.32 GET /api/search 200 102 8200",
+        "198.51.100.33 GET /api/search 200 91 8110",
+        "198.51.100.34 GET /api/search 200 97 8300",
+        "198.51.100.35 GET /api/search 200 89 8050",
+        "198.51.100.36 GET /api/search 200 480 9100",
+        "198.51.100.37 GET /api/search 200 540 9250",
+        "198.51.100.40 POST /api/checkout 200 110 1024",
+        "198.51.100.41 POST /api/checkout 200 118 1024",
+        "198.51.100.42 POST /api/checkout 502 620 340",
+        "198.51.100.43 POST /api/checkout 500 590 340",
+        "198.51.100.44 POST /api/checkout 200 115 1024",
+        "CORRUPT_LOG_ENTRY missing fields",
+        "198.51.100.45 POST /api/checkout 503 610 340",
+        "bad-status POST /api/checkout abc 100 340"
+    ]
+    give join(lines, "\n")
+
+function main:
+    remember t0 as time_now()
+    remember cli as arguments()
+    remember demo_mode as count of cli is 0
+
+    remember temp_dir as env("TEMP")
+    when temp_dir is null:
+        temp_dir = env("TMPDIR")
+    when temp_dir is null:
+        temp_dir = "."
+
+    remember log_path as temp_dir + "/enlang_sentinel_sample.log"
+    remember report_path as temp_dir + "/enlang_sentinel_report.json"
+
+    when not demo_mode:
+        log_path = cli[0]
+        when count of cli is at least 2:
+            report_path = cli[1]
+        otherwise:
+            report_path = "sentinel_report.json"
+    otherwise:
+        write_file(log_path, build_sample_log())
+
+    remember raw_log as read_file(log_path)
+    remember raw_lines as split(raw_log, "\n")
+
+    remember endpoints as {}
+    remember route_order as []
+    remember ip_auth_fails as {}
+    remember ip_list as []
+    remember status_classes as {"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0}
+    remember valid_lines as 0
+    remember malformed_lines as 0
+
+    remember line_re as "^([^ ]+) (GET|POST|PUT|DELETE|PATCH) ([^ ]+) (\\d+) (\\d+) (\\d+)$"
+
+    for each line in raw_lines:
+        remember trimmed as trim(line)
+        when count of trimmed is 0:
+            skip
+        remember parts as regex_groups(line_re, trimmed)
+        when parts is null:
+            malformed_lines increases by 1
+            skip
+        try:
+            remember ip as parts[1]
+            remember route as parts[3]
+            remember status as to_number(parts[4])
+            remember latency_ms as to_number(parts[5])
+            remember body_bytes as to_number(parts[6])
+
+            when not has_key(endpoints, route):
+                endpoints[route] = new EndpointStats with route as route
+                append(route_order, route)
+
+            tell endpoints[route] to record with status, latency_ms, body_bytes
+            valid_lines increases by 1
+
+            remember bucket as to_number(floor(status divided by 100))
+            when the bucket is:
+                2: status_classes["2xx"] increases by 1
+                3: status_classes["3xx"] increases by 1
+                4: status_classes["4xx"] increases by 1
+                5: status_classes["5xx"] increases by 1
+
+            when status is 401 or status is 403:
+                when not has_key(ip_auth_fails, ip):
+                    ip_auth_fails[ip] = 0
+                    append(ip_list, ip)
+                ip_auth_fails[ip] increases by 1
+        on error:
+            malformed_lines increases by 1
+
+    sort route_order
+    remember endpoint_reports as []
+    remember degraded_routes as []
+
+    for each route in route_order:
+        remember st as endpoints[route]
+        remember avg as round2(ask st to avg_ms)
+        remember sd as round2(ask st to std_dev_ms)
+        remember err_pct as round2(ask st to error_rate_pct)
+        remember p95 as ask st to p95_ms
+        remember spikes as ask st to outlier_count
+        remember grade as ask st to health_grade
+
+        when grade is not "HEALTHY":
+            append(degraded_routes, f"{route} ({grade})")
+
+        append(endpoint_reports, {
+            "route": route,
+            "hits": hits of st,
+            "errors": errors of st,
+            "error_rate_pct": err_pct,
+            "avg_ms": avg,
+            "p95_ms": p95,
+            "std_dev_ms": sd,
+            "latency_spikes": spikes,
+            "bytes_kb": round2((total_bytes of st) divided by 1024.0),
+            "grade": grade
+        })
+
+    remember attacker_ips as every ip in ip_list where ip_auth_fails[ip] is at least 4
+    remember alerts as []
+    for each ip in attacker_ips:
+        append(alerts, {
+            "type": "BRUTE_FORCE_AUTH",
+            "source_ip": ip,
+            "failed_attempts": ip_auth_fails[ip]
+        })
+
+    remember report as {
+        "service": "Enlangg Log Sentinel",
+        "mode": "sample-demo" if demo_mode otherwise log_path,
+        "valid_requests": valid_lines,
+        "malformed_lines": malformed_lines,
+        "status_summary": status_classes,
+        "degraded_routes": degraded_routes,
+        "security_alerts": alerts,
+        "endpoints": endpoint_reports
+    }
+
+    remember json_text as to_json_pretty(report)
+    write_file(report_path, json_text)
+    remember parsed_back as from_json(read_file(report_path))
+    remember roundtrip_ok as parsed_back["valid_requests"] is valid_lines and count of parsed_back["endpoints"] is count of endpoint_reports
+
+    show "========================================================================"
+    show "ENLANGG LOG SENTINEL - HTTP Telemetry & Security Report"
+    show "========================================================================"
+    show f"Source: {report[\"mode\"]} | Valid: {valid_lines} | Malformed skipped: {malformed_lines}"
+    show f"Status Mix: 2xx={status_classes[\"2xx\"]} 3xx={status_classes[\"3xx\"]} 4xx={status_classes[\"4xx\"]} 5xx={status_classes[\"5xx\"]}"
+    show "------------------------------------------------------------------------"
+    for each ep in endpoint_reports:
+        show f"[{ep[\"grade\"]}] {ep[\"route\"]} | hits={ep[\"hits\"]} err={ep[\"error_rate_pct\"]}% | avg={ep[\"avg_ms\"]}ms p95={ep[\"p95_ms\"]}ms sd={ep[\"std_dev_ms\"]}ms spikes={ep[\"latency_spikes\"]}"
+    show "------------------------------------------------------------------------"
+    when count of alerts is 0:
+        show "Security Alerts: none"
+    otherwise:
+        for each al in alerts:
+            show f"SECURITY ALERT [{al[\"type\"]}]: {al[\"source_ip\"]} ({al[\"failed_attempts\"]} failed logins)"
+    show f"JSON Report Verified: {roundtrip_ok} | Elapsed: {round2(time_now() minus t0)}s"
+    show "========================================================================"
+
+    when demo_mode:
+        delete_file(log_path)
+        delete_file(report_path)
+
+main()

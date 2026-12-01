@@ -1893,7 +1893,8 @@ static void fc_compile_stmt(FnComp *fc, ASTNode *n) {
       int rcur = fc_alloc_temp(fc);
       fc_emit(fc, OP_INDEX_GET, (uint16_t)rcur, (uint16_t)rc, (uint16_t)rk);
       fc_emit(fc, n->as.index_mutation.op == ENLNG_TOKEN_INC_BY ? OP_ADD : OP_SUB,
-              (uint16_t)rv, (uint16_t)rcur, (uint16_t)rv);
+              (uint16_t)rcur, (uint16_t)rcur, (uint16_t)rv);
+      rv = rcur;
     }
     fc_emit(fc, OP_INDEX_SET, (uint16_t)rc, (uint16_t)rk, (uint16_t)rv);
     fc->cur_temp = saved_t;
@@ -2418,8 +2419,10 @@ static void fc_compile_stmt(FnComp *fc, ASTNode *n) {
       break;
     }
     int saved_t = fc->cur_temp;
-    int rlv = fc_compile_expr(fc, l, -1);
-    int rrv = fc_compile_expr(fc, r, -1);
+    int rlv = fc_alloc_temp(fc);
+    fc_compile_expr(fc, l, rlv);
+    int rrv = fc_alloc_temp(fc);
+    fc_compile_expr(fc, r, rrv);
     fc_emit_lvalue_assign(fc, l, rrv, n->line);
     fc_emit_lvalue_assign(fc, r, rlv, n->line);
     fc->cur_temp = saved_t;

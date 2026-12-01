@@ -1,0 +1,26 @@
+type enlng
+
+function accumulate with m, x, y, log:
+    m["sum"] increases by x
+    m["sum"] decreases by y
+    append(log, x)
+    append(log, y)
+
+remember state as {"sum": 100}
+remember history as []
+accumulate(state, 10, 3, history)
+accumulate(state, 20, 5, history)
+show state["sum"]
+show history
+
+function swap_locals with a, b:
+    swap a and b
+    give [a, b]
+
+show swap_locals(11, 22)
+
+remember xs as [10, 20, 30]
+remember idx0 as 0
+remember idx2 as 2
+swap xs[idx0] and xs[idx2]
+show xs idx0 idx2
