@@ -23,11 +23,13 @@
 #include <pthread.h>
 #endif
 
+#ifndef INTERP_MAX_DEPTH
 #ifdef __EMSCRIPTEN__
 /* the browser gives WebAssembly about 1 MB of call stack */
 #define INTERP_MAX_DEPTH 800
 #else
 #define INTERP_MAX_DEPTH 20000
+#endif
 #endif
 #define INTERP_STACK_BYTES ((size_t)512 * 1024 * 1024)
 
@@ -1419,6 +1421,8 @@ static void *interp_thread(void *arg) {
 /* Deeply recursive programs need more stack than the default, so the
  * interpreter runs on a thread with a large reserved stack. */
 int enlng_interp_run(ASTNode *prog, const char *file, const char *source) {
+  if (!g_dbg.on)
+    return enlng_vm_run(prog, file, source);
   InterpJob job;
   job.prog = prog;
   job.file = file;
