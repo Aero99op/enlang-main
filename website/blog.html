@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   
-  <link rel="stylesheet" href="style.css?v=5.7.1" />
+  <link rel="stylesheet" href="style.css?v=5.7.2" />
 </head>
 <body>
 
@@ -94,6 +94,25 @@
     
     <div style="display: flex; flex-direction: column; gap: 36px;">
       
+      <!-- Release notes 5.7.2 -->
+      <article style="padding: 32px; background: var(--bg-card); border: 1px solid var(--border-card); border-radius: var(--radius-lg);">
+        <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 14px; font-size: 0.8rem; color: var(--text-muted); flex-wrap: wrap;">
+          <span style="color: var(--accent-emerald); font-weight: 700; background: rgba(16, 185, 129, 0.1); padding: 3px 8px; border-radius: 4px;">Release</span>
+          <span>Toolchain 5.7.2 &middot; Enlangg Studio 5.2.2</span>
+        </div>
+        <h2 style="font-size: 1.55rem; font-weight: 700; margin-bottom: 14px; color: var(--text-primary); line-height: 1.3;">
+          Register bytecode VM for faster <code>enlng run</code>
+        </h2>
+        <p style="font-size: 0.94rem; color: var(--text-secondary); line-height: 1.7; margin-bottom: 16px;">
+          Release 5.7.2 replaces the AST tree-walking execution path in <code>enlng run</code> with a pure-C99 register bytecode VM built with <code>gcc</code>. Programs are compiled in memory to flat register bytecode with fixed lexical variable slots and inline <code>int64</code> fast paths (falling back cleanly to arbitrary-precision integers, floats, and strings), while keeping <code>enlng run --native</code>, <code>enlng debug</code>, and the interactive REPL intact.
+        </p>
+        <ul style="font-size: 0.94rem; color: var(--text-secondary); line-height: 1.7; margin-bottom: 16px; padding-left: 20px;">
+          <li>Measured on Windows against Python 3.13.5: recursive <code>fib(30)</code> dropped from 343.6 ms to 74.7 ms (4.60x faster; ~2.0x faster than Python), 2M loop additions dropped from 83.9 ms to 33.4 ms (2.51x faster; ~5.3x faster than Python), 50k-number <code>sort</code> dropped from 30.1 ms to 16.9 ms (1.78x faster), and hello-world startup is ~10.4 ms.</li>
+          <li>Verified byte-for-byte parity with <code>enlng run --native</code> across 175 parity programs under both normal execution and <code>ENLNG_GC_STRESS=1</code>.</li>
+          <li>Both the browser WebAssembly engine (Playground and web Studio) and Enlangg Studio 5.2.2 ship with the 5.7.2 bytecode VM tools. Studio 5.2.1 and before offer the update with their green button.</li>
+        </ul>
+      </article>
+
       <!-- Release notes 5.7.1 -->
       <article style="padding: 32px; background: var(--bg-card); border: 1px solid var(--border-card); border-radius: var(--radius-lg);">
         <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 14px; font-size: 0.8rem; color: var(--text-muted); flex-wrap: wrap;">
