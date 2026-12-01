@@ -1,34 +1,31 @@
 {
   "name": "enlang-official",
-  "displayName": "EnLang — Universal Natural English Full-Stack Language",
-  "description": "Official VS Code extension for EnLang: LSP Diagnostics, Auto-Formatting, Package Manager, Rich Syntax Highlighting, Snippets & AI Assistant for .enlg, .enlgf, .enlgd, .enlgs, and .enlgm files.",
-  "version": "1.1.0",
+  "displayName": "Enlangg — Plain-English Language & LSP",
+  "description": "Official VS Code extension for Enlangg (.enlng, .enlngdb, .enlngf, .enlngd, .enlngs, .enlngm) powered by `enlng lsp` for live diagnostics, hover, completions, go-to-definition, symbols, plus Run, Build, Debug, Test, and Package commands.",
+  "version": "2.0.0",
   "publisher": "Enlang1234",
   "license": "MIT",
-  "homepage": "https://github.com/Aero99op/enlang",
+  "homepage": "https://enlangg.site",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Aero99op/enlang.git"
+    "url": "https://github.com/Aero99op/enlang-main.git"
   },
   "bugs": {
-    "url": "https://github.com/Aero99op/enlang/issues"
+    "url": "https://github.com/Aero99op/enlang-main/issues"
   },
   "categories": [
     "Programming Languages",
-    "Snippets",
     "Linters",
-    "Formatters",
-    "AI"
+    "Snippets",
+    "Formatters"
   ],
   "keywords": [
+    "enlangg",
+    "enlng",
+    "enlngdb",
     "enlang",
-    "enlg",
-    "enlgf",
-    "enlgd",
-    "enlgs",
-    "enlgm",
+    "lsp",
     "natural-english",
-    "transpiler",
     "syntax-highlighting"
   ],
   "engines": {
@@ -40,43 +37,59 @@
     "onLanguage:enlangf",
     "onLanguage:enlangd",
     "onLanguage:enlgs",
-    "onLanguage:enlgm"
+    "onLanguage:enlgm",
+    "onLanguage:enlgdb"
   ],
   "contributes": {
+    "configuration": {
+      "title": "Enlangg",
+      "properties": {
+        "enlang.enableLsp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use `enlng lsp` for live diagnostics, hover documentation, completions, go-to-definition, and document symbols."
+        },
+        "enlang.executablePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the `enlng` executable. Leave empty to auto-detect from PATH or the default Enlangg install folder."
+        }
+      }
+    },
     "languages": [
       {
         "id": "enlang",
-        "aliases": ["EnLang Core", "enlang", "enlng", "enlg"],
+        "aliases": ["Enlng", "Enlangg", "enlang", "enlng", "enlg"],
         "extensions": [".enlng", ".enlg"],
         "configuration": "./language-configuration.json"
       },
       {
         "id": "enlangf",
-        "aliases": ["EnLang Markup", "enlangf", "enlngf"],
+        "aliases": ["Enlngf Markup", "enlangf", "enlngf"],
         "extensions": [".enlngf", ".enlgf"],
         "configuration": "./language-configuration.json"
       },
       {
         "id": "enlangd",
-        "aliases": ["EnLang Design", "enlangd", "enlngd"],
+        "aliases": ["Enlngd Styles", "enlangd", "enlngd"],
         "extensions": [".enlngd", ".enlgd"],
         "configuration": "./language-configuration.json"
       },
       {
         "id": "enlgs",
-        "aliases": ["EnLang Script", "enlgs", "enlngs"],
+        "aliases": ["Enlngs Script", "enlgs", "enlngs"],
         "extensions": [".enlngs", ".enlgs"],
         "configuration": "./language-configuration.json"
       },
       {
         "id": "enlgm",
-        "aliases": ["EnLang Mobile", "enlgm", "enlngm"],
+        "aliases": ["Enlngm Mobile", "enlgm", "enlngm"],
         "extensions": [".enlngm", ".enlgm"],
         "configuration": "./language-configuration.json"
       },
       {
         "id": "enlgdb",
-        "aliases": ["EnLang Database", "enlgdb", "enlngdb"],
+        "aliases": ["EnlngDB", "enlgdb", "enlngdb"],
         "extensions": [".enlngdb", ".enlgdb"],
         "configuration": "./language-configuration.json"
       }
@@ -142,48 +155,53 @@
     "commands": [
       {
         "command": "enlang.runFile",
-        "title": "EnLang: Run Current File",
-        "category": "EnLang"
+        "title": "Enlangg: Run Current File",
+        "category": "Enlangg"
       },
       {
         "command": "enlang.buildFile",
-        "title": "EnLang: Build Current File",
-        "category": "EnLang"
+        "title": "Enlangg: Build Standalone Executable",
+        "category": "Enlangg"
+      },
+      {
+        "command": "enlang.debugFile",
+        "title": "Enlangg: Debug Current File (enlng debug)",
+        "category": "Enlangg"
+      },
+      {
+        "command": "enlang.testProject",
+        "title": "Enlangg: Run Tests (enlng test)",
+        "category": "Enlangg"
       },
       {
         "command": "enlang.formatFile",
-        "title": "EnLang: Format Current File (enlangg fmt)",
-        "category": "EnLang"
-      },
-      {
-        "command": "enlang.pkgInit",
-        "title": "EnLang: Initialize Package (enlangg pkg init)",
-        "category": "EnLang"
+        "title": "Enlangg: Format Current File",
+        "category": "Enlangg"
       },
       {
         "command": "enlang.pkgAdd",
-        "title": "EnLang: Add Package / Library (enlangg pkg add)",
-        "category": "EnLang"
+        "title": "Enlangg: Add Package (enlng add)",
+        "category": "Enlangg"
       },
       {
         "command": "enlang.pkgInstall",
-        "title": "EnLang: Install Package Dependencies (enlangg pkg install)",
-        "category": "EnLang"
+        "title": "Enlangg: Install Packages (enlng install)",
+        "category": "Enlangg"
+      },
+      {
+        "command": "enlang.pkgList",
+        "title": "Enlangg: List Installed Packages (enlng packages)",
+        "category": "Enlangg"
       },
       {
         "command": "enlang.checkFile",
-        "title": "EnLang: Check Syntax / Lint File",
-        "category": "EnLang"
-      },
-      {
-        "command": "enlang.askAI",
-        "title": "EnLang: Ask EnLang AI Assistant",
-        "category": "EnLang"
+        "title": "Enlangg: Check Syntax",
+        "category": "Enlangg"
       },
       {
         "command": "enlang.startRepl",
-        "title": "EnLang: Launch Interactive REPL",
-        "category": "EnLang"
+        "title": "Enlangg: Launch Interactive Mode (enlng)",
+        "category": "Enlangg"
       }
     ],
     "keybindings": [

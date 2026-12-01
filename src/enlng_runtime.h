@@ -163,17 +163,29 @@ struct EnlngList {
   bool frozen; /* set by `freeze`: no change allowed, wherever it is held */
 };
 
+#define ENLNG_MAP_EMPTY     0
+#define ENLNG_MAP_OCCUPIED  1
+#define ENLNG_MAP_TOMBSTONE 2
+#define ENLNG_MAP_SSO_LEN   23
+
 struct EnlngMapEntry {
-  char *key;
+  uint32_t hash;
+  uint8_t state;
+  uint8_t is_heap_key;
+  uint16_t key_len;
+  union {
+    char sso[ENLNG_MAP_SSO_LEN + 1];
+    char *heap;
+  } k;
   EnlngVal val;
-  EnlngMapEntry *next;
 };
 
 struct EnlngMap {
   EnlngObj gc;
-  EnlngMapEntry **buckets;
-  int capacity;
-  int count;
+  EnlngMapEntry *entries;
+  int capacity; /* power of 2 */
+  int count;    /* occupied entries */
+  int used;     /* occupied + tombstones */
   bool frozen;
 };
 
@@ -207,25 +219,81 @@ static inline EnlngVal enlng_make_null(void) {
 }
 
 /* A new text of len bytes; the caller fills it (it is ended with '\0' here) */
-static inline EnlngVal enlng_alloc_string(size_t len) {
+typedef struct EnlngStrHdr {
+  EnlngObj gc;
+  uint32_t len;
+  uint32_t cap;
+  uint8_t shared;
+} EnlngStrHdr;
+
+static inline EnlngStrHdr *enlng_str_hdr(const char *s) {
+  if (!s)
+    return NULL;
+  EnlngStrHdr *h = ((EnlngStrHdr *)s) - 1;
+  return (h->gc.magic == ENLNG_GC_MAGIC && h->gc.kind == ENLNG_OBJ_STRING) ? h : NULL;
+}
+
+static inline size_t enlng_str_len(const char *s) {
+  if (!s)
+    return 0;
+  EnlngStrHdr *h = enlng_str_hdr(s);
+  return h ? (size_t)h->len : strlen(s);
+}
+
+static inline void enlng_str_mark_shared(EnlngVal v) {
+  if (v.type == ENLNG_VAL_STRING && v.as.s) {
+    EnlngStrHdr *h = enlng_str_hdr(v.as.s);
+    if (h)
+      h->shared = 1;
+  }
+}
+
+static inline const char *enlng_i64_to_str(int64_t v, char *buf, size_t *out_len) {
+  char *p = buf + 31;
+  *p = '\0';
+  uint64_t u = v < 0 ? (uint64_t)(-(v + 1)) + 1u : (uint64_t)v;
+  do {
+    *--p = (char)('0' + (u % 10u));
+    u /= 10u;
+  } while (u > 0);
+  if (v < 0)
+    *--p = '-';
+  *out_len = (size_t)((buf + 31) - p);
+  return p;
+}
+
+static inline EnlngVal enlng_alloc_string_cap(size_t len, size_t cap) {
+  if (cap < len)
+    cap = len;
   EnlngVal val;
   val.type = ENLNG_VAL_STRING;
-  EnlngObj *o = (EnlngObj *)malloc(sizeof(EnlngObj) + len + 1);
-  if (!o)
-    enlng_out_of_memory(sizeof(EnlngObj) + len + 1);
-  enlng_gc_link(o, ENLNG_OBJ_STRING);
-  enlng_gc_bytes_new += len + 1;
-  val.as.s = (char *)(o + 1);
+  EnlngStrHdr *h = (EnlngStrHdr *)malloc(sizeof(EnlngStrHdr) + cap + 1);
+  if (!h)
+    enlng_out_of_memory(sizeof(EnlngStrHdr) + cap + 1);
+  enlng_gc_link(&h->gc, ENLNG_OBJ_STRING);
+  h->len = (uint32_t)len;
+  h->cap = (uint32_t)cap;
+  h->shared = 0;
+  enlng_gc_bytes_new += cap + 1;
+  val.as.s = (char *)(h + 1);
   val.as.s[len] = '\0';
+  return val;
+}
+
+static inline EnlngVal enlng_alloc_string(size_t len) {
+  return enlng_alloc_string_cap(len, len);
+}
+
+static inline EnlngVal enlng_make_string_len(const char *s, size_t len) {
+  EnlngVal val = enlng_alloc_string_cap(len, len);
+  if (s && len > 0)
+    memcpy(val.as.s, s, len);
   return val;
 }
 
 static inline EnlngVal enlng_make_string(const char *s) {
   size_t len = s ? strlen(s) : 0;
-  EnlngVal val = enlng_alloc_string(len);
-  if (s)
-    memcpy(val.as.s, s, len);
-  return val;
+  return enlng_make_string_len(s, len);
 }
 
 static inline EnlngVal enlng_make_closure(const char *name, const char *shown,
@@ -240,7 +308,10 @@ static inline EnlngVal enlng_make_closure(const char *name, const char *shown,
   fn->caps = NULL;
   if (ncap > 0) {
     fn->caps = (EnlngVal *)malloc(sizeof(EnlngVal) * (size_t)ncap);
-    memcpy(fn->caps, caps, sizeof(EnlngVal) * (size_t)ncap);
+    for (int i = 0; i < ncap; i++) {
+      enlng_str_mark_shared(caps[i]);
+      fn->caps[i] = caps[i];
+    }
   }
   EnlngVal val;
   val.type = ENLNG_VAL_FUNC;
@@ -326,6 +397,7 @@ static inline EnlngList *enlng_list_create(void) {
 }
 
 static inline void enlng_list_push(EnlngList *list, EnlngVal v) {
+  enlng_str_mark_shared(v);
   if (list->count >= list->capacity) {
     list->capacity *= 2;
     list->items =
@@ -341,13 +413,27 @@ static inline EnlngVal enlng_make_list(EnlngList *list) {
   return val;
 }
 
-/* --- Hash Map Operations (DJB2 Hash Table) --- */
-static inline unsigned long enlng_hash_str(const char *str) {
-  unsigned long hash = 5381;
-  int c;
-  while ((c = *str++))
-    hash = ((hash << 5) + hash) + c;
-  return hash;
+/* --- Hash Map Operations (Open-Addressed Flat Table with Inline SSO Keys) --- */
+static inline uint32_t enlng_hash_str_len(const char *str, size_t len) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < len; i++) {
+    h ^= (uint8_t)str[i];
+    h *= 16777619u;
+  }
+  return h;
+}
+
+static inline uint32_t enlng_hash_str(const char *str) {
+  uint32_t h = 2166136261u;
+  for (const unsigned char *p = (const unsigned char *)str; *p; p++) {
+    h ^= *p;
+    h *= 16777619u;
+  }
+  return h;
+}
+
+static inline const char *enlng_entry_key(const EnlngMapEntry *e) {
+  return e->is_heap_key ? e->k.heap : e->k.sso;
 }
 
 static inline EnlngMap *enlng_map_create(void) {
@@ -355,8 +441,9 @@ static inline EnlngMap *enlng_map_create(void) {
   enlng_gc_link(&m->gc, ENLNG_OBJ_MAP);
   m->capacity = 16;
   m->count = 0;
+  m->used = 0;
   m->frozen = false;
-  m->buckets = (EnlngMapEntry **)calloc(m->capacity, sizeof(EnlngMapEntry *));
+  m->entries = (EnlngMapEntry *)calloc((size_t)m->capacity, sizeof(EnlngMapEntry));
   return m;
 }
 
@@ -734,76 +821,120 @@ static inline void enlng_frozen_refuse(void) {
       enlng_frozen_refuse();\
   } while (0)
 
-static inline EnlngVal enlng_map_get(EnlngVal v, const char *key) {
+static inline void enlng_map_rehash(EnlngMap *m, int ncap) {
+  EnlngMapEntry *ne = (EnlngMapEntry *)calloc((size_t)ncap, sizeof(EnlngMapEntry));
+  uint32_t mask = (uint32_t)(ncap - 1);
+  for (int i = 0; i < m->capacity; i++) {
+    EnlngMapEntry *src = &m->entries[i];
+    if (src->state != ENLNG_MAP_OCCUPIED)
+      continue;
+    uint32_t idx = src->hash & mask;
+    while (ne[idx].state == ENLNG_MAP_OCCUPIED)
+      idx = (idx + 1u) & mask;
+    ne[idx] = *src;
+  }
+  free(m->entries);
+  m->entries = ne;
+  m->capacity = ncap;
+  m->used = m->count;
+}
+
+static inline EnlngVal enlng_map_get_len(EnlngVal v, const char *key, size_t klen) {
   if (v.type != ENLNG_VAL_MAP || !v.as.m || !key)
     return enlng_make_null();
   EnlngMap *m = v.as.m;
-  unsigned long h = enlng_hash_str(key) % m->capacity;
-  EnlngMapEntry *e = m->buckets[h];
-  while (e) {
-    if (strcmp(e->key, key) == 0)
+  uint32_t h = enlng_hash_str_len(key, klen);
+  uint32_t mask = (uint32_t)(m->capacity - 1);
+  uint32_t idx = h & mask;
+  for (;;) {
+    EnlngMapEntry *e = &m->entries[idx];
+    if (e->state == ENLNG_MAP_EMPTY)
+      return enlng_make_null();
+    if (e->state == ENLNG_MAP_OCCUPIED && e->hash == h && e->key_len == klen &&
+        memcmp(enlng_entry_key(e), key, klen) == 0)
       return e->val;
-    e = e->next;
+    idx = (idx + 1u) & mask;
   }
-  return enlng_make_null();
 }
 
-static inline void enlng_map_set(EnlngVal v, const char *key, EnlngVal item) {
+static inline EnlngVal enlng_map_get(EnlngVal v, const char *key) {
+  return key ? enlng_map_get_len(v, key, strlen(key)) : enlng_make_null();
+}
+
+static inline void enlng_map_set_len(EnlngVal v, const char *key, size_t klen, EnlngVal item) {
   if (v.type != ENLNG_VAL_MAP || !v.as.m || !key)
     return;
   ENLNG_NOT_FROZEN(v);
+  enlng_str_mark_shared(item);
   EnlngMap *m = v.as.m;
-  unsigned long h = enlng_hash_str(key) % m->capacity;
-  EnlngMapEntry *e = m->buckets[h];
-  while (e) {
-    if (strcmp(e->key, key) == 0) {
+  if ((m->used + 1) * 4 > m->capacity * 3) {
+    int ncap = (m->count * 2 >= m->capacity) ? m->capacity * 2 : m->capacity;
+    enlng_map_rehash(m, ncap);
+  }
+  uint32_t h = enlng_hash_str_len(key, klen);
+  uint32_t mask = (uint32_t)(m->capacity - 1);
+  uint32_t idx = h & mask;
+  int first_tomb = -1;
+  for (;;) {
+    EnlngMapEntry *e = &m->entries[idx];
+    if (e->state == ENLNG_MAP_EMPTY) {
+      EnlngMapEntry *dst = (first_tomb >= 0) ? &m->entries[first_tomb] : e;
+      if (first_tomb < 0)
+        m->used++;
+      dst->hash = h;
+      dst->state = ENLNG_MAP_OCCUPIED;
+      dst->key_len = (uint16_t)klen;
+      if (klen <= ENLNG_MAP_SSO_LEN) {
+        dst->is_heap_key = 0;
+        memcpy(dst->k.sso, key, klen);
+        dst->k.sso[klen] = '\0';
+      } else {
+        dst->is_heap_key = 1;
+        dst->k.heap = (char *)malloc(klen + 1);
+        memcpy(dst->k.heap, key, klen);
+        dst->k.heap[klen] = '\0';
+      }
+      dst->val = item;
+      m->count++;
+      return;
+    }
+    if (e->state == ENLNG_MAP_TOMBSTONE) {
+      if (first_tomb < 0)
+        first_tomb = (int)idx;
+    } else if (e->hash == h && e->key_len == klen &&
+               memcmp(enlng_entry_key(e), key, klen) == 0) {
       e->val = item;
       return;
     }
-    e = e->next;
+    idx = (idx + 1u) & mask;
   }
-  /* Grow before the chains get long, so lookups stay fast on big maps */
-  if (m->count + 1 > m->capacity * 3 / 4) {
-    int ncap = m->capacity * 2;
-    EnlngMapEntry **nb = (EnlngMapEntry **)calloc(ncap, sizeof(EnlngMapEntry *));
-    for (int i = 0; i < m->capacity; i++) {
-      EnlngMapEntry *x = m->buckets[i];
-      while (x) {
-        EnlngMapEntry *next = x->next;
-        unsigned long nh = enlng_hash_str(x->key) % ncap;
-        x->next = nb[nh];
-        nb[nh] = x;
-        x = next;
-      }
-    }
-    free(m->buckets);
-    m->buckets = nb;
-    m->capacity = ncap;
-    h = enlng_hash_str(key) % m->capacity;
-  }
-  /* Add new key-value pair */
-  EnlngMapEntry *ne = (EnlngMapEntry *)malloc(sizeof(EnlngMapEntry));
-  size_t klen = strlen(key);
-  ne->key = (char *)malloc(klen + 1);
-  memcpy(ne->key, key, klen + 1);
-  ne->val = item;
-  ne->next = m->buckets[h];
-  m->buckets[h] = ne;
-  m->count++;
 }
 
-static inline bool enlng_map_has(EnlngVal v, const char *key) {
+static inline void enlng_map_set(EnlngVal v, const char *key, EnlngVal item) {
+  if (key)
+    enlng_map_set_len(v, key, strlen(key), item);
+}
+
+static inline bool enlng_map_has_len(EnlngVal v, const char *key, size_t klen) {
   if (v.type != ENLNG_VAL_MAP || !v.as.m || !key)
     return false;
   EnlngMap *m = v.as.m;
-  unsigned long h = enlng_hash_str(key) % m->capacity;
-  EnlngMapEntry *e = m->buckets[h];
-  while (e) {
-    if (strcmp(e->key, key) == 0)
+  uint32_t h = enlng_hash_str_len(key, klen);
+  uint32_t mask = (uint32_t)(m->capacity - 1);
+  uint32_t idx = h & mask;
+  for (;;) {
+    EnlngMapEntry *e = &m->entries[idx];
+    if (e->state == ENLNG_MAP_EMPTY)
+      return false;
+    if (e->state == ENLNG_MAP_OCCUPIED && e->hash == h && e->key_len == klen &&
+        memcmp(enlng_entry_key(e), key, klen) == 0)
       return true;
-    e = e->next;
+    idx = (idx + 1u) & mask;
   }
-  return false;
+}
+
+static inline bool enlng_map_has(EnlngVal v, const char *key) {
+  return key ? enlng_map_has_len(v, key, strlen(key)) : false;
 }
 
 static inline EnlngVal enlng_map_keys(EnlngVal v) {
@@ -811,11 +942,9 @@ static inline EnlngVal enlng_map_keys(EnlngVal v) {
   if (v.type == ENLNG_VAL_MAP && v.as.m) {
     EnlngMap *m = v.as.m;
     for (int i = 0; i < m->capacity; i++) {
-      EnlngMapEntry *e = m->buckets[i];
-      while (e) {
-        enlng_list_push(l, enlng_make_string(e->key));
-        e = e->next;
-      }
+      EnlngMapEntry *e = &m->entries[i];
+      if (e->state == ENLNG_MAP_OCCUPIED)
+        enlng_list_push(l, enlng_make_string_len(enlng_entry_key(e), e->key_len));
     }
   }
   return enlng_make_list(l);
@@ -826,11 +955,9 @@ static inline EnlngVal enlng_map_values(EnlngVal v) {
   if (v.type == ENLNG_VAL_MAP && v.as.m) {
     EnlngMap *m = v.as.m;
     for (int i = 0; i < m->capacity; i++) {
-      EnlngMapEntry *e = m->buckets[i];
-      while (e) {
+      EnlngMapEntry *e = &m->entries[i];
+      if (e->state == ENLNG_MAP_OCCUPIED)
         enlng_list_push(l, e->val);
-        e = e->next;
-      }
     }
   }
   return enlng_make_list(l);
@@ -849,9 +976,11 @@ static inline EnlngVal enlng_freeze_val(EnlngVal v) {
   if (v.type == ENLNG_VAL_MAP && v.as.m) {
     EnlngMap *src = v.as.m;
     EnlngVal out = enlng_make_map(enlng_map_create());
-    for (int b = 0; b < src->capacity; b++)
-      for (EnlngMapEntry *e = src->buckets[b]; e; e = e->next)
-        enlng_map_set(out, e->key, e->val);
+    for (int b = 0; b < src->capacity; b++) {
+      EnlngMapEntry *e = &src->entries[b];
+      if (e->state == ENLNG_MAP_OCCUPIED)
+        enlng_map_set_len(out, enlng_entry_key(e), e->key_len, e->val);
+    }
     out.as.m->frozen = true;
     return out;
   }
@@ -887,8 +1016,8 @@ static int enlng_gc_stress = -1;
 
 static inline EnlngObj *enlng_gc_obj_of(EnlngVal v) {
   if ((v.type == ENLNG_VAL_STRING || v.type == ENLNG_VAL_BIG) && v.as.s) {
-    EnlngObj *o = ((EnlngObj *)v.as.s) - 1;
-    return o->magic == ENLNG_GC_MAGIC && o->kind == ENLNG_OBJ_STRING ? o : NULL;
+    EnlngStrHdr *h = ((EnlngStrHdr *)v.as.s) - 1;
+    return h->gc.magic == ENLNG_GC_MAGIC && h->gc.kind == ENLNG_OBJ_STRING ? &h->gc : NULL;
   }
   if (v.type == ENLNG_VAL_LIST && v.as.l)
     return &v.as.l->gc;
@@ -924,8 +1053,8 @@ static inline void enlng_gc_mark_val(EnlngVal v) {
     } else if (o->kind == ENLNG_OBJ_MAP) {
       EnlngMap *m = (EnlngMap *)o;
       for (int b = 0; b < m->capacity; b++)
-        for (EnlngMapEntry *e = m->buckets[b]; e; e = e->next)
-          enlng_gc_push(e->val);
+        if (m->entries[b].state == ENLNG_MAP_OCCUPIED)
+          enlng_gc_push(m->entries[b].val);
     } else if (o->kind == ENLNG_OBJ_FUNC) {
       EnlngFunc *fn = (EnlngFunc *)o;
       for (int i = 0; i < fn->ncap; i++)
@@ -944,20 +1073,16 @@ static inline void enlng_gc_free_obj(EnlngObj *o) {
   } else if (o->kind == ENLNG_OBJ_MAP) {
     EnlngMap *m = (EnlngMap *)o;
     for (int b = 0; b < m->capacity; b++) {
-      EnlngMapEntry *e = m->buckets[b];
-      while (e) {
-        EnlngMapEntry *next = e->next;
-        free(e->key);
-        free(e);
-        e = next;
-      }
+      EnlngMapEntry *e = &m->entries[b];
+      if (e->state == ENLNG_MAP_OCCUPIED && e->is_heap_key)
+        free(e->k.heap);
     }
-    free(m->buckets);
+    free(m->entries);
   } else if (o->kind == ENLNG_OBJ_FUNC) {
     free(((EnlngFunc *)o)->caps);
-  } else if (junk) {
-    char *s = (char *)(o + 1);
-    memset(s, 0xDD, strlen(s));
+  } else if (junk && o->kind == ENLNG_OBJ_STRING) {
+    EnlngStrHdr *h = (EnlngStrHdr *)o;
+    memset((char *)(h + 1), 0xDD, (size_t)h->len);
   }
   if (junk)
     o->magic = 0;
@@ -974,7 +1099,7 @@ static inline void enlng_gc_sweep(void) {
       o->mark = 0;
       alive++;
       if (o->kind == ENLNG_OBJ_STRING)
-        alive_bytes += strlen((char *)(o + 1)) + 1;
+        alive_bytes += (size_t)((EnlngStrHdr *)o)->cap + 1;
       link = &o->next;
     } else {
       *link = o->next;
@@ -1041,6 +1166,7 @@ static inline EnlngVal enlng_list_get(EnlngVal v, int64_t idx) {
 static inline void enlng_list_set(EnlngVal v, int64_t idx, EnlngVal item) {
   if (v.type == ENLNG_VAL_LIST && v.as.l && idx >= 0) {
     ENLNG_NOT_FROZEN(v);
+    enlng_str_mark_shared(item);
     while (v.as.l->count <= idx) {
       enlng_list_push(v.as.l, enlng_make_null());
     }
@@ -1052,10 +1178,11 @@ static inline void enlng_list_set(EnlngVal v, int64_t idx, EnlngVal item) {
 static inline EnlngVal enlng_container_get(EnlngVal c, EnlngVal key) {
   if (c.type == ENLNG_VAL_MAP) {
     if (key.type == ENLNG_VAL_STRING)
-      return enlng_map_get(c, key.as.s);
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%lld", (long long)enlng_val_to_int(key));
-    return enlng_map_get(c, buf);
+      return key.as.s ? enlng_map_get_len(c, key.as.s, enlng_str_len(key.as.s)) : enlng_make_null();
+    char buf[32];
+    size_t kl;
+    const char *ks = enlng_i64_to_str(enlng_val_to_int(key), buf, &kl);
+    return enlng_map_get_len(c, ks, kl);
   }
   if (c.type == ENLNG_VAL_LIST || c.type == ENLNG_VAL_STRING) {
     if (key.type == ENLNG_VAL_STRING && key.as.s) {
@@ -1079,11 +1206,13 @@ static inline EnlngVal enlng_container_get(EnlngVal c, EnlngVal key) {
 static inline void enlng_container_set(EnlngVal c, EnlngVal key, EnlngVal val) {
   if (c.type == ENLNG_VAL_MAP) {
     if (key.type == ENLNG_VAL_STRING) {
-      enlng_map_set(c, key.as.s, val);
+      if (key.as.s)
+        enlng_map_set_len(c, key.as.s, enlng_str_len(key.as.s), val);
     } else {
-      char buf[64];
-      snprintf(buf, sizeof(buf), "%lld", (long long)enlng_val_to_int(key));
-      enlng_map_set(c, buf, val);
+      char buf[32];
+      size_t kl;
+      const char *ks = enlng_i64_to_str(enlng_val_to_int(key), buf, &kl);
+      enlng_map_set_len(c, ks, kl, val);
     }
     return;
   }
@@ -1278,11 +1407,15 @@ static inline bool enlng_vals_equal(EnlngVal a, EnlngVal b) {
       return true;
     if (!a.as.m || !b.as.m || a.as.m->count != b.as.m->count)
       return false;
-    for (int i = 0; i < a.as.m->capacity; i++)
-      for (EnlngMapEntry *e = a.as.m->buckets[i]; e; e = e->next)
-        if (!enlng_map_has(b, e->key) ||
-            !enlng_vals_equal(e->val, enlng_map_get(b, e->key)))
+    for (int i = 0; i < a.as.m->capacity; i++) {
+      EnlngMapEntry *e = &a.as.m->entries[i];
+      if (e->state == ENLNG_MAP_OCCUPIED) {
+        const char *ek = enlng_entry_key(e);
+        if (!enlng_map_has_len(b, ek, e->key_len) ||
+            !enlng_vals_equal(e->val, enlng_map_get_len(b, ek, e->key_len)))
           return false;
+      }
+    }
     return true;
   }
   return false;
@@ -1505,19 +1638,74 @@ static inline EnlngVal enlng_val_add(EnlngVal a, EnlngVal b) {
   if ((a.type == ENLNG_VAL_STRING || b.type == ENLNG_VAL_STRING) &&
       a.type != ENLNG_VAL_LIST && a.type != ENLNG_VAL_MAP &&
       b.type != ENLNG_VAL_LIST && b.type != ENLNG_VAL_MAP) {
-    char buf_a[128];
-    char buf_b[128];
-    const char *sa = enlng_val_to_str_buf(a, buf_a, sizeof(buf_a));
-    const char *sb = enlng_val_to_str_buf(b, buf_b, sizeof(buf_b));
-    size_t la = strlen(sa);
-    size_t lb = strlen(sb);
+    char buf_a[128], buf_b[128];
+    const char *sa, *sb;
+    size_t la, lb;
+    if (a.type == ENLNG_VAL_STRING && a.as.s) {
+      sa = a.as.s;
+      la = enlng_str_len(sa);
+    } else if (a.type == ENLNG_VAL_INT) {
+      sa = enlng_i64_to_str(a.as.i, buf_a, &la);
+    } else {
+      sa = enlng_val_to_str_buf(a, buf_a, sizeof(buf_a));
+      la = strlen(sa);
+    }
+    if (b.type == ENLNG_VAL_STRING && b.as.s) {
+      sb = b.as.s;
+      lb = enlng_str_len(sb);
+    } else if (b.type == ENLNG_VAL_INT) {
+      sb = enlng_i64_to_str(b.as.i, buf_b, &lb);
+    } else {
+      sb = enlng_val_to_str_buf(b, buf_b, sizeof(buf_b));
+      lb = strlen(sb);
+    }
     EnlngVal res = enlng_alloc_string(la + lb); /* built in place: no copy in between */
-    memcpy(res.as.s, sa, la);
-    memcpy(res.as.s + la, sb, lb);
+    if (la > 0) memcpy(res.as.s, sa, la);
+    if (lb > 0) memcpy(res.as.s + la, sb, lb);
     return res;
   }
   enlng_bad_operands("plus", a, b);
   return enlng_make_null();
+}
+
+static inline EnlngVal enlng_val_add_self(EnlngVal a, EnlngVal b) {
+  if (a.type == ENLNG_VAL_STRING && a.as.s &&
+      b.type != ENLNG_VAL_LIST && b.type != ENLNG_VAL_MAP) {
+    char buf_b[128];
+    const char *sb;
+    size_t la = enlng_str_len(a.as.s), lb;
+    if (b.type == ENLNG_VAL_STRING && b.as.s) {
+      sb = b.as.s;
+      lb = enlng_str_len(sb);
+    } else if (b.type == ENLNG_VAL_INT) {
+      sb = enlng_i64_to_str(b.as.i, buf_b, &lb);
+    } else {
+      sb = enlng_val_to_str_buf(b, buf_b, sizeof(buf_b));
+      lb = strlen(sb);
+    }
+    EnlngStrHdr *h = enlng_str_hdr(a.as.s);
+    if (h && !h->shared && a.as.s != sb) {
+      if (la + lb <= (size_t)h->cap) {
+        if (lb > 0) memcpy(a.as.s + la, sb, lb);
+        h->len = (uint32_t)(la + lb);
+        a.as.s[la + lb] = '\0';
+        return a;
+      }
+      size_t ncap = h->cap ? (size_t)h->cap * 2 : 64;
+      if (ncap < la + lb) ncap = la + lb;
+      if (ncap < 64) ncap = 64;
+      EnlngVal res = enlng_alloc_string_cap(la + lb, ncap);
+      if (la > 0) memcpy(res.as.s, a.as.s, la);
+      if (lb > 0) memcpy(res.as.s + la, sb, lb);
+      return res;
+    }
+    size_t ncap = (la + lb >= 64) ? (la + lb) * 2 : (la + lb);
+    EnlngVal res = enlng_alloc_string_cap(la + lb, ncap);
+    if (la > 0) memcpy(res.as.s, a.as.s, la);
+    if (lb > 0) memcpy(res.as.s + la, sb, lb);
+    return res;
+  }
+  return enlng_val_add(a, b);
 }
 
 static inline EnlngVal enlng_val_sub(EnlngVal a, EnlngVal b) {
@@ -1641,14 +1829,13 @@ static inline void enlng_print_val(EnlngVal v) {
     if (v.as.m) {
       int shown = 0;
       for (int i = 0; i < v.as.m->capacity; i++) {
-        EnlngMapEntry *e = v.as.m->buckets[i];
-        while (e) {
+        EnlngMapEntry *e = &v.as.m->entries[i];
+        if (e->state == ENLNG_MAP_OCCUPIED) {
           if (shown > 0)
             printf(", ");
-          printf("\"%s\": ", e->key);
+          printf("\"%s\": ", enlng_entry_key(e));
           enlng_print_val(e->val);
           shown++;
-          e = e->next;
         }
       }
     }
@@ -1938,15 +2125,17 @@ static inline void enlng_buf_val(EnlngBuf *b, EnlngVal v) {
   case ENLNG_VAL_MAP: {
     enlng_buf_add(b, "{");
     int shown = 0;
-    for (int i = 0; v.as.m && i < v.as.m->capacity; i++)
-      for (EnlngMapEntry *e = v.as.m->buckets[i]; e; e = e->next) {
+    for (int i = 0; v.as.m && i < v.as.m->capacity; i++) {
+      EnlngMapEntry *e = &v.as.m->entries[i];
+      if (e->state == ENLNG_MAP_OCCUPIED) {
         if (shown++ > 0)
           enlng_buf_add(b, ", ");
         enlng_buf_add(b, "\"");
-        enlng_buf_add(b, e->key);
+        enlng_buf_add(b, enlng_entry_key(e));
         enlng_buf_add(b, "\": ");
         enlng_buf_val(b, e->val);
       }
+    }
     enlng_buf_add(b, "}");
     break;
   }
@@ -2716,20 +2905,26 @@ static inline EnlngVal enlng_builtin_remove_key(EnlngVal map, EnlngVal key) {
   const char *k = enlng_need_text("remove_key", key);
   ENLNG_NOT_FROZEN(map);
   EnlngMap *m = map.as.m;
-  unsigned long h = enlng_hash_str(k) % m->capacity;
-  EnlngMapEntry **link = &m->buckets[h];
-  while (*link) {
-    if (strcmp((*link)->key, k) == 0) {
-      EnlngMapEntry *e = *link;
-      *link = e->next;
-      free(e->key);
-      free(e);
+  size_t klen = enlng_str_len(k);
+  uint32_t h = enlng_hash_str_len(k, klen);
+  uint32_t mask = (uint32_t)(m->capacity - 1);
+  uint32_t idx = h & mask;
+  for (;;) {
+    EnlngMapEntry *e = &m->entries[idx];
+    if (e->state == ENLNG_MAP_EMPTY)
+      return enlng_make_bool(false);
+    if (e->state == ENLNG_MAP_OCCUPIED && e->hash == h && e->key_len == klen &&
+        memcmp(enlng_entry_key(e), k, klen) == 0) {
+      if (e->is_heap_key)
+        free(e->k.heap);
+      e->state = ENLNG_MAP_TOMBSTONE;
+      e->is_heap_key = 0;
+      e->val = enlng_make_null();
       m->count--;
       return enlng_make_bool(true);
     }
-    link = &(*link)->next;
+    idx = (idx + 1u) & mask;
   }
-  return enlng_make_bool(false);
 }
 
 /* A position in a list of `count` items; -1 is the last one. */
@@ -2871,15 +3066,17 @@ static inline void enlng_json_val(EnlngBuf *b, EnlngVal v, int pretty, int depth
   case ENLNG_VAL_MAP: {
     enlng_buf_add(b, "{");
     int n = 0;
-    for (int i = 0; v.as.m && i < v.as.m->capacity; i++)
-      for (EnlngMapEntry *e = v.as.m->buckets[i]; e; e = e->next) {
+    for (int i = 0; v.as.m && i < v.as.m->capacity; i++) {
+      EnlngMapEntry *e = &v.as.m->entries[i];
+      if (e->state == ENLNG_MAP_OCCUPIED) {
         if (n++ > 0)
           enlng_buf_add(b, ",");
         enlng_json_indent(b, pretty, depth + 1);
-        enlng_json_str(b, e->key);
+        enlng_json_str(b, enlng_entry_key(e));
         enlng_buf_add(b, pretty ? ": " : ":");
         enlng_json_val(b, e->val, pretty, depth + 1);
       }
+    }
     if (n > 0)
       enlng_json_indent(b, pretty, depth);
     enlng_buf_add(b, "}");
@@ -4259,9 +4456,12 @@ static inline EnlngVal enlng_copy_val(EnlngVal v, bool deep, int depth) {
   }
   if (v.type == ENLNG_VAL_MAP && v.as.m) {
     EnlngVal m = enlng_make_map(enlng_map_create());
-    for (int b = 0; b < v.as.m->capacity; b++)
-      for (EnlngMapEntry *e = v.as.m->buckets[b]; e; e = e->next)
-        enlng_map_set(m, e->key, deep ? enlng_copy_val(e->val, true, depth + 1) : e->val);
+    for (int b = 0; b < v.as.m->capacity; b++) {
+      EnlngMapEntry *e = &v.as.m->entries[b];
+      if (e->state == ENLNG_MAP_OCCUPIED)
+        enlng_map_set_len(m, enlng_entry_key(e), e->key_len,
+                          deep ? enlng_copy_val(e->val, true, depth + 1) : e->val);
+    }
     return m;
   }
   return v;

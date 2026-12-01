@@ -496,6 +496,7 @@ static int vm_add_const(VM *vm, EnlngVal v) {
     vm->capconsts = vm->capconsts ? vm->capconsts * 2 : 64;
     vm->consts = (EnlngVal *)realloc(vm->consts, sizeof(EnlngVal) * (size_t)vm->capconsts);
   }
+  enlng_str_mark_shared(v);
   vm->consts[vm->nconsts] = v;
   return vm->nconsts++;
 }
@@ -1749,6 +1750,32 @@ static bool vm_is_sorted_cond(ASTNode *c) {
          strcmp(c->as.variable.name, "sorted") == 0;
 }
 
+static bool vm_expr_has_call(ASTNode *e) {
+  if (!e)
+    return false;
+  switch (e->type) {
+  case AST_EXPR_CALL:
+  case AST_EXPR_LAMBDA:
+    return true;
+  case AST_EXPR_BINARY:
+    return vm_expr_has_call(e->as.binary_expr.left) ||
+           vm_expr_has_call(e->as.binary_expr.right);
+  case AST_EXPR_UNARY:
+    return vm_expr_has_call(e->as.unary_expr.operand);
+  case AST_EXPR_TERNARY:
+    return vm_expr_has_call(e->as.ternary.cond) ||
+           vm_expr_has_call(e->as.ternary.yes) ||
+           vm_expr_has_call(e->as.ternary.no);
+  case AST_EXPR_INDEX:
+    return vm_expr_has_call(e->as.index_expr.target) ||
+           vm_expr_has_call(e->as.index_expr.index_expr);
+  case AST_EXPR_FIELD:
+    return vm_expr_has_call(e->as.field_expr.target);
+  default:
+    return false;
+  }
+}
+
 static void fc_compile_stmt(FnComp *fc, ASTNode *n) {
   if (!n)
     return;
@@ -1769,6 +1796,31 @@ static void fc_compile_stmt(FnComp *fc, ASTNode *n) {
   case AST_MUTATION: {
     const char *name = n->as.mutation.name;
     int saved_t = fc->cur_temp;
+    ASTNode *rhs_self = NULL;
+    if (n->as.mutation.op == ENLNG_TOKEN_ASSIGN && n->as.mutation.val_expr &&
+        n->as.mutation.val_expr->type == AST_EXPR_BINARY &&
+        n->as.mutation.val_expr->as.binary_expr.op == ENLNG_TOKEN_ADD &&
+        n->as.mutation.val_expr->as.binary_expr.left &&
+        n->as.mutation.val_expr->as.binary_expr.left->type == AST_EXPR_VARIABLE &&
+        strcmp(n->as.mutation.val_expr->as.binary_expr.left->as.variable.name, name) == 0 &&
+        !vm_expr_has_call(n->as.mutation.val_expr->as.binary_expr.right)) {
+      ScopeVar *sv = fc_find_var(fc, name);
+      if (sv && sv->cond_bit < 0 && (sv->slot >= 0 || sv->gid >= 0))
+        rhs_self = n->as.mutation.val_expr->as.binary_expr.right;
+    }
+    if (rhs_self) {
+      int rv = fc_compile_expr(fc, rhs_self, -1);
+      fc->cur_line = n->line;
+      ScopeVar *sv = fc_find_var(fc, name);
+      if (sv->slot >= 0) {
+        fc_emit(fc, OP_INC_REG, (uint16_t)sv->slot, (uint16_t)rv, 0);
+      } else {
+        int gm = vm_add_gl_mut(fc->vm, sv->gid, rv, name);
+        fc_emit_imm(fc, OP_INC_GLOBAL, 0, gm);
+      }
+      fc->cur_temp = saved_t;
+      break;
+    }
     int rv = fc_compile_expr(fc, n->as.mutation.val_expr, -1);
     fc->cur_line = n->line;
     if (n->as.mutation.op == ENLNG_TOKEN_INC_BY ||
@@ -2932,9 +2984,12 @@ static void vm_exec(VM *vm, int entry_fp) {
     vm->try_base = saved_try_base;
     return;
 
-  TARGET(OP_MOV)
-    regs[code[ip].a] = regs[code[ip].u.r.b];
+  TARGET(OP_MOV) {
+    EnlngVal mv = regs[code[ip].u.r.b];
+    enlng_str_mark_shared(mv);
+    regs[code[ip].a] = mv;
     DISPATCH_NEXT();
+  }
 
   TARGET(OP_LOAD_CONST)
     regs[code[ip].a] = consts[code[ip].u.imm];
@@ -2988,6 +3043,7 @@ static void vm_exec(VM *vm, int entry_fp) {
     VMVarDesc *vd = &vm->var_descs[code[ip].u.imm];
     EnlngVal v = globals[vd->gid];
     if (v.type != ENLNG_VAL_UNINIT) {
+      enlng_str_mark_shared(v);
       regs[code[ip].a] = v;
       DISPATCH_NEXT();
     }
@@ -3008,7 +3064,9 @@ static void vm_exec(VM *vm, int entry_fp) {
   }
 
   TARGET(OP_GET_GLOBAL_RAW) {
-    regs[code[ip].a] = globals[code[ip].u.imm];
+    EnlngVal gv = globals[code[ip].u.imm];
+    enlng_str_mark_shared(gv);
+    regs[code[ip].a] = gv;
     DISPATCH_NEXT();
   }
 
@@ -3016,11 +3074,13 @@ static void vm_exec(VM *vm, int entry_fp) {
     VMMaybeGlobal *mg = &vm->maybe_gls[code[ip].u.imm];
     EnlngVal v = regs[mg->slot];
     if (v.type != ENLNG_VAL_UNINIT) {
+      enlng_str_mark_shared(v);
       regs[code[ip].a] = v;
       DISPATCH_NEXT();
     }
     v = globals[mg->gid];
     if (v.type != ENLNG_VAL_UNINIT) {
+      enlng_str_mark_shared(v);
       regs[code[ip].a] = v;
       DISPATCH_NEXT();
     }
@@ -3028,9 +3088,12 @@ static void vm_exec(VM *vm, int entry_fp) {
                 mg->name, mg->name);
   }
 
-  TARGET(OP_SET_GLOBAL)
-    globals[code[ip].a] = regs[code[ip].u.r.b];
+  TARGET(OP_SET_GLOBAL) {
+    EnlngVal sv = regs[code[ip].u.r.b];
+    enlng_str_mark_shared(sv);
+    globals[code[ip].a] = sv;
     DISPATCH_NEXT();
+  }
 
   TARGET(OP_SET_GLOBAL_DECL) {
     uint16_t gid = code[ip].a;
@@ -3039,20 +3102,24 @@ static void vm_exec(VM *vm, int entry_fp) {
       VM_FAIL_FMT("There is no name '%s' at the top of the program to change. "
                   "Make it there first, for example: remember %s as 0", nm, nm);
     }
-    globals[gid] = regs[code[ip].u.r.b];
+    EnlngVal sv = regs[code[ip].u.r.b];
+    enlng_str_mark_shared(sv);
+    globals[gid] = sv;
     DISPATCH_NEXT();
   }
 
   TARGET(OP_SET_MAYBE_GLOBAL) {
     VMMaybeGlobal *mg = &vm->maybe_gls[code[ip].u.imm];
+    EnlngVal sv = regs[code[ip].a];
+    enlng_str_mark_shared(sv);
     if (mg->cond_bit < 32 && (frame->global_mask & (1u << mg->cond_bit))) {
       if (globals[mg->gid].type == ENLNG_VAL_UNINIT) {
         VM_FAIL_FMT("There is no name '%s' at the top of the program to change. "
                     "Make it there first, for example: remember %s as 0", mg->name, mg->name);
       }
-      globals[mg->gid] = regs[code[ip].a];
+      globals[mg->gid] = sv;
     } else {
-      regs[mg->slot] = regs[code[ip].a];
+      regs[mg->slot] = sv;
     }
     DISPATCH_NEXT();
   }
@@ -3079,7 +3146,7 @@ static void vm_exec(VM *vm, int entry_fp) {
       }
     }
     VM_SAVE_IP();
-    regs[code[ip].a] = enlng_val_add(l, r);
+    regs[code[ip].a] = enlng_val_add_self(l, r);
     DISPATCH_NEXT();
   }
 
@@ -3179,7 +3246,7 @@ static void vm_exec(VM *vm, int entry_fp) {
       }
     }
     VM_SAVE_IP();
-    regs[code[ip].a] = enlng_val_add(l, r);
+    regs[code[ip].a] = enlng_val_add_self(l, r);
     DISPATCH_NEXT();
   }
 
@@ -3219,7 +3286,7 @@ static void vm_exec(VM *vm, int entry_fp) {
       }
     }
     VM_SAVE_IP();
-    globals[gm->gid] = enlng_val_add(cur, rv);
+    globals[gm->gid] = enlng_val_add_self(cur, rv);
     DISPATCH_NEXT();
   }
 
@@ -3504,8 +3571,11 @@ static void vm_exec(VM *vm, int entry_fp) {
     }
     EnlngVal *c_regs = vm->stack + new_base;
     int own = callee->own_count;
-    for (int i = 0; i < own; i++)
-      c_regs[i] = regs[arg_base + i];
+    for (int i = 0; i < own; i++) {
+      EnlngVal av = regs[arg_base + i];
+      enlng_str_mark_shared(av);
+      c_regs[i] = av;
+    }
     for (int i = own; i < callee->nregs; i++)
       c_regs[i] = vm_uninit();
 
@@ -3598,8 +3668,11 @@ static void vm_exec(VM *vm, int entry_fp) {
       regs = vm->stack + frame->base;
     }
     EnlngVal *c_regs = vm->stack + new_base;
-    for (int i = 0; i < own; i++)
-      c_regs[i] = i < cd->argc ? regs[cd->arg_base + i] : enlng_make_null();
+    for (int i = 0; i < own; i++) {
+      EnlngVal av = i < cd->argc ? regs[cd->arg_base + i] : enlng_make_null();
+      enlng_str_mark_shared(av);
+      c_regs[i] = av;
+    }
     for (int c = 0; c < h->ncap && own + c < callee->nregs; c++)
       c_regs[own + c] = h->caps[c];
     for (int i = own + h->ncap; i < callee->nregs; i++)
@@ -3675,8 +3748,11 @@ static void vm_exec(VM *vm, int entry_fp) {
           regs = vm->stack + frame->base;
         }
         EnlngVal *c_regs = vm->stack + new_base;
-        for (int i = 0; i < own; i++)
-          c_regs[i] = i < cd->argc ? regs[cd->arg_base + i] : enlng_make_null();
+        for (int i = 0; i < own; i++) {
+          EnlngVal av = i < cd->argc ? regs[cd->arg_base + i] : enlng_make_null();
+          enlng_str_mark_shared(av);
+          c_regs[i] = av;
+        }
         for (int c = 0; c < h->ncap && own + c < callee->nregs; c++)
           c_regs[own + c] = h->caps[c];
         for (int i = own + h->ncap; i < callee->nregs; i++)
@@ -3795,14 +3871,18 @@ static void vm_exec(VM *vm, int entry_fp) {
     regs[code[ip].a] = enlng_make_map(enlng_map_create());
     DISPATCH_NEXT();
 
-  TARGET(OP_MAP_SET_KEY)
+  TARGET(OP_MAP_SET_KEY) {
     VM_SAVE_IP();
-    enlng_map_set(regs[code[ip].a], consts[code[ip].u.r.b].as.s, regs[code[ip].u.r.c]);
+    const char *ks = consts[code[ip].u.r.b].as.s;
+    enlng_map_set_len(regs[code[ip].a], ks, enlng_str_len(ks), regs[code[ip].u.r.c]);
     DISPATCH_NEXT();
+  }
 
-  TARGET(OP_MAP_GET_STR)
-    regs[code[ip].a] = enlng_map_get(regs[code[ip].u.r.b], consts[code[ip].u.r.c].as.s);
+  TARGET(OP_MAP_GET_STR) {
+    const char *ks = consts[code[ip].u.r.c].as.s;
+    regs[code[ip].a] = enlng_map_get_len(regs[code[ip].u.r.b], ks, enlng_str_len(ks));
     DISPATCH_NEXT();
+  }
 
   TARGET(OP_INDEX_GET) {
     EnlngVal c = regs[code[ip].u.r.b];
@@ -3814,8 +3894,8 @@ static void vm_exec(VM *vm, int entry_fp) {
       regs[code[ip].a] = (idx >= 0 && idx < c.as.l->count) ? c.as.l->items[idx] : enlng_make_null();
       DISPATCH_NEXT();
     }
-    if (__builtin_expect(c.type == ENLNG_VAL_MAP && k.type == ENLNG_VAL_STRING, 0)) {
-      regs[code[ip].a] = enlng_map_get(c, k.as.s);
+    if (__builtin_expect(c.type == ENLNG_VAL_MAP && k.type == ENLNG_VAL_STRING && k.as.s, 0)) {
+      regs[code[ip].a] = enlng_map_get_len(c, k.as.s, enlng_str_len(k.as.s));
       DISPATCH_NEXT();
     }
     VM_SAVE_IP();
@@ -3832,9 +3912,15 @@ static void vm_exec(VM *vm, int entry_fp) {
       if (idx < 0)
         idx += c.as.l->count;
       if (__builtin_expect(idx >= 0 && idx < c.as.l->count, 1)) {
+        enlng_str_mark_shared(v);
         c.as.l->items[idx] = v;
         DISPATCH_NEXT();
       }
+    }
+    if (__builtin_expect(c.type == ENLNG_VAL_MAP && k.type == ENLNG_VAL_STRING && k.as.s, 0)) {
+      VM_SAVE_IP();
+      enlng_map_set_len(c, k.as.s, enlng_str_len(k.as.s), v);
+      DISPATCH_NEXT();
     }
     VM_SAVE_IP();
     enlng_container_set(c, k, v);
