@@ -43,6 +43,9 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#if !defined(ENLNG_NO_DLOPEN)
+#include <dlfcn.h>
+#endif
 #endif
 #endif
 
@@ -142,6 +145,18 @@ struct EnlngVal {
     EnlngFunc *fn;
   } as;
 };
+
+#ifndef ENLNG_FFI_TYPES_DEFINED
+#define ENLNG_FFI_TYPES_DEFINED
+typedef enum {
+  ENLNG_FFI_VOID = 0,
+  ENLNG_FFI_I64  = 1,
+  ENLNG_FFI_I32  = 2,
+  ENLNG_FFI_F64  = 3,
+  ENLNG_FFI_CSTR = 4,
+  ENLNG_FFI_PTR  = 5
+} EnlngFfiType;
+#endif
 
 /* A function used as a value. An inner function or `function with x: ...`
    keeps the values its outer names had when it was made (caps); they are
@@ -1128,6 +1143,42 @@ static inline bool enlng_gc_due(void) {
   if (enlng_gc_new > 100000 && enlng_gc_new > enlng_gc_live)
     return true;
   return enlng_gc_bytes_new > ((size_t)64 << 20) && enlng_gc_bytes_new > enlng_gc_bytes_live;
+}
+
+/* Values the collector must keep while run together waits for its threads */
+static EnlngVal enlng_gc_extra[256];
+static int enlng_gc_nextra = 0;
+
+/* --- Native C-codegen shadow-root GC API --- */
+typedef struct EnlngRootFrame {
+  struct EnlngRootFrame *prev;
+  EnlngVal **slots;
+  int count;
+} EnlngRootFrame;
+static EnlngRootFrame *enlng_native_roots = NULL;
+static EnlngVal **enlng_native_globals = NULL;
+static int enlng_native_global_count = 0;
+
+static inline void enlng_gc_collect_native(void) {
+  if (!enlng_gc_due())
+    return;
+  if (enlng_native_globals) {
+    for (int i = 0; i < enlng_native_global_count; i++) {
+      if (enlng_native_globals[i])
+        enlng_gc_mark_val(*enlng_native_globals[i]);
+    }
+  }
+  for (EnlngRootFrame *f = enlng_native_roots; f; f = f->prev) {
+    if (f->slots) {
+      for (int j = 0; j < f->count; j++) {
+        if (f->slots[j])
+          enlng_gc_mark_val(*f->slots[j]);
+      }
+    }
+  }
+  for (int i = 0; i < enlng_gc_nextra; i++)
+    enlng_gc_mark_val(enlng_gc_extra[i]);
+  enlng_gc_sweep();
 }
 
 /* --- Container Length --- */
@@ -5080,6 +5131,10 @@ static inline EnlngVal enlng_builtin_is_kind(EnlngVal v, EnlngVal kind) {
     r = enlng_is_num(v);
   else if (strcmp(k, "whole number") == 0)
     r = enlng_is_whole(v);
+  else if (strcmp(k, "small number") == 0)
+    r = v.type == ENLNG_VAL_INT && v.as.i >= -2147483648LL && v.as.i <= 2147483647LL;
+  else if (strcmp(k, "pointer") == 0)
+    r = v.type == ENLNG_VAL_NULL || v.type == ENLNG_VAL_INT;
   else if (strcmp(k, "decimal") == 0)
     r = v.type == ENLNG_VAL_FLOAT;
   else if (strcmp(k, "text") == 0)
@@ -5091,6 +5146,562 @@ static inline EnlngVal enlng_builtin_is_kind(EnlngVal v, EnlngVal kind) {
   else if (strcmp(k, "function") == 0)
     r = v.type == ENLNG_VAL_FUNC;
   return enlng_make_bool(r);
+}
+
+/* --- Cross-Platform C FFI Loader & ABI Dispatcher --- */
+#if !defined(__EMSCRIPTEN__) && !defined(ENLNG_NO_DLOPEN)
+#define ENLNG_FFI_MAX_LIBS 64
+#define ENLNG_FFI_MAX_SYMS 256
+
+typedef struct {
+  char *name;
+  void *handle;
+} EnlngFfiLibCache;
+
+typedef struct {
+  char *lib;
+  char *sym;
+  void *fn;
+} EnlngFfiSymCache;
+
+static EnlngFfiLibCache enlng_ffi_libs[ENLNG_FFI_MAX_LIBS];
+static int enlng_ffi_lib_count = 0;
+static EnlngFfiSymCache enlng_ffi_syms[ENLNG_FFI_MAX_SYMS];
+static int enlng_ffi_sym_count = 0;
+static int enlng_ffi_sym_next = 0;
+
+static inline char *enlng_ffi_dup_str(const char *s) {
+  size_t n = strlen(s) + 1;
+  char *p = (char *)malloc(n);
+  if (!p)
+    enlng_out_of_memory(n);
+  memcpy(p, s, n);
+  return p;
+}
+
+static inline void *enlng_ffi_cache_find_lib(const char *name) {
+  for (int i = 0; i < enlng_ffi_lib_count; i++) {
+    if (strcmp(enlng_ffi_libs[i].name, name) == 0)
+      return enlng_ffi_libs[i].handle;
+  }
+  return NULL;
+}
+
+static inline void enlng_ffi_cache_add_lib(const char *name, void *handle) {
+  if (!handle || enlng_ffi_lib_count >= ENLNG_FFI_MAX_LIBS)
+    return;
+  enlng_ffi_libs[enlng_ffi_lib_count].name = enlng_ffi_dup_str(name);
+  enlng_ffi_libs[enlng_ffi_lib_count].handle = handle;
+  enlng_ffi_lib_count++;
+}
+
+static inline void *enlng_ffi_cache_find_sym(const char *lib, const char *sym) {
+  for (int i = 0; i < enlng_ffi_sym_count; i++) {
+    if (strcmp(enlng_ffi_syms[i].lib, lib) == 0 &&
+        strcmp(enlng_ffi_syms[i].sym, sym) == 0)
+      return enlng_ffi_syms[i].fn;
+  }
+  return NULL;
+}
+
+static inline void enlng_ffi_cache_add_sym(const char *lib, const char *sym, void *fn) {
+  if (!fn)
+    return;
+  int idx;
+  if (enlng_ffi_sym_count < ENLNG_FFI_MAX_SYMS) {
+    idx = enlng_ffi_sym_count++;
+  } else {
+    idx = enlng_ffi_sym_next;
+    enlng_ffi_sym_next = (enlng_ffi_sym_next + 1) % ENLNG_FFI_MAX_SYMS;
+    free(enlng_ffi_syms[idx].lib);
+    free(enlng_ffi_syms[idx].sym);
+  }
+  enlng_ffi_syms[idx].lib = enlng_ffi_dup_str(lib);
+  enlng_ffi_syms[idx].sym = enlng_ffi_dup_str(sym);
+  enlng_ffi_syms[idx].fn = fn;
+}
+
+#ifdef _WIN32
+static inline HMODULE enlng_ffi_win_load(const char *dll_name) {
+  void *cached = enlng_ffi_cache_find_lib(dll_name);
+  if (cached)
+    return (HMODULE)cached;
+  HMODULE h = LoadLibraryA(dll_name);
+  if (h)
+    enlng_ffi_cache_add_lib(dll_name, (void *)h);
+  return h;
+}
+
+static inline void *enlng_ffi_win_proc(HMODULE h, const char *sym) {
+  union {
+    FARPROC fp;
+    void *p;
+  } u;
+  u.p = NULL;
+  u.fp = GetProcAddress(h, sym);
+  return u.p;
+}
+#else
+static inline void *enlng_ffi_posix_open(const char *path) {
+  void *cached = enlng_ffi_cache_find_lib(path);
+  if (cached)
+    return cached;
+  void *h = dlopen(path, RTLD_LAZY);
+  if (h)
+    enlng_ffi_cache_add_lib(path, h);
+  return h;
+}
+#endif
+#endif /* !__EMSCRIPTEN__ && !ENLNG_NO_DLOPEN */
+
+static inline void *enlng_ffi_sym(const char *lib, const char *sym) {
+#if defined(__EMSCRIPTEN__) || defined(ENLNG_NO_DLOPEN)
+  (void)lib;
+  (void)sym;
+  enlng_throw("C library calls are not available in this environment.");
+  return NULL;
+#else
+  char msg[384];
+  if (!lib || !lib[0]) {
+    enlng_throw("C library call needs a library name.");
+    return NULL;
+  }
+  if (!sym || !sym[0]) {
+    enlng_throw("C library call needs a function name.");
+    return NULL;
+  }
+  void *fn = enlng_ffi_cache_find_sym(lib, sym);
+  if (fn)
+    return fn;
+#ifdef _WIN32
+  bool is_std_alias = strcmp(lib, "libm") == 0 || strcmp(lib, "m") == 0 ||
+                      strcmp(lib, "libc") == 0 || strcmp(lib, "c") == 0;
+  if (is_std_alias) {
+    HMODULE h_ucrt = enlng_ffi_win_load("ucrtbase.dll");
+    if (h_ucrt)
+      fn = enlng_ffi_win_proc(h_ucrt, sym);
+    HMODULE h_msvc = NULL;
+    if (!fn) {
+      h_msvc = enlng_ffi_win_load("msvcrt.dll");
+      if (h_msvc)
+        fn = enlng_ffi_win_proc(h_msvc, sym);
+    }
+    if (!h_ucrt && !h_msvc) {
+      snprintf(msg, sizeof(msg),
+               "Could not open C library '%.160s' (ucrtbase.dll / msvcrt.dll).", lib);
+      enlng_throw(msg);
+      return NULL;
+    }
+    if (!fn) {
+      snprintf(msg, sizeof(msg),
+               "Could not find C function '%.120s' in library '%.120s'.", sym, lib);
+      enlng_throw(msg);
+      return NULL;
+    }
+  } else {
+    HMODULE h = enlng_ffi_win_load(lib);
+    if (!h) {
+      size_t n = strlen(lib);
+      char *alt = (char *)malloc(n + 5);
+      if (!alt)
+        enlng_out_of_memory(n + 5);
+      memcpy(alt, lib, n);
+      memcpy(alt + n, ".dll", 5);
+      h = enlng_ffi_win_load(alt);
+      free(alt);
+    }
+    if (!h) {
+      snprintf(msg, sizeof(msg), "Could not open C library '%.200s'.", lib);
+      enlng_throw(msg);
+      return NULL;
+    }
+    fn = enlng_ffi_win_proc(h, sym);
+    if (!fn) {
+      snprintf(msg, sizeof(msg),
+               "Could not find C function '%.120s' in library '%.120s'.", sym, lib);
+      enlng_throw(msg);
+      return NULL;
+    }
+  }
+#else
+  void *h = NULL;
+  if (strcmp(lib, "libm") == 0 || strcmp(lib, "m") == 0) {
+#ifdef __APPLE__
+    h = enlng_ffi_posix_open("libSystem.B.dylib");
+#else
+    h = enlng_ffi_posix_open("libm.so.6");
+    if (!h)
+      h = enlng_ffi_posix_open("libm.so");
+#endif
+  } else if (strcmp(lib, "libc") == 0 || strcmp(lib, "c") == 0) {
+#ifdef __APPLE__
+    h = enlng_ffi_posix_open("libSystem.B.dylib");
+#else
+    h = enlng_ffi_posix_open("libc.so.6");
+    if (!h)
+      h = enlng_ffi_posix_open("libc.so");
+#endif
+  } else {
+    h = enlng_ffi_posix_open(lib);
+  }
+  if (!h) {
+    snprintf(msg, sizeof(msg), "Could not open C library '%.200s'.", lib);
+    enlng_throw(msg);
+    return NULL;
+  }
+  (void)dlerror();
+  fn = dlsym(h, sym);
+  if (!fn) {
+    snprintf(msg, sizeof(msg),
+             "Could not find C function '%.120s' in library '%.120s'.", sym, lib);
+    enlng_throw(msg);
+    return NULL;
+  }
+#endif
+  enlng_ffi_cache_add_sym(lib, sym, fn);
+  return fn;
+#endif
+}
+
+#define ENLNG_FFI_CALL_CASE(ret_t, fn_ptr, TYPES, VALS)                        \
+  do {                                                                         \
+    switch (ret_t) {                                                           \
+    case ENLNG_FFI_VOID: {                                                     \
+      typedef void (*enlng_fn_t) TYPES;                                        \
+      enlng_fn_t enlng_f_;                                                     \
+      memcpy(&enlng_f_, &(fn_ptr), sizeof(enlng_f_));                          \
+      enlng_f_ VALS;                                                           \
+      return enlng_make_null();                                                \
+    }                                                                          \
+    case ENLNG_FFI_I64: {                                                      \
+      typedef int64_t (*enlng_fn_t) TYPES;                                     \
+      enlng_fn_t enlng_f_;                                                     \
+      memcpy(&enlng_f_, &(fn_ptr), sizeof(enlng_f_));                          \
+      return enlng_make_int(enlng_f_ VALS);                                    \
+    }                                                                          \
+    case ENLNG_FFI_I32: {                                                      \
+      typedef int32_t (*enlng_fn_t) TYPES;                                     \
+      enlng_fn_t enlng_f_;                                                     \
+      memcpy(&enlng_f_, &(fn_ptr), sizeof(enlng_f_));                          \
+      return enlng_make_int((int64_t)(int32_t)enlng_f_ VALS);                  \
+    }                                                                          \
+    case ENLNG_FFI_F64: {                                                      \
+      typedef double (*enlng_fn_t) TYPES;                                      \
+      enlng_fn_t enlng_f_;                                                     \
+      memcpy(&enlng_f_, &(fn_ptr), sizeof(enlng_f_));                          \
+      return enlng_make_float(enlng_f_ VALS);                                  \
+    }                                                                          \
+    case ENLNG_FFI_CSTR: {                                                     \
+      typedef const char *(*enlng_fn_t) TYPES;                                 \
+      enlng_fn_t enlng_f_;                                                     \
+      memcpy(&enlng_f_, &(fn_ptr), sizeof(enlng_f_));                          \
+      const char *enlng_r_ = enlng_f_ VALS;                                    \
+      return enlng_r_ ? enlng_make_string(enlng_r_) : enlng_make_null();       \
+    }                                                                          \
+    case ENLNG_FFI_PTR: {                                                      \
+      typedef void *(*enlng_fn_t) TYPES;                                       \
+      enlng_fn_t enlng_f_;                                                     \
+      memcpy(&enlng_f_, &(fn_ptr), sizeof(enlng_f_));                          \
+      void *enlng_r_ = enlng_f_ VALS;                                          \
+      return enlng_r_ ? enlng_make_int((int64_t)(intptr_t)enlng_r_)            \
+                      : enlng_make_null();                                     \
+    }                                                                          \
+    default:                                                                   \
+      enlng_throw("Unknown C library return kind.");                           \
+      return enlng_make_null();                                                \
+    }                                                                          \
+  } while (0)
+
+#if !defined(__i386__) && !defined(_M_IX86)
+#define ENLNG_FFI_T0 int64_t
+#define ENLNG_FFI_T1 double
+#define ENLNG_FFI_V0(i) ia[i]
+#define ENLNG_FFI_V1(i) da[i]
+
+#define ENLNG_FFI_S1(b0)                                                       \
+  case (b0):                                                                   \
+    ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_T##b0),                       \
+                        (ENLNG_FFI_V##b0(0)));                                 \
+    break;
+#define ENLNG_FFI_S2(b1, b0)                                                   \
+  case (((b1) << 1) | (b0)):                                                   \
+    ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_T##b0, ENLNG_FFI_T##b1),      \
+                        (ENLNG_FFI_V##b0(0), ENLNG_FFI_V##b1(1)));             \
+    break;
+#define ENLNG_FFI_S3(b2, b1, b0)                                               \
+  case (((b2) << 2) | ((b1) << 1) | (b0)):                                     \
+    ENLNG_FFI_CALL_CASE(                                                       \
+        ret_type, fn, (ENLNG_FFI_T##b0, ENLNG_FFI_T##b1, ENLNG_FFI_T##b2),     \
+        (ENLNG_FFI_V##b0(0), ENLNG_FFI_V##b1(1), ENLNG_FFI_V##b2(2)));         \
+    break;
+#define ENLNG_FFI_S4(b3, b2, b1, b0)                                           \
+  case (((b3) << 3) | ((b2) << 2) | ((b1) << 1) | (b0)):                       \
+    ENLNG_FFI_CALL_CASE(ret_type, fn,                                          \
+                        (ENLNG_FFI_T##b0, ENLNG_FFI_T##b1, ENLNG_FFI_T##b2,    \
+                         ENLNG_FFI_T##b3),                                     \
+                        (ENLNG_FFI_V##b0(0), ENLNG_FFI_V##b1(1),               \
+                         ENLNG_FFI_V##b2(2), ENLNG_FFI_V##b3(3)));             \
+    break;
+#define ENLNG_FFI_S5(b4, b3, b2, b1, b0)                                       \
+  case (((b4) << 4) | ((b3) << 3) | ((b2) << 2) | ((b1) << 1) | (b0)):         \
+    ENLNG_FFI_CALL_CASE(ret_type, fn,                                          \
+                        (ENLNG_FFI_T##b0, ENLNG_FFI_T##b1, ENLNG_FFI_T##b2,    \
+                         ENLNG_FFI_T##b3, ENLNG_FFI_T##b4),                    \
+                        (ENLNG_FFI_V##b0(0), ENLNG_FFI_V##b1(1),               \
+                         ENLNG_FFI_V##b2(2), ENLNG_FFI_V##b3(3),               \
+                         ENLNG_FFI_V##b4(4)));                                 \
+    break;
+#define ENLNG_FFI_S6(b5, b4, b3, b2, b1, b0)                                   \
+  case (((b5) << 5) | ((b4) << 4) | ((b3) << 3) | ((b2) << 2) | ((b1) << 1) |  \
+        (b0)):                                                                 \
+    ENLNG_FFI_CALL_CASE(                                                       \
+        ret_type, fn,                                                          \
+        (ENLNG_FFI_T##b0, ENLNG_FFI_T##b1, ENLNG_FFI_T##b2, ENLNG_FFI_T##b3,   \
+         ENLNG_FFI_T##b4, ENLNG_FFI_T##b5),                                    \
+        (ENLNG_FFI_V##b0(0), ENLNG_FFI_V##b1(1), ENLNG_FFI_V##b2(2),           \
+         ENLNG_FFI_V##b3(3), ENLNG_FFI_V##b4(4), ENLNG_FFI_V##b5(5)));         \
+    break;
+
+#define ENLNG_FFI_X1(M) M(0) M(1)
+#define ENLNG_FFI_X2_0(M, b1) M(b1, 0) M(b1, 1)
+#define ENLNG_FFI_X2(M) ENLNG_FFI_X2_0(M, 0) ENLNG_FFI_X2_0(M, 1)
+#define ENLNG_FFI_X3_0(M, b2, b1) M(b2, b1, 0) M(b2, b1, 1)
+#define ENLNG_FFI_X3_1(M, b2) ENLNG_FFI_X3_0(M, b2, 0) ENLNG_FFI_X3_0(M, b2, 1)
+#define ENLNG_FFI_X3(M) ENLNG_FFI_X3_1(M, 0) ENLNG_FFI_X3_1(M, 1)
+#define ENLNG_FFI_X4_0(M, b3, b2, b1) M(b3, b2, b1, 0) M(b3, b2, b1, 1)
+#define ENLNG_FFI_X4_1(M, b3, b2) ENLNG_FFI_X4_0(M, b3, b2, 0) ENLNG_FFI_X4_0(M, b3, b2, 1)
+#define ENLNG_FFI_X4_2(M, b3) ENLNG_FFI_X4_1(M, b3, 0) ENLNG_FFI_X4_1(M, b3, 1)
+#define ENLNG_FFI_X4(M) ENLNG_FFI_X4_2(M, 0) ENLNG_FFI_X4_2(M, 1)
+#define ENLNG_FFI_X5_0(M, b4, b3, b2, b1) M(b4, b3, b2, b1, 0) M(b4, b3, b2, b1, 1)
+#define ENLNG_FFI_X5_1(M, b4, b3, b2) ENLNG_FFI_X5_0(M, b4, b3, b2, 0) ENLNG_FFI_X5_0(M, b4, b3, b2, 1)
+#define ENLNG_FFI_X5_2(M, b4, b3) ENLNG_FFI_X5_1(M, b4, b3, 0) ENLNG_FFI_X5_1(M, b4, b3, 1)
+#define ENLNG_FFI_X5_3(M, b4) ENLNG_FFI_X5_2(M, b4, 0) ENLNG_FFI_X5_2(M, b4, 1)
+#define ENLNG_FFI_X5(M) ENLNG_FFI_X5_3(M, 0) ENLNG_FFI_X5_3(M, 1)
+#define ENLNG_FFI_X6_0(M, b5, b4, b3, b2, b1) M(b5, b4, b3, b2, b1, 0) M(b5, b4, b3, b2, b1, 1)
+#define ENLNG_FFI_X6_1(M, b5, b4, b3, b2) ENLNG_FFI_X6_0(M, b5, b4, b3, b2, 0) ENLNG_FFI_X6_0(M, b5, b4, b3, b2, 1)
+#define ENLNG_FFI_X6_2(M, b5, b4, b3) ENLNG_FFI_X6_1(M, b5, b4, b3, 0) ENLNG_FFI_X6_1(M, b5, b4, b3, 1)
+#define ENLNG_FFI_X6_3(M, b5, b4) ENLNG_FFI_X6_2(M, b5, b4, 0) ENLNG_FFI_X6_2(M, b5, b4, 1)
+#define ENLNG_FFI_X6_4(M, b5) ENLNG_FFI_X6_3(M, b5, 0) ENLNG_FFI_X6_3(M, b5, 1)
+#define ENLNG_FFI_X6(M) ENLNG_FFI_X6_4(M, 0) ENLNG_FFI_X6_4(M, 1)
+#endif
+
+static inline EnlngVal enlng_ffi_call(const char *lib, const char *sym, int argc,
+                                      const uint8_t *arg_types, uint8_t ret_type,
+                                      EnlngVal *args) {
+  char msg[320];
+  if (argc < 0 || argc > 6) {
+    snprintf(msg, sizeof(msg),
+             "C library function '%.120s' cannot take %d inputs (maximum is 6).",
+             sym ? sym : "", argc);
+    enlng_throw(msg);
+    return enlng_make_null();
+  }
+  if (argc > 0 && (!arg_types || !args)) {
+    enlng_throw("C library call is missing inputs.");
+    return enlng_make_null();
+  }
+  void *fn = enlng_ffi_sym(lib, sym);
+  if (!fn)
+    return enlng_make_null();
+  if (ret_type > ENLNG_FFI_PTR) {
+    enlng_throw("Unknown C library return kind.");
+    return enlng_make_null();
+  }
+
+#if defined(__i386__) || defined(_M_IX86)
+  /* 32-bit x86 cdecl: stack slots are 4-byte uint32_t words; I64/F64 take 2 words. */
+  uint32_t w[12];
+  int nw = 0;
+  for (int i = 0; i < argc; i++) {
+    EnlngVal v = args[i];
+    switch (arg_types[i]) {
+    case ENLNG_FFI_I64: {
+      if (v.type != ENLNG_VAL_INT) {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs a whole number, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      int64_t iv = v.as.i;
+      memcpy(&w[nw], &iv, 8);
+      nw += 2;
+      break;
+    }
+    case ENLNG_FFI_I32: {
+      if (v.type != ENLNG_VAL_INT) {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs a small number, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      int32_t iv32 = (int32_t)v.as.i;
+      w[nw++] = (uint32_t)iv32;
+      break;
+    }
+    case ENLNG_FFI_F64: {
+      double dv = 0.0;
+      if (v.type == ENLNG_VAL_FLOAT)
+        dv = v.as.f;
+      else if (v.type == ENLNG_VAL_INT)
+        dv = (double)v.as.i;
+      else {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs a number, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      memcpy(&w[nw], &dv, 8);
+      nw += 2;
+      break;
+    }
+    case ENLNG_FFI_CSTR: {
+      if (v.type == ENLNG_VAL_STRING)
+        w[nw++] = (uint32_t)(uintptr_t)v.as.s;
+      else if (v.type == ENLNG_VAL_NULL)
+        w[nw++] = 0u;
+      else {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs text, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      break;
+    }
+    case ENLNG_FFI_PTR: {
+      if (v.type == ENLNG_VAL_NULL)
+        w[nw++] = 0u;
+      else if (v.type == ENLNG_VAL_INT)
+        w[nw++] = (uint32_t)(uintptr_t)v.as.i;
+      else {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs a pointer, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      break;
+    }
+    default:
+      enlng_throw("Unknown C library input kind.");
+      return enlng_make_null();
+    }
+  }
+  switch (nw) {
+  case 0:  ENLNG_FFI_CALL_CASE(ret_type, fn, (void), ());
+  case 1:  ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t), (w[0]));
+  case 2:  ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t), (w[0], w[1]));
+  case 3:  ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2]));
+  case 4:  ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3]));
+  case 5:  ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4]));
+  case 6:  ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5]));
+  case 7:  ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6]));
+  case 8:  ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]));
+  case 9:  ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8]));
+  case 10: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]));
+  case 11: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10]));
+  case 12: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]));
+  }
+#else
+  int64_t ia[6] = {0, 0, 0, 0, 0, 0};
+  double da[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  unsigned fmask = 0;
+  for (int i = 0; i < argc; i++) {
+    EnlngVal v = args[i];
+    switch (arg_types[i]) {
+    case ENLNG_FFI_I64:
+      if (v.type != ENLNG_VAL_INT) {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs a whole number, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      ia[i] = v.as.i;
+      break;
+    case ENLNG_FFI_I32:
+      if (v.type != ENLNG_VAL_INT) {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs a small number, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      ia[i] = (int64_t)(int32_t)v.as.i;
+      break;
+    case ENLNG_FFI_F64:
+      if (v.type == ENLNG_VAL_FLOAT)
+        da[i] = v.as.f;
+      else if (v.type == ENLNG_VAL_INT)
+        da[i] = (double)v.as.i;
+      else {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs a number, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      fmask |= (1u << i);
+      break;
+    case ENLNG_FFI_CSTR:
+      if (v.type == ENLNG_VAL_STRING)
+        ia[i] = (int64_t)(intptr_t)v.as.s;
+      else if (v.type == ENLNG_VAL_NULL)
+        ia[i] = 0;
+      else {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs text, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      break;
+    case ENLNG_FFI_PTR:
+      if (v.type == ENLNG_VAL_NULL)
+        ia[i] = 0;
+      else if (v.type == ENLNG_VAL_INT)
+        ia[i] = (int64_t)(intptr_t)v.as.i;
+      else {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs a pointer, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      break;
+    default:
+      enlng_throw("Unknown C library input kind.");
+      return enlng_make_null();
+    }
+  }
+  switch (argc) {
+  case 0:
+    ENLNG_FFI_CALL_CASE(ret_type, fn, (void), ());
+    break;
+  case 1:
+    switch (fmask) { ENLNG_FFI_X1(ENLNG_FFI_S1) }
+    break;
+  case 2:
+    switch (fmask) { ENLNG_FFI_X2(ENLNG_FFI_S2) }
+    break;
+  case 3:
+    switch (fmask) { ENLNG_FFI_X3(ENLNG_FFI_S3) }
+    break;
+  case 4:
+    switch (fmask) { ENLNG_FFI_X4(ENLNG_FFI_S4) }
+    break;
+  case 5:
+    switch (fmask) { ENLNG_FFI_X5(ENLNG_FFI_S5) }
+    break;
+  case 6:
+    switch (fmask) { ENLNG_FFI_X6(ENLNG_FFI_S6) }
+    break;
+  }
+#endif
+  return enlng_make_null();
 }
 
 /* --- Bytes ------------------------------------------------------------- */
@@ -5456,10 +6067,6 @@ static inline EnlngVal enlng_builtin_serve(EnlngVal fn, EnlngVal port) {
   enlng_sk_close(s);
   return enlng_make_null();
 }
-
-/* Values the collector must keep while run together waits for its threads */
-static EnlngVal enlng_gc_extra[256];
-static int enlng_gc_nextra = 0;
 
 /* The interpreter runs a function value in a new thread through this; the
    generated program leaves it NULL and uses enlng_call_hook. On an error it

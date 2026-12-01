@@ -672,10 +672,20 @@ bool lexer_tokenize(Lexer *lexer) {
         skip_spaces_only(lexer);
         if (match_word(lexer, "than")) {
           skip_spaces_only(lexer);
-          if (match_word(lexer, "or") && match_word(lexer, "equal") &&
-              match_word(lexer, "to")) {
-            add_token(lexer, ENLNG_TOKEN_GTE, ">=", start_line, start_col);
-            continue;
+          size_t save_c = lexer->cursor;
+          int save_l = lexer->line, save_col = lexer->col;
+          if (match_word(lexer, "or")) {
+            skip_spaces_only(lexer);
+            if (match_word(lexer, "equal")) {
+              skip_spaces_only(lexer);
+              if (match_word(lexer, "to")) {
+                add_token(lexer, ENLNG_TOKEN_GTE, ">=", start_line, start_col);
+                continue;
+              }
+            }
+            lexer->cursor = save_c;
+            lexer->line = save_l;
+            lexer->col = save_col;
           }
           add_token(lexer, ENLNG_TOKEN_GT, ">", start_line, start_col);
           continue;
@@ -685,10 +695,20 @@ bool lexer_tokenize(Lexer *lexer) {
         skip_spaces_only(lexer);
         if (match_word(lexer, "than")) {
           skip_spaces_only(lexer);
-          if (match_word(lexer, "or") && match_word(lexer, "equal") &&
-              match_word(lexer, "to")) {
-            add_token(lexer, ENLNG_TOKEN_LTE, "<=", start_line, start_col);
-            continue;
+          size_t save_c = lexer->cursor;
+          int save_l = lexer->line, save_col = lexer->col;
+          if (match_word(lexer, "or")) {
+            skip_spaces_only(lexer);
+            if (match_word(lexer, "equal")) {
+              skip_spaces_only(lexer);
+              if (match_word(lexer, "to")) {
+                add_token(lexer, ENLNG_TOKEN_LTE, "<=", start_line, start_col);
+                continue;
+              }
+            }
+            lexer->cursor = save_c;
+            lexer->line = save_l;
+            lexer->col = save_col;
           }
           add_token(lexer, ENLNG_TOKEN_LT, "<", start_line, start_col);
           continue;
@@ -707,9 +727,17 @@ bool lexer_tokenize(Lexer *lexer) {
       }
       if (match_word(lexer, "not")) {
         skip_spaces_only(lexer);
-        if (match_word(lexer, "equal") && match_word(lexer, "to")) {
-          add_token(lexer, ENLNG_TOKEN_NEQ, "!=", start_line, start_col);
-          continue;
+        size_t save_c = lexer->cursor;
+        int save_l = lexer->line, save_col = lexer->col;
+        if (match_word(lexer, "equal")) {
+          skip_spaces_only(lexer);
+          if (match_word(lexer, "to")) {
+            add_token(lexer, ENLNG_TOKEN_NEQ, "!=", start_line, start_col);
+            continue;
+          }
+          lexer->cursor = save_c;
+          lexer->line = save_l;
+          lexer->col = save_col;
         }
         add_token(lexer, ENLNG_TOKEN_NEQ, "!=", start_line, start_col);
         continue;

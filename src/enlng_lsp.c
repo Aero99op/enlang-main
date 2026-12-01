@@ -349,8 +349,8 @@ static int lsp_defs(const char *text, LspDef *out, int max) {
     while (i < len && (l[i] == ' ' || l[i] == '\t')) i++;
     int indent = i;
     static const struct { const char *w; int kind; } heads[] = {
-        {"function", 12}, {"method", 6}, {"blueprint", 5}, {"class", 5},
-        {"remember", 13}, {"freeze", 14}};
+        {"function", 12}, {"define", 12}, {"action", 12}, {"method", 6},
+        {"blueprint", 5}, {"class", 5}, {"remember", 13}, {"freeze", 14}};
     for (size_t h = 0; h < sizeof(heads) / sizeof(heads[0]); h++) {
       size_t wl = strlen(heads[h].w);
       if (i + (int)wl >= len || strncmp(l + i, heads[h].w, wl) != 0 || l[i + wl] != ' ') continue;
@@ -408,7 +408,8 @@ static const struct { const char *word; const char *doc; } LSP_DOCS[] = {
     {"blueprint", "`blueprint Name:`\nDescribes what a kind of object has and can do."},
     {"class", "`class Name:`\nMakes a kind of object."},
     {"method", "`method name with inputs:`\nA function that belongs to a class."},
-    {"is", "`x is 5`, `x is a number`, `x is in list`\nCompares, or checks the kind of a value (number, whole number, decimal, text, list, map, function)."},
+    {"is", "`x is 5`, `x is a number`, `x is in list`\nCompares, or checks the kind of a value (number, whole number, small number, decimal, text, list, map, pointer, function)."},
+    {"from", "`function name with x from \"libm\":`\nDeclares a C library function via FFI."},
     {"contains", "`list contains value`\nTrue when the value is in the list or text."},
     {"every", "`every n in list where n is greater than 10`\nMakes a list from the items that match. `n times 2 for every n in list` makes a list from every item."},
 };
@@ -423,9 +424,10 @@ static const char *LSP_BUILTINS[] = {
 
 static const char *LSP_KEYWORDS[] = {
     "remember", "freeze", "show", "display", "when", "otherwise", "for each", "for", "repeat",
-    "function", "give", "check that", "test", "try", "on error as", "fail", "use", "stop the program",
+    "function", "from", "give", "check that", "test", "try", "on error as", "fail", "use", "stop the program",
     "run together:", "ask", "swap", "sort", "serve", "blueprint", "class", "method", "global",
-    "is a number", "is a text", "is a list", "is a map", "is in", "contains", "every", "true",
+    "is a number", "is a whole number", "is a small number", "is a text", "is a list", "is a map",
+    "is a pointer", "is in", "contains", "every", "true",
     "false", "null", "and", "or", "not", "plus", "minus", "times", "divided by", "type enlng"};
 
 static const char *lsp_doc_for(const char *word) {
@@ -502,6 +504,186 @@ static void lsp_diagnose(LspDoc *d) {
   free(b.s);
 }
 
+typedef struct {
+  bool is_ffi;
+  char name[96];
+  char lib[128];
+  char sym[128];
+  char params[16][64];
+  char param_kinds[16][32];
+  int param_count;
+  char ret_kind[32];
+} LspFfiInfo;
+
+static int lsp_line_indent(const char *s, int len) {
+  int ind = 0;
+  for (int i = 0; i < len; i++) {
+    if (s[i] == ' ') ind++;
+    else if (s[i] == '\t') ind += 4;
+    else break;
+  }
+  return ind;
+}
+
+static bool lsp_tok_eq(const Token *t, const char *w) {
+  return t && t->type == ENLNG_TOKEN_IDENTIFIER && t->text && !strcmp(t->text, w);
+}
+
+static int lsp_read_kind(const Token *toks, int ntok, int idx, char *out, size_t sz) {
+  if (idx < ntok && (lsp_tok_eq(&toks[idx], "a") || lsp_tok_eq(&toks[idx], "an")))
+    idx++;
+  if (idx + 1 < ntok && lsp_tok_eq(&toks[idx], "whole") && lsp_tok_eq(&toks[idx + 1], "number")) {
+    snprintf(out, sz, "whole number");
+    return idx + 2;
+  }
+  if (idx + 1 < ntok && lsp_tok_eq(&toks[idx], "small") && lsp_tok_eq(&toks[idx + 1], "number")) {
+    snprintf(out, sz, "small number");
+    return idx + 2;
+  }
+  if (idx < ntok && (lsp_tok_eq(&toks[idx], "number") || lsp_tok_eq(&toks[idx], "decimal") ||
+                     lsp_tok_eq(&toks[idx], "text") || lsp_tok_eq(&toks[idx], "pointer"))) {
+    snprintf(out, sz, "%s", toks[idx].text);
+    return idx + 1;
+  }
+  return -1;
+}
+
+/* Inspect a function definition at def_line to extract C FFI signature metadata. */
+static bool lsp_get_ffi_info(const char *text, int def_line, LspFfiInfo *info) {
+  memset(info, 0, sizeof(*info));
+  int hdr_len = 0;
+  const char *start = lsp_line(text, def_line, &hdr_len);
+  int hdr_ind = lsp_line_indent(start, hdr_len);
+  const char *end = start + hdr_len;
+  const char *cur = end;
+  while (*cur) {
+    if (*cur == '\r') cur++;
+    if (*cur == '\n') cur++;
+    else break;
+    if (!*cur) break;
+    const char *ls = cur;
+    const char *le = ls;
+    while (*le && *le != '\n' && *le != '\r') le++;
+    int ll = (int)(le - ls);
+    int ind = lsp_line_indent(ls, ll);
+    int k = 0;
+    while (k < ll && (ls[k] == ' ' || ls[k] == '\t')) k++;
+    bool blank_or_comment = (k == ll || ls[k] == '#');
+    if (!blank_or_comment && ind <= hdr_ind) break;
+    end = le;
+    cur = le;
+  }
+  size_t slen = (size_t)(end - start);
+  char *snip = (char *)malloc(slen + 2);
+  memcpy(snip, start, slen);
+  snip[slen] = '\n';
+  snip[slen + 1] = '\0';
+
+  Lexer lx;
+  lexer_init(&lx, snip);
+  lexer_tokenize(&lx);
+
+  int i = 0, n = lx.token_count;
+  while (i < n && (lx.tokens[i].type == ENLNG_TOKEN_NEWLINE || lx.tokens[i].type == ENLNG_TOKEN_INDENT))
+    i++;
+  if (i >= n || lx.tokens[i].type != ENLNG_TOKEN_FUNCTION) {
+    lexer_free(&lx); free(snip); return false;
+  }
+  i++;
+  if (i >= n || lx.tokens[i].type != ENLNG_TOKEN_IDENTIFIER) {
+    lexer_free(&lx); free(snip); return false;
+  }
+  snprintf(info->name, sizeof(info->name), "%s", lx.tokens[i].text);
+  i++;
+  if (i < n && lx.tokens[i].type == ENLNG_TOKEN_WITH) {
+    i++;
+    while (i < n && lx.tokens[i].type == ENLNG_TOKEN_IDENTIFIER) {
+      if (info->param_count < 16) {
+        snprintf(info->params[info->param_count], 64, "%s", lx.tokens[i].text);
+        snprintf(info->param_kinds[info->param_count], 32, "unknown");
+        info->param_count++;
+      }
+      i++;
+      if (i < n && lx.tokens[i].type == ENLNG_TOKEN_COMMA) i++;
+      else break;
+    }
+  } else if (i < n && lx.tokens[i].type == ENLNG_TOKEN_LPAREN) {
+    i++;
+    while (i < n && lx.tokens[i].type == ENLNG_TOKEN_IDENTIFIER) {
+      if (info->param_count < 16) {
+        snprintf(info->params[info->param_count], 64, "%s", lx.tokens[i].text);
+        snprintf(info->param_kinds[info->param_count], 32, "unknown");
+        info->param_count++;
+      }
+      i++;
+      if (i < n && lx.tokens[i].type == ENLNG_TOKEN_COMMA) i++;
+      else break;
+    }
+    if (i < n && lx.tokens[i].type == ENLNG_TOKEN_RPAREN) i++;
+  }
+  if (i >= n || lx.tokens[i].type != ENLNG_TOKEN_FROM) {
+    lexer_free(&lx); free(snip); return false;
+  }
+  i++;
+  if (i >= n || lx.tokens[i].type != ENLNG_TOKEN_STRING_LITERAL) {
+    lexer_free(&lx); free(snip); return false;
+  }
+  snprintf(info->lib, sizeof(info->lib), "%s", lx.tokens[i].text);
+  i++;
+  if (i + 1 < n && lx.tokens[i].type == ENLNG_TOKEN_AS &&
+      lx.tokens[i + 1].type == ENLNG_TOKEN_STRING_LITERAL) {
+    snprintf(info->sym, sizeof(info->sym), "%s", lx.tokens[i + 1].text);
+    i += 2;
+  }
+  info->is_ffi = true;
+  snprintf(info->ret_kind, sizeof(info->ret_kind), "nothing");
+
+  while (i < n && lx.tokens[i].type != ENLNG_TOKEN_COLON) i++;
+  if (i < n && lx.tokens[i].type == ENLNG_TOKEN_COLON) i++;
+  while (i < n && lx.tokens[i].type != ENLNG_TOKEN_EOF) {
+    while (i < n && (lx.tokens[i].type == ENLNG_TOKEN_NEWLINE ||
+                     lx.tokens[i].type == ENLNG_TOKEN_INDENT ||
+                     lx.tokens[i].type == ENLNG_TOKEN_DEDENT))
+      i++;
+    if (i >= n || lx.tokens[i].type == ENLNG_TOKEN_EOF) break;
+    if (lsp_tok_eq(&lx.tokens[i], "check") && i + 2 < n &&
+        lx.tokens[i + 1].type == ENLNG_TOKEN_IDENTIFIER &&
+        lx.tokens[i + 2].type == ENLNG_TOKEN_EQ) {
+      const char *pname = lx.tokens[i + 1].text;
+      char kind_buf[32];
+      int next = lsp_read_kind(lx.tokens, n, i + 3, kind_buf, sizeof(kind_buf));
+      if (next > 0) {
+        for (int p = 0; p < info->param_count; p++) {
+          if (!strcmp(info->params[p], pname)) {
+            snprintf(info->param_kinds[p], 32, "%s", kind_buf);
+            break;
+          }
+        }
+        i = next;
+      }
+    } else if (lx.tokens[i].type == ENLNG_TOKEN_GIVE) {
+      i++;
+      if (i < n && (lx.tokens[i].type == ENLNG_TOKEN_NULL || lsp_tok_eq(&lx.tokens[i], "void"))) {
+        snprintf(info->ret_kind, sizeof(info->ret_kind), "nothing");
+        i++;
+      } else {
+        char kind_buf[32];
+        int next = lsp_read_kind(lx.tokens, n, i, kind_buf, sizeof(kind_buf));
+        if (next > 0) {
+          snprintf(info->ret_kind, sizeof(info->ret_kind), "%s", kind_buf);
+          i = next;
+        }
+      }
+    }
+    while (i < n && lx.tokens[i].type != ENLNG_TOKEN_NEWLINE && lx.tokens[i].type != ENLNG_TOKEN_EOF)
+      i++;
+  }
+
+  lexer_free(&lx);
+  free(snip);
+  return true;
+}
+
 static void lsp_hover(JV *id, JV *params) {
   JV *td = js_get(params, "textDocument"), *pos = js_get(params, "position");
   LspDoc *d = lsp_doc(js_str(td, "uri") ? js_str(td, "uri") : "");
@@ -515,6 +697,54 @@ static void lsp_hover(JV *id, JV *params) {
   LspBuf b = {0};
   for (int i = 0; i < nd; i++)
     if (!strcmp(defs[i].name, word) && defs[i].kind != 13) {
+      LspFfiInfo fi;
+      if (defs[i].kind == 12 && lsp_get_ffi_info(d->text, defs[i].line, &fi)) {
+        LspBuf md = {0};
+        lb_add(&md, "```enlng\nfunction ");
+        lb_add(&md, fi.name);
+        if (fi.param_count > 0) {
+          lb_add(&md, " with ");
+          for (int p = 0; p < fi.param_count; p++) {
+            if (p > 0) lb_add(&md, ", ");
+            lb_add(&md, fi.params[p]);
+          }
+        }
+        lb_add(&md, " from \"");
+        lb_add(&md, fi.lib);
+        lb_add(&md, "\"");
+        if (fi.sym[0] && strcmp(fi.sym, fi.name) != 0) {
+          lb_add(&md, " as \"");
+          lb_add(&md, fi.sym);
+          lb_add(&md, "\"");
+        }
+        lb_add(&md, "\n```\n");
+        if (fi.param_count > 0) {
+          lb_add(&md, "Parameters: ");
+          for (int p = 0; p < fi.param_count; p++) {
+            if (p > 0) lb_add(&md, ", ");
+            lb_add(&md, "`");
+            lb_add(&md, fi.params[p]);
+            lb_add(&md, "` (");
+            lb_add(&md, fi.param_kinds[p]);
+            lb_add(&md, ")");
+          }
+          lb_add(&md, "\n\n");
+        } else {
+          lb_add(&md, "Parameters: none\n\n");
+        }
+        lb_add(&md, "Returns: ");
+        lb_add(&md, fi.ret_kind);
+        lb_add(&md, "\n\nMade on line ");
+        lb_int(&md, defs[i].line + 1);
+        lb_add(&md, ".");
+        lb_add(&b, "{\"contents\":{\"kind\":\"markdown\",\"value\":");
+        lb_quote(&b, md.s);
+        lb_add(&b, "}}");
+        free(md.s);
+        lsp_reply(id, b.s);
+        free(b.s);
+        return;
+      }
       int len;
       const char *l = lsp_line(d->text, defs[i].line, &len);
       while (len > 0 && (*l == ' ' || *l == '\t')) { l++; len--; }
@@ -564,9 +794,19 @@ static void lsp_complete(JV *id, JV *params) {
   if (d) {
     LspDef defs[512];
     int nd = lsp_defs(d->text, defs, 512);
-    for (int i = 0; i < nd; i++)
+    for (int i = 0; i < nd; i++) {
+      char detail[160];
+      const char *det = defs[i].kind == 12 ? "function" : defs[i].kind == 5 ? "class" : "name";
+      if (defs[i].kind == 12) {
+        LspFfiInfo fi;
+        if (lsp_get_ffi_info(d->text, defs[i].line, &fi)) {
+          snprintf(detail, sizeof(detail), "C function from \"%s\"", fi.lib);
+          det = detail;
+        }
+      }
       lsp_item(&b, &first, defs[i].name, defs[i].kind == 12 ? 3 : defs[i].kind == 6 ? 2 : defs[i].kind == 5 ? 7 : 6,
-               defs[i].kind == 12 ? "function" : defs[i].kind == 5 ? "class" : "name");
+               det);
+    }
   }
   for (size_t i = 0; i < sizeof(LSP_BUILTINS) / sizeof(LSP_BUILTINS[0]); i++)
     lsp_item(&b, &first, LSP_BUILTINS[i], 3, "built-in");
@@ -629,6 +869,15 @@ static void lsp_symbols(JV *id, JV *params) {
       first = 0;
       lb_add(&b, "{\"name\":");
       lb_quote(&b, defs[i].name);
+      if (defs[i].kind == 12) {
+        LspFfiInfo fi;
+        if (lsp_get_ffi_info(d->text, defs[i].line, &fi)) {
+          char det[160];
+          snprintf(det, sizeof(det), "from \"%s\"", fi.lib);
+          lb_add(&b, ",\"detail\":");
+          lb_quote(&b, det);
+        }
+      }
       lb_add(&b, ",\"kind\":");
       lb_int(&b, defs[i].kind);
       lb_add(&b, ",\"range\":");

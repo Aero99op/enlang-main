@@ -1775,8 +1775,12 @@ static ASTNode *parse_comparison(Parser *p) {
       if (tok_is(k1, "whole") && tok_is(peek(p, 2), "number")) {
         kind = "whole number";
         words = 2;
+      } else if (tok_is(k1, "small") && tok_is(peek(p, 2), "number")) {
+        kind = "small number";
+        words = 2;
       } else if (tok_is(k1, "number") || tok_is(k1, "decimal") ||
                  tok_is(k1, "list") || tok_is(k1, "map") ||
+                 tok_is(k1, "pointer") ||
                  k1->type == ENLNG_TOKEN_FUNCTION ||
                  (k1->text && strcmp(k1->text, "text") == 0)) {
         kind = k1->type == ENLNG_TOKEN_FUNCTION ? "function" : k1->text;
@@ -2605,6 +2609,314 @@ static ASTNode *parse_choose_by_value(Parser *p) {
   return first;
 }
 
+/* Parse a C FFI kind phrase: [a|an] (whole number | small number | number |
+ * decimal | text | pointer). Returns true and sets out_type / out_kind_str. */
+static bool parse_ffi_kind(Parser *p, uint8_t *out_type,
+                           const char **out_kind_str) {
+  if (oop_is_ident(peek(p, 0), "a") || oop_is_ident(peek(p, 0), "an"))
+    advance(p);
+  Token *k1 = peek(p, 0);
+  if (tok_is(k1, "whole") && tok_is(peek(p, 1), "number")) {
+    advance(p);
+    advance(p);
+    *out_type = ENLNG_FFI_I64;
+    *out_kind_str = "whole number";
+    return true;
+  }
+  if (tok_is(k1, "small") && tok_is(peek(p, 1), "number")) {
+    advance(p);
+    advance(p);
+    *out_type = ENLNG_FFI_I32;
+    *out_kind_str = "small number";
+    return true;
+  }
+  if (tok_is(k1, "number")) {
+    advance(p);
+    *out_type = ENLNG_FFI_F64;
+    *out_kind_str = "number";
+    return true;
+  }
+  if (tok_is(k1, "decimal")) {
+    advance(p);
+    *out_type = ENLNG_FFI_F64;
+    *out_kind_str = "decimal";
+    return true;
+  }
+  if (tok_is(k1, "text")) {
+    advance(p);
+    *out_type = ENLNG_FFI_CSTR;
+    *out_kind_str = "text";
+    return true;
+  }
+  if (tok_is(k1, "pointer")) {
+    advance(p);
+    *out_type = ENLNG_FFI_PTR;
+    *out_kind_str = "pointer";
+    return true;
+  }
+  return false;
+}
+
+/* Parse a C FFI function after `from` has been matched. */
+static ASTNode *parse_ffi_function(Parser *p, char *name, ParamList *pl,
+                                   int line) {
+  if (pl->has_defaults) {
+    set_error(p, "C library functions cannot have default values.", line);
+    free(name);
+    for (int i = 0; i < pl->count; i++)
+      free(pl->names[i]);
+    free(pl->names);
+    free(pl->defaults);
+    return NULL;
+  }
+
+  Token *lib_tok = peek(p, 0);
+  if (!match(p, ENLNG_TOKEN_STRING_LITERAL) || !lib_tok->text ||
+      !lib_tok->text[0]) {
+    set_error(p, "Expected a library name string after 'from'.", lib_tok->line);
+    free(name);
+    for (int i = 0; i < pl->count; i++)
+      free(pl->names[i]);
+    free(pl->names);
+    free(pl->defaults);
+    return NULL;
+  }
+  char *ffi_lib = enlng_strdup(lib_tok->text);
+
+  char *ffi_sym = NULL;
+  if (match(p, ENLNG_TOKEN_AS)) {
+    Token *sym_tok = peek(p, 0);
+    if (!match(p, ENLNG_TOKEN_STRING_LITERAL) || !sym_tok->text ||
+        !sym_tok->text[0]) {
+      set_error(p, "Expected a C symbol name string after 'as'.",
+                sym_tok->line);
+      free(ffi_lib);
+      free(name);
+      for (int i = 0; i < pl->count; i++)
+        free(pl->names[i]);
+      free(pl->names);
+      free(pl->defaults);
+      return NULL;
+    }
+    ffi_sym = enlng_strdup(sym_tok->text);
+  } else {
+    ffi_sym = enlng_strdup(name);
+  }
+
+  if (!match(p, ENLNG_TOKEN_COLON)) {
+    set_error(p, "Expected ':' before C library function signature block.",
+              peek(p, 0)->line);
+    free(ffi_lib);
+    free(ffi_sym);
+    free(name);
+    for (int i = 0; i < pl->count; i++)
+      free(pl->names[i]);
+    free(pl->names);
+    free(pl->defaults);
+    return NULL;
+  }
+  if (!check(p, ENLNG_TOKEN_NEWLINE)) {
+    set_error(p,
+              "Expected a newline and indented signature block after ':' in C "
+              "library function.",
+              peek(p, 0)->line);
+    free(ffi_lib);
+    free(ffi_sym);
+    free(name);
+    for (int i = 0; i < pl->count; i++)
+      free(pl->names[i]);
+    free(pl->names);
+    free(pl->defaults);
+    return NULL;
+  }
+  skip_newlines(p);
+  if (!match(p, ENLNG_TOKEN_INDENT)) {
+    set_error(p, "Expected an indented signature block for C library function.",
+              peek(p, 0)->line);
+    free(ffi_lib);
+    free(ffi_sym);
+    free(name);
+    for (int i = 0; i < pl->count; i++)
+      free(pl->names[i]);
+    free(pl->names);
+    free(pl->defaults);
+    return NULL;
+  }
+
+  uint8_t *arg_types =
+      pl->count > 0 ? (uint8_t *)calloc((size_t)pl->count, sizeof(uint8_t))
+                    : NULL;
+  bool *checked =
+      pl->count > 0 ? (bool *)calloc((size_t)pl->count, sizeof(bool)) : NULL;
+  ASTNode **body_stmts =
+      pl->count > 0 ? (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)pl->count)
+                    : NULL;
+  int body_count = 0;
+  uint8_t ret_type = ENLNG_FFI_VOID;
+  bool has_give = false;
+
+  while (!check(p, ENLNG_TOKEN_DEDENT) && !check(p, ENLNG_TOKEN_EOF) &&
+         !p->has_error) {
+    skip_newlines(p);
+    if (check(p, ENLNG_TOKEN_DEDENT) || check(p, ENLNG_TOKEN_EOF))
+      break;
+    Token *lt = peek(p, 0);
+    if (tok_is(lt, "check")) {
+      advance(p);
+      Token *pt = peek(p, 0);
+      if (!match(p, ENLNG_TOKEN_IDENTIFIER)) {
+        set_error(p,
+                  "Expected parameter name after 'check' in C library function.",
+                  pt->line);
+        break;
+      }
+      int idx = -1;
+      for (int i = 0; i < pl->count; i++) {
+        if (strcmp(pl->names[i], pt->text) == 0) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx < 0) {
+        char err[300];
+        snprintf(err, sizeof(err),
+                 "Unknown parameter '%s' in C library function '%s'.",
+                 pt->text, name);
+        set_error(p, err, pt->line);
+        break;
+      }
+      if (checked[idx]) {
+        char err[300];
+        snprintf(err, sizeof(err),
+                 "Duplicate check for parameter '%s' in C library function '%s'.",
+                 pt->text, name);
+        set_error(p, err, pt->line);
+        break;
+      }
+      if (!match(p, ENLNG_TOKEN_EQ)) {
+        set_error(p,
+                  "Expected 'is' after parameter name in C library function "
+                  "check.",
+                  peek(p, 0)->line);
+        break;
+      }
+      uint8_t ftype = 0;
+      const char *kind_str = NULL;
+      if (!parse_ffi_kind(p, &ftype, &kind_str)) {
+        set_error(p,
+                  "Expected a C type ('whole number', 'small number', "
+                  "'number', 'decimal', 'text', or 'pointer').",
+                  peek(p, 0)->line);
+        break;
+      }
+      if (!check(p, ENLNG_TOKEN_NEWLINE) && !check(p, ENLNG_TOKEN_DEDENT) &&
+          !check(p, ENLNG_TOKEN_EOF)) {
+        set_error(p,
+                  "Unexpected extra tokens on 'check' line in C library "
+                  "function.",
+                  peek(p, 0)->line);
+        break;
+      }
+      checked[idx] = true;
+      arg_types[idx] = ftype;
+
+      ASTNode *w = ast_new(AST_WHEN, lt->line);
+      ASTNode *f = ast_new(AST_FAIL, lt->line);
+      ASTNode *cond = call2("is_kind", var_node(pl->names[idx], lt->line),
+                            str_node(kind_str, lt->line), lt->line);
+      w->as.when_stmt.condition = not_node(cond, lt->line);
+      f->as.fail_stmt.message =
+          str_node("C library function argument has the wrong kind.", lt->line);
+      w->as.when_stmt.then_body = (ASTNode **)malloc(sizeof(ASTNode *));
+      w->as.when_stmt.then_body[0] = f;
+      w->as.when_stmt.then_count = 1;
+      body_stmts[body_count++] = w;
+    } else if (match(p, ENLNG_TOKEN_GIVE)) {
+      if (has_give) {
+        set_error(p, "C library function can only have one 'give' declaration.",
+                  lt->line);
+        break;
+      }
+      has_give = true;
+      if (match(p, ENLNG_TOKEN_NULL)) {
+        ret_type = ENLNG_FFI_VOID;
+      } else if (tok_is(peek(p, 0), "void")) {
+        advance(p);
+        ret_type = ENLNG_FFI_VOID;
+      } else {
+        uint8_t rtype = 0;
+        const char *rkind = NULL;
+        if (!parse_ffi_kind(p, &rtype, &rkind)) {
+          set_error(p,
+                    "Expected a C return type ('whole number', 'small number', "
+                    "'number', 'decimal', 'text', 'pointer', 'nothing', or "
+                    "'void') after 'give'.",
+                    peek(p, 0)->line);
+          break;
+        }
+        ret_type = rtype;
+      }
+      if (!check(p, ENLNG_TOKEN_NEWLINE) && !check(p, ENLNG_TOKEN_DEDENT) &&
+          !check(p, ENLNG_TOKEN_EOF)) {
+        set_error(p,
+                  "Unexpected extra tokens on 'give' line in C library "
+                  "function.",
+                  peek(p, 0)->line);
+        break;
+      }
+    } else {
+      set_error(p,
+                "Only 'check that <param> is a <kind>' and 'give a <kind>' "
+                "(or 'give nothing') are allowed in a C library function block.",
+                lt->line);
+      break;
+    }
+    skip_newlines(p);
+  }
+
+  match(p, ENLNG_TOKEN_DEDENT);
+
+  if (!p->has_error) {
+    for (int i = 0; i < pl->count; i++) {
+      if (!checked[i]) {
+        char err[300];
+        snprintf(err, sizeof(err),
+                 "C library function '%s' is missing a 'check that %s is ...' "
+                 "type declaration.",
+                 name, pl->names[i]);
+        set_error(p, err, line);
+        break;
+      }
+    }
+  }
+
+  free(checked);
+  if (p->has_error) {
+    free(ffi_lib);
+    free(ffi_sym);
+    free(arg_types);
+    free(body_stmts);
+    free(name);
+    for (int i = 0; i < pl->count; i++)
+      free(pl->names[i]);
+    free(pl->names);
+    free(pl->defaults);
+    return NULL;
+  }
+
+  ASTNode *n = ast_new(AST_FUNCTION, line);
+  n->as.func_def.name = name;
+  n->as.func_def.is_ffi = true;
+  n->as.func_def.ffi_lib = ffi_lib;
+  n->as.func_def.ffi_sym = ffi_sym;
+  n->as.func_def.ffi_arg_types = arg_types;
+  n->as.func_def.ffi_ret_type = ret_type;
+  n->as.func_def.body = body_stmts;
+  n->as.func_def.body_count = body_count;
+  apply_params(n, pl);
+  return n;
+}
+
 static ASTNode *parse_statement(Parser *p) {
   skip_newlines(p);
   Token *t = peek(p, 0);
@@ -3210,6 +3522,10 @@ static ASTNode *parse_statement(Parser *p) {
       if (!match(p, ENLNG_TOKEN_RPAREN)) {
         set_error(p, "Expected ')' after function parameters", t->line);
       }
+    }
+
+    if (match(p, ENLNG_TOKEN_FROM)) {
+      return parse_ffi_function(p, name, &pl, t->line);
     }
 
     ASTNode *n = ast_new(AST_FUNCTION, t->line);
@@ -4492,7 +4808,18 @@ static const char *known_kind(ASTNode *e, KindCtx *k) {
 /* Does a value of kind `have` pass `check that it is a <want>`? */
 static bool kind_fits(const char *have, const char *want) {
   if (strcmp(want, "number") == 0)
-    return strcmp(have, "whole number") == 0 || strcmp(have, "decimal") == 0;
+    return strcmp(have, "whole number") == 0 ||
+           strcmp(have, "small number") == 0 ||
+           strcmp(have, "decimal") == 0;
+  if (strcmp(want, "whole number") == 0)
+    return strcmp(have, "whole number") == 0 ||
+           strcmp(have, "small number") == 0;
+  if (strcmp(want, "small number") == 0)
+    return strcmp(have, "small number") == 0 ||
+           strcmp(have, "whole number") == 0;
+  if (strcmp(want, "pointer") == 0)
+    return strcmp(have, "pointer") == 0 ||
+           strcmp(have, "whole number") == 0;
   return strcmp(have, want) == 0;
 }
 
@@ -4501,6 +4828,8 @@ static const char *kind_words(const char *kind) {
     return kind;
   if (strcmp(kind, "whole number") == 0)
     return "a whole number";
+  if (strcmp(kind, "small number") == 0)
+    return "a small number";
   if (strcmp(kind, "number") == 0)
     return "a number";
   if (strcmp(kind, "decimal") == 0)
@@ -4509,6 +4838,8 @@ static const char *kind_words(const char *kind) {
     return "a list";
   if (strcmp(kind, "map") == 0)
     return "a map";
+  if (strcmp(kind, "pointer") == 0)
+    return "a pointer";
   return "a function";
 }
 
@@ -4633,6 +4964,11 @@ ASTNode *parser_parse_program(Parser *p) {
 void ast_free(ASTNode *node) {
   if (!node)
     return;
+  if (node->type == AST_FUNCTION) {
+    free(node->as.func_def.ffi_lib);
+    free(node->as.func_def.ffi_sym);
+    free(node->as.func_def.ffi_arg_types);
+  }
   /* Clean up recursive AST if needed */
   free(node);
 }

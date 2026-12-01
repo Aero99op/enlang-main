@@ -16,6 +16,18 @@
 
 #include "enlangg_version.h"
 
+#ifndef ENLNG_FFI_TYPES_DEFINED
+#define ENLNG_FFI_TYPES_DEFINED
+typedef enum {
+  ENLNG_FFI_VOID = 0,
+  ENLNG_FFI_I64  = 1,
+  ENLNG_FFI_I32  = 2,
+  ENLNG_FFI_F64  = 3,
+  ENLNG_FFI_CSTR = 4,
+  ENLNG_FFI_PTR  = 5
+} EnlngFfiType;
+#endif
+
 /* Safe strdup implementation for ANSI C99 */
 static inline char *enlng_strdup(const char *s) {
   if (!s)
@@ -336,6 +348,11 @@ struct ASTNode {
       bool has_defaults; /* some inputs have a default (they come last) */
       int min_count;     /* inputs a call must give, when has_defaults */
       char *shown;      /* inner functions: the name `show` prints */
+      bool is_ffi;
+      char *ffi_lib;
+      char *ffi_sym;
+      uint8_t *ffi_arg_types;
+      uint8_t ffi_ret_type;
     } func_def;
 
     /* AST_GIVE */

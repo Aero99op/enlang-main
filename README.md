@@ -9,6 +9,7 @@
 Enlangg is a programming language whose programs read like sentences, and the set of small native tools around it. The language is called Enlng (files end in `.enlng`). The tools are written in C and need nothing else installed to run a program.
 
 - Website, playground and manual: <https://enlangg.vercel.app>
+- Complete syntax, C FFI & LSP reference: [docs/SYNTAX_REFERENCE.md](docs/SYNTAX_REFERENCE.md)
 - License: [MIT](LICENSE)
 
 ## Install
@@ -49,10 +50,27 @@ show "Net pay:" net_pay
 ```
 
 ```bash
-enlng run hello.enlng             # built-in interpreter, no C compiler needed
-enlng run --native hello.enlng    # build with gcc, then run (faster for heavy loops)
-enlng build hello.enlng -o hello  # a standalone executable
+enlng run hello.enlng             # built-in register bytecode VM, no C compiler needed
+enlng run --native hello.enlng    # compile with gcc + shadow-root GC, then run
+enlng build hello.enlng -o hello  # compile with gcc to a standalone native executable
 ```
+
+## Performance & Key Capabilities
+
+- **6/6 Benchmarks Faster Than Python 3.13.5:** Powered by a pure-C99 register bytecode VM (`src/enlng_vm.c`), Copy-on-Write (CoW) capacity-header strings, and open-addressed Small-String-Optimized (SSO) flat maps (`src/enlng_runtime.h`). Measured on Windows with `enlng version 5.7.2` (`gcc -O3`) vs `Python 3.13.5` (best of 3; median of 10 for startup):
+
+  | Workload | Enlng (`enlng run`) | Python 3.13.5 | Speedup |
+  |---|---:|---:|---:|
+  | `fib(30)` recursive | 123.59 ms | 260.70 ms | **2.11x** |
+  | 2M integer additions | 42.68 ms | 329.58 ms | **7.72x** |
+  | 50k map inserts + lookups | 47.18 ms | 148.70 ms | **3.15x** |
+  | 50k-number `sort` | 28.72 ms | 130.74 ms | **4.55x** |
+  | 70k string concatenations | 16.74 ms | 240.15 ms | **14.34x** |
+  | Hello-world startup | 15.38 ms | 114.03 ms | **7.41x** |
+
+- **Native C FFI (`function ... from "..."`):** Call shared C libraries directly with `check that ... is a <kind>` and `give a <kind>`, cross-platform library aliases (`"libm"`, `"libc"`), optional `as "<c_symbol>"` aliasing, `try`/`on error` handling, and `--native` support. See [examples/c_ffi_demo.enlng](examples/c_ffi_demo.enlng) and [docs/SYNTAX_REFERENCE.md](docs/SYNTAX_REFERENCE.md#16-native-c-library-calls-c-ffi).
+- **Native Codegen & Shadow-Root GC (`--native` / `build`):** Generates standalone ANSI C99 compiled with `gcc` (`gcc` kept intact across all native builds and installers) with shadow-root GC tracking (`EnlngRootFrame`) for long-running loops.
+- **VS Code Extension `v2.0.0` (`enlng lsp`):** Install `vscode-enlang/enlang-official-2.0.0.vsix` for live diagnostics, hover docs, completions, go-to-definition, and document outline powered by `enlng lsp`. See [docs/SYNTAX_REFERENCE.md](docs/SYNTAX_REFERENCE.md#17-vs-code-extension-v200-enlng-lsp-setup-guide).
 
 ## Tools
 
@@ -85,16 +103,18 @@ The playground at <https://enlangg.vercel.app/playground.html> runs the same int
 ## Repository
 
 ```
-src/            the language: lexer, parser, interpreter, C generator, editor server
+src/            the language: lexer, parser, bytecode VM, interpreter, C generator, LSP server
 enlng.c         the build of the enlng tool (includes src/)
 enlngdb/        the database engine
 enlngf/ enlngd/ enlngs/ enlngm/   the other tools
 lib_*.enlng     the standard library, written in Enlng
+docs/           complete syntax reference, C FFI & VS Code LSP guide
+examples/       example programs (including C FFI demo)
 book/           the source of the manual (The Enlng Book)
 website/        the website, the playground and Enlangg Studio
 desktop/        Enlangg Studio for Windows (Electron)
 installer/      the Windows installer
-vscode-enlang/  syntax highlighting for VS Code
+vscode-enlang/  VS Code extension v2.0.0 (enlng lsp client + syntax highlighting)
 tests/          the test suites
 ```
 
