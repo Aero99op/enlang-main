@@ -117,7 +117,7 @@ def main():
 
         write(os.path.join(work, "u.enlngdb"), "type enlngdb\n\nuse database school;\nshow everything;\n")
         out, err = run([enlngdb, "u.enlngdb"], work)
-        check("enlngdb: unknown statement mentions comments and commands", "Comments start with '#' or '--'" in err and "show tables" in err, err)
+        check("enlngdb: unknown statement mentions comments and commands", "Comments start with '#' or '--'" in err and "A statement begins with one of:" in err and "use database, show" in err, err)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n{passed} passed, {failed} failed")
