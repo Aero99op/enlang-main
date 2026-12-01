@@ -1,0 +1,38 @@
+type enlng
+
+function big_factorial with n:
+    remember acc as 1
+    for i from 2 to n:
+        acc = acc times i
+    give acc
+
+function mod_pow with base, exp, modulus:
+    remember acc as 1
+    remember b as base mod modulus
+    remember e as exp
+    while e > 0:
+        when e mod 2 is 1:
+            acc = (acc times b) mod modulus
+        b = (b times b) mod modulus
+        e = e divided by 2
+    give acc
+
+remember f100 as big_factorial(100)
+remember f100_txt as to_text(f100)
+remember expected_f100 as "93326215443944152681699238856266700490715968264381621468592963895217599993229915608941463976156518286253697920827223758251185210916864000000000000000000000000"
+
+check that len(f100_txt) is 158
+check that f100_txt is expected_f100
+check that f100 mod 998244353 is 35305197
+
+remember p2_100 as (2 to the power of 100) mod 1000000007
+remember mp1 as mod_pow(2, 100, 1000000007)
+check that p2_100 is 976371285
+check that mp1 is 976371285
+
+remember big_base as 12345678901234567890
+remember big_mod as 100000000000000000039
+remember mp2 as mod_pow(big_base, 12345, big_mod)
+check that mp2 is 7141092474864552267
+
+show f"g010 ok digits={len(f100_txt)} mp1={mp1} mp2={mp2}"

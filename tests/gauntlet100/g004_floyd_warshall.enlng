@@ -1,0 +1,49 @@
+type enlng
+
+function floyd_warshall with n, edges:
+    remember inf as 1000000000
+    remember mat as []
+    for i from 0 to n minus 1:
+        remember row as []
+        for j from 0 to n minus 1:
+            when i is j:
+                append(row, 0)
+            otherwise:
+                append(row, inf)
+        append(mat, row)
+    for each e in edges:
+        mat[e[0]][e[1]] = e[2]
+    for k from 0 to n minus 1:
+        for i from 0 to n minus 1:
+            for j from 0 to n minus 1:
+                when mat[i][k] < inf and mat[k][j] < inf:
+                    remember cand as mat[i][k] plus mat[k][j]
+                    when cand < mat[i][j]:
+                        mat[i][j] = cand
+    give mat
+
+remember edges as [
+    [0, 1, 3],
+    [0, 2, 8],
+    [0, 4, -4],
+    [1, 3, 1],
+    [1, 4, 7],
+    [2, 1, 4],
+    [3, 0, 2],
+    [3, 2, -5],
+    [4, 3, 6]
+]
+
+remember apsp as floyd_warshall(5, edges)
+check that apsp[0] is [0, 1, -3, 2, -4]
+check that apsp[1] is [3, 0, -4, 1, -1]
+check that apsp[2] is [7, 4, 0, 5, 3]
+check that apsp[3] is [2, -1, -5, 0, -2]
+check that apsp[4] is [8, 5, 1, 6, 0]
+
+# Unreachable check on disconnected node 5
+remember apsp2 as floyd_warshall(6, edges)
+check that apsp2[0][5] is 1000000000
+check that apsp2[5][5] is 0
+
+show f"g004 ok r0={apsp[0]} r3={apsp[3]}"

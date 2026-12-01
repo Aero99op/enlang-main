@@ -1,0 +1,79 @@
+type enlng
+
+# g097: `check that x is a ...` for all built-in kinds & class, plus `test "..."` block checks
+
+class Box:
+    remember label as "box"
+
+function helper with v:
+    give v
+
+function dyn with v:
+    give v
+
+function require_whole with x:
+    check that x is a whole number
+    give x plus 1
+
+function require_small with x:
+    check that x is a small number
+    give x
+
+function require_text with s:
+    check that s is a text
+    give len(s)
+
+remember bx as new Box with label as "unit"
+
+# Runtime kind checks for every built-in kind + class
+check that 42 is a whole number
+check that 42 is a small number
+check that 42 is a number
+check that 42 is not a decimal
+check that 2147483648 is a whole number
+check that 2147483648 is not a small number
+check that 3.5 is a decimal
+check that 3.5 is a number
+check that 3.5 is not a whole number
+check that "enlng" is a text
+check that [1, 2] is a list
+check that {"k": 1} is a map
+check that helper is a function
+check that null is a pointer
+check that 0 is a pointer
+check that "nope" is not a pointer
+check that bx is a Box
+check that bx is a map
+
+test "all kind predicates hold":
+    check that 7 is a whole number
+    check that 7 is a small number
+    check that 7 is a number
+    check that 7.25 is a decimal
+    check that "ok" is a text
+    check that [10] is a list
+    check that {"a": 1} is a map
+    check that helper is a function
+    check that null is a pointer
+    check that bx is a Box
+
+test "runtime kind checks catch mismatches":
+    check that require_whole(9) is 10
+    check that require_small(-100) is -100
+    check that require_text("abc") is 3
+    remember caught as 0
+    try:
+        show require_whole(dyn("not-int"))
+    on error as e1:
+        caught increases by 1
+    try:
+        show require_small(dyn(3000000000))
+    on error as e2:
+        caught increases by 1
+    try:
+        show require_text(dyn(123))
+    on error as e3:
+        caught increases by 1
+    check that caught is 3
+
+show "kinds_and_tests_ok= true"

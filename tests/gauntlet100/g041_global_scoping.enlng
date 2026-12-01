@@ -1,0 +1,41 @@
+type enlng
+
+remember counter as 10
+remember status as "init"
+remember mode as "read"
+remember shadow_me as 500
+
+function read_only_top:
+    give counter plus 5
+
+function local_shadow with x:
+    remember shadow_me as x times 2
+    counter = 999
+    give [shadow_me, counter]
+
+function conditional_global with flag:
+    global counter, status, mode
+    when flag:
+        counter increases by 25
+        change status to "active"
+        mode = "write"
+    otherwise:
+        counter decreases by 3
+        change status to "idle"
+
+check that read_only_top() is 15
+check that local_shadow(7) is [14, 999]
+check that shadow_me is 500
+check that counter is 10
+
+conditional_global(true)
+check that counter is 35
+check that status is "active"
+check that mode is "write"
+
+conditional_global(false)
+check that counter is 32
+check that status is "idle"
+check that mode is "write"
+
+show counter status mode shadow_me

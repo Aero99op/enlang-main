@@ -1,0 +1,56 @@
+type enlng
+
+class Expr:
+    method eval:
+        fail "abstract eval"
+    method show_expr:
+        fail "abstract show_expr"
+
+class Num inherits from Expr:
+    remember value as 0
+    method eval:
+        give value of self
+    method show_expr:
+        give to_text(value of self)
+
+class Neg inherits from Expr:
+    remember inner as null
+    method eval:
+        give 0 minus ask inner of self to eval
+    method show_expr:
+        give "(-" + ask inner of self to show_expr + ")"
+
+class Add inherits from Expr:
+    remember left as null
+    remember right as null
+    method eval:
+        give (ask left of self to eval) plus (ask right of self to eval)
+    method show_expr:
+        give "(" + ask left of self to show_expr + "+" + ask right of self to show_expr + ")"
+
+class Mul inherits from Expr:
+    remember left as null
+    remember right as null
+    method eval:
+        give (ask left of self to eval) times (ask right of self to eval)
+    method show_expr:
+        give "(" + ask left of self to show_expr + "*" + ask right of self to show_expr + ")"
+
+# Build expression: -( (3 + 4) * (10 + -2) ) = -(7 * 8) = -56
+remember n3 as new Num with value as 3
+remember n4 as new Num with value as 4
+remember n10 as new Num with value as 10
+remember n2 as new Num with value as 2
+remember neg2 as new Neg with inner as n2
+remember sum1 as new Add with left as n3, right as n4
+remember sum2 as new Add with left as n10, right as neg2
+remember prod as new Mul with left as sum1, right as sum2
+remember tree as new Neg with inner as prod
+
+check that tree is a Expr
+check that tree is a Neg
+check that ask tree to eval is -56
+check that ask tree to show_expr is "(-((3+4)*(10+(-2))))"
+
+show ask tree to show_expr
+show ask tree to eval

@@ -1,0 +1,78 @@
+type enlng
+
+function parse_md_row with line:
+    remember s as trim line
+    when len(s) >= 2 and s[0] is "|" and s[-1] is "|":
+        s = s[1:-1]
+    remember raw_cells as split(s, "|")
+    remember cells as []
+    for each c in raw_cells:
+        append(cells, trim c)
+    give cells
+
+function parse_md_table with src:
+    remember lines as split(replace(trim src, "\r\n", "\n"), "\n")
+    when len(lines) < 2:
+        fail "Table needs header and separator"
+    remember headers as parse_md_row(lines[0])
+    remember sep as parse_md_row(lines[1])
+    remember ncols as len(headers)
+    when len(sep) is not ncols:
+        fail "Header/separator column mismatch"
+    remember rows as []
+    for i from 2 to len(lines) minus 1:
+        remember ln as trim lines[i]
+        when len(ln) is 0:
+            skip
+        remember row as parse_md_row(ln)
+        when len(row) is not ncols:
+            fail "Row column mismatch"
+        append(rows, row)
+    give {"headers": headers, "rows": rows}
+
+function format_md_table with tbl:
+    remember headers as tbl["headers"]
+    remember rows as tbl["rows"]
+    remember ncols as len(headers)
+    remember widths as []
+    for c from 0 to ncols minus 1:
+        remember w as len(headers[c])
+        when w < 3:
+            w = 3
+        for each r in rows:
+            when len(r[c]) > w:
+                w = len(r[c])
+        append(widths, w)
+
+    function fmt_row with cells:
+        remember padded as []
+        for c from 0 to ncols minus 1:
+            append(padded, pad_right(cells[c], widths[c], " "))
+        give "| " + join(padded, " | ") + " |"
+
+    remember seps as []
+    for c from 0 to ncols minus 1:
+        append(seps, "-" times widths[c])
+
+    remember out_lines as [fmt_row(headers), "| " + join(seps, " | ") + " |"]
+    for each r in rows:
+        append(out_lines, fmt_row(r))
+    give join(out_lines, "\n")
+
+remember raw_md as """
+| Name | Role | Score |
+|---|---|---|
+| Asha | Lead Engineer | 99 |
+| Bo | QA | 100 |
+"""
+
+remember tbl as parse_md_table(raw_md)
+remember formatted as format_md_table(tbl)
+remember expected as "| Name | Role          | Score |\n| ---- | ------------- | ----- |\n| Asha | Lead Engineer | 99    |\n| Bo   | QA            | 100   |"
+check that formatted is expected
+
+# Round-trip re-parse
+remember tbl2 as parse_md_table(formatted)
+check that tbl2 is tbl
+
+show "g073 ok", len(tbl["rows"]), len(split(formatted, "\n"))

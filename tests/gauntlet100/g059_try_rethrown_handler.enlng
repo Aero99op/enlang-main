@@ -1,0 +1,40 @@
+type enlng
+
+remember log as []
+remember state as {"step": 0, "rolled_back": false}
+
+try:
+    append(log, "outer_try")
+    try:
+        append(log, "mid_try")
+        try:
+            append(log, "inner_try")
+            state["step"] = 1
+            fail "root_cause"
+        on error as e1:
+            append(log, "inner_catch:" + e1)
+            state["step"] = 2
+            fail "wrapped_1:" + e1
+    on error as e2:
+        append(log, "mid_catch:" + e2)
+        state["step"] = 3
+        fail "wrapped_2:" + e2
+on error as e3:
+    append(log, "outer_catch:" + e3)
+    state["rolled_back"] = true
+
+check that state["step"] is 3
+check that state["rolled_back"] is true
+check that len(log) is 6
+check that log[3] is "inner_catch:root_cause"
+check that log[5] is "outer_catch:wrapped_2:wrapped_1:root_cause"
+
+# Ensure outer try still works normally after triple unwind
+remember clean as false
+try:
+    clean = true
+on error as err:
+    clean = false
+check that clean is true
+
+show "g059 ok", state["step"], log[5]

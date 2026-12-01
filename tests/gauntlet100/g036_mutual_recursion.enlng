@@ -1,0 +1,52 @@
+type enlng
+
+function is_even_num with n:
+    when n is 0:
+        give true
+    when n is less than 0:
+        give is_even_num(0 minus n)
+    give is_odd_num(n minus 1)
+
+function is_odd_num with n:
+    when n is 0:
+        give false
+    when n is less than 0:
+        give is_odd_num(0 minus n)
+    give is_even_num(n minus 1)
+
+# Hofstadter Female and Male sequences:
+# F(0) = 1, M(0) = 0
+# F(n) = n - M(F(n - 1)), M(n) = n - F(M(n - 1))
+function hof_female with n:
+    when n is 0:
+        give 1
+    give n minus hof_male(hof_female(n minus 1))
+
+function hof_male with n:
+    when n is 0:
+        give 0
+    give n minus hof_female(hof_male(n minus 1))
+
+check that is_even_num(0) is true
+check that is_odd_num(0) is false
+check that is_even_num(14) is true
+check that is_odd_num(14) is false
+check that is_even_num(19) is true is false
+check that is_odd_num(19) is true
+check that is_even_num(-8) is true
+check that is_odd_num(-7) is true
+
+remember females as []
+remember males as []
+for i from 0 to 12:
+    append(females, hof_female(i))
+    append(males, hof_male(i))
+
+# Expected F(0..12): [1, 1, 2, 2, 3, 3, 4, 5, 5, 6, 6, 7, 8]
+# Expected M(0..12): [0, 0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 7]
+check that females is [1, 1, 2, 2, 3, 3, 4, 5, 5, 6, 6, 7, 8]
+check that males is [0, 0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 7]
+
+show females
+show males
+show is_even_num(14) is_odd_num(19)

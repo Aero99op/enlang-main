@@ -1,0 +1,55 @@
+type enlng
+
+function get_temp_root:
+    remember t as env("TEMP")
+    when t is null or len(t) is 0:
+        t = env("TMPDIR")
+    when t is null or len(t) is 0:
+        t = ".tmp_run"
+    give t
+
+remember run_dir as path_join(get_temp_root(), "enlng_g061_" + uuid())
+make_folder(run_dir)
+remember bin_path as path_join(run_dir, "all_bytes.bin")
+
+function cleanup with dir_path, file_path:
+    when file_exists(file_path):
+        delete_file(file_path)
+    when is_folder(dir_path):
+        delete_file(dir_path)
+
+try:
+    remember payload as []
+    for b from 0 to 255:
+        append(payload, b)
+    # Include extra NUL bytes and edge patterns
+    append(payload, 0)
+    append(payload, 255)
+    append(payload, 0)
+    append(payload, 10)
+    append(payload, 13)
+
+    write payload to bin_path
+    remember loaded as read bytes from bin_path
+    check that len(loaded) is 261
+    check that loaded is payload
+    check that loaded[0] is 0
+    check that loaded[255] is 255
+    check that loaded[256] is 0
+    check that file_size(bin_path) is 261
+
+    remember bad_byte_caught as false
+    try:
+        write [0, 256] to bin_path
+    on error as err:
+        bad_byte_caught = contains(err, "byte") or contains(err, "255")
+    check that bad_byte_caught is true
+on error as main_err:
+    cleanup(run_dir, bin_path)
+    fail main_err
+
+cleanup(run_dir, bin_path)
+check that file_exists(bin_path) is false
+check that is_folder(run_dir) is false
+
+show "g061 ok", 261, true

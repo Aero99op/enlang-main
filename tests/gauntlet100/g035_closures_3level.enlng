@@ -1,0 +1,47 @@
+type enlng
+
+function create_pipeline with seed:
+    remember box as {"total": seed, "ops": 0}
+    function stage1 with x:
+        box["total"] = box["total"] plus x
+        box["ops"] increases by 1
+        function stage2 with y:
+            box["total"] = box["total"] times y
+            box["ops"] increases by 1
+            function stage3 with z:
+                box["total"] = box["total"] minus z
+                box["ops"] increases by 1
+                give [box["total"], box["ops"], x, y, z]
+            give stage3
+        give stage2
+    give [stage1, box]
+
+remember pair1 as create_pipeline(10)
+remember s1 as pair1[0]
+remember shared_box as pair1[1]
+
+remember s2a as s1(5)
+remember s3a as s2a(3)
+remember res1 as s3a(7)
+
+# (10 + 5) * 3 - 7 = 38, ops = 3
+check that res1 is [38, 3, 5, 3, 7]
+check that shared_box["total"] is 38
+check that shared_box["ops"] is 3
+
+remember res2 as s3a(8)
+# (38 - 8) = 30, ops = 4
+check that res2 is [30, 4, 5, 3, 8]
+
+remember pair2 as create_pipeline(1)
+remember p2_s1 as pair2[0]
+remember p2_s2 as p2_s1(4)
+remember p2_s3 as p2_s2(5)
+remember p2_res as p2_s3(2)
+# (1 + 4) * 5 - 2 = 23, ops = 3
+check that p2_res is [23, 3, 4, 5, 2]
+check that shared_box["total"] is 30
+
+show res1
+show res2
+show p2_res

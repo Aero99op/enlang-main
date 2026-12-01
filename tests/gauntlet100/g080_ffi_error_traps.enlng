@@ -1,0 +1,75 @@
+type enlng
+
+# g080: C FFI error traps (runtime arg kind, missing library, missing symbol, small number & pointer checks)
+
+function ffi_cos with x from "libm" as "cos":
+    check that x is a decimal
+    give a decimal
+
+function ffi_abs with n from "libc" as "abs":
+    check that n is a small number
+    give a small number
+
+function ffi_strlen_ptr with p from "libc" as "abs":
+    check that p is a pointer
+    give a small number
+
+function ffi_missing_lib from "enlng_missing_lib_xyz_80":
+    give nothing
+
+function ffi_missing_sym from "libc" as "enlng_missing_sym_xyz_80":
+    give nothing
+
+function dyn with v:
+    give v
+
+# 1. Wrong runtime arg kind for decimal
+try:
+    show ffi_cos(dyn("oops"))
+on error as e1:
+    show "trap_decimal=" (e1 is a text and len(e1) > 0)
+
+# 2. Wrong runtime arg kind for small number (string)
+try:
+    show ffi_abs(dyn("42"))
+on error as e2:
+    show "trap_small_str=" (e2 is a text and len(e2) > 0)
+
+# 3. Overflow for small number (outside int32 range)
+try:
+    show ffi_abs(dyn(2147483648))
+on error as e3:
+    show "trap_small_hi=" (e3 is a text and len(e3) > 0)
+
+try:
+    show ffi_abs(dyn(-2147483649))
+on error as e4:
+    show "trap_small_lo=" (e4 is a text and len(e4) > 0)
+
+# 4. Small number boundary valid values (-2147483647 .. 2147483647)
+show "small_ok=" ffi_abs(-2147483647)
+
+# 5. Pointer check traps (rejects string/float, accepts null)
+try:
+    show ffi_strlen_ptr(dyn("not-a-ptr"))
+on error as e5:
+    show "trap_ptr_str=" (e5 is a text and len(e5) > 0)
+
+try:
+    show ffi_strlen_ptr(dyn(1.5))
+on error as e6:
+    show "trap_ptr_flt=" (e6 is a text and len(e6) > 0)
+
+show "ptr_null_ok=" (null is a pointer) (0 is a pointer) (not ("abc" is a pointer))
+
+# 6. Missing library trap
+try:
+    ffi_missing_lib()
+on error as e7:
+    show "trap_lib=" (contains(e7, "Could not open C library"))
+
+# 7. Missing symbol trap
+try:
+    ffi_missing_sym()
+on error as e8:
+    show "trap_sym=" (contains(e8, "Could not find C function"))

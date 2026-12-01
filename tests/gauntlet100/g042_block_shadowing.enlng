@@ -1,0 +1,50 @@
+type enlng
+
+remember x as 100
+remember tag as "outer"
+remember acc as 0
+
+when x is 100:
+    remember x as 200
+    remember tag as "when-branch"
+    acc increases by x
+    check that x is 200
+    check that tag is "when-branch"
+check that x is 100
+check that tag is "outer"
+check that acc is 200
+
+for i from 1 to 3:
+    remember x as i times 10
+    acc increases by x
+    check that x is i times 10
+check that x is 100
+check that acc is 260
+
+remember n as 0
+while n is less than 2:
+    remember tag as "while-" + to_text(n)
+    check that tag is "while-" + to_text(n)
+    n increases by 1
+check that tag is "outer"
+
+try:
+    remember x as 777
+    check that x is 777
+    fail "boom"
+on error as e:
+    remember x as 888
+    check that x is 888
+check that x is 100
+
+function test_fn_blocks with seed:
+    remember v as seed
+    when v > 0:
+        remember v as seed plus 50
+        check that v is seed plus 50
+    check that v is seed
+    give v
+
+check that test_fn_blocks(9) is 9
+
+show x tag acc n

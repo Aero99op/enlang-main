@@ -1,0 +1,59 @@
+type enlng
+
+function sum_squares with n:
+    remember acc as 0
+    for i from 1 to n:
+        acc = acc plus (i times i)
+    give acc
+
+function pair_stats with a, b:
+    give [a plus b, a times b]
+
+remember scale as 10
+run together:
+    remember s1 as sum_squares(scale)
+    remember s2 as sum_squares(scale plus 5)
+    remember p_sum and p_prod from pair_stats(6, 7)
+
+check that s1 is 385
+check that s2 is 1240
+check that p_sum is 13
+check that p_prod is 42
+
+# Nested run together
+run together:
+    run together:
+        remember n1 as sum_squares(4)
+        remember n2 as sum_squares(5)
+    remember n3 as sum_squares(6)
+
+check that n1 is 30
+check that n2 is 55
+check that n3 is 91
+
+# Error handled inside a concurrent branch
+function safe_div with a, b:
+    try:
+        give a divided by b
+    on error as err:
+        give -999
+
+run together:
+    remember ok_div as safe_div(20, 4)
+    remember err_div as safe_div(20, 0)
+
+check that ok_div is 5
+check that err_div is -999
+
+# Error propagating out of run together to outer try/on error
+remember outer_err as ""
+try:
+    run together:
+        remember good as sum_squares(3)
+        remember bad as 10 divided by 0
+on error as err:
+    outer_err = err
+
+check that len(outer_err) > 0
+
+show "g060 ok", s1, s2, p_sum, p_prod, n1, n2, n3, ok_div, err_div

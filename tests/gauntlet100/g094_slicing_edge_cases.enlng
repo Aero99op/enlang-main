@@ -1,0 +1,36 @@
+type enlng
+
+# g094: List & UTF-8 text slicing edge cases ([:], [a:], [:b], [-3:-1], slc, empty & out-of-bounds clamping)
+
+remember xs as [10, 20, 30, 40, 50]
+check that xs[:] is [10, 20, 30, 40, 50]
+check that xs[2:] is [30, 40, 50]
+check that xs[:3] is [10, 20, 30]
+check that xs[-3:-1] is [30, 40]
+check that xs[-99:99] is [10, 20, 30, 40, 50]
+check that xs[4:2] is []
+check that xs[99:120] is []
+check that xs[-99:-50] is []
+check that slc(xs, 1, 4) is [20, 30, 40]
+check that slc(xs, -2, 5) is [40, 50]
+
+# Slice produces a copy, not an alias
+remember cp as xs[:]
+cp[0] = 999
+check that xs[0] is 10
+
+# UTF-8 multi-byte character slicing (character-indexed, not byte-indexed)
+remember u as "aé🚀中b"
+check that len(u) is 5
+check that u[:] is "aé🚀中b"
+check that u[1:] is "é🚀中b"
+check that u[:3] is "aé🚀"
+check that u[-3:-1] is "🚀中"
+check that u[-99:99] is "aé🚀中b"
+check that u[4:1] is ""
+check that slc(u, 1, 4) is "é🚀中"
+check that slc("", 0, 5) is ""
+check that [][0:5] is []
+
+show "list_slices=" xs[2:] xs[-3:-1] xs[4:2]
+show "utf8_slices=" u[:3] u[-3:-1] slc(u, 1, 4)

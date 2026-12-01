@@ -1,0 +1,72 @@
+type enlng
+
+class OrderFSM:
+    remember id as 0
+    remember state as "NEW"
+    remember trail as ["NEW"]
+
+    method pay with amount:
+        when state of self is not "NEW":
+            fail "invalid pay from " + state of self
+        when amount is at most 0:
+            fail "amount must be positive"
+        change state of self to "PAID"
+        append(trail of self, "PAID")
+        give state of self
+
+    method ship:
+        when state of self is not "PAID":
+            fail "invalid ship from " + state of self
+        change state of self to "SHIPPED"
+        append(trail of self, "SHIPPED")
+        give state of self
+
+    method deliver:
+        when state of self is not "SHIPPED":
+            fail "invalid deliver from " + state of self
+        change state of self to "DELIVERED"
+        append(trail of self, "DELIVERED")
+        give state of self
+
+    method cancel:
+        when state of self is "SHIPPED" or state of self is "DELIVERED":
+            fail "cannot cancel from " + state of self
+        change state of self to "CANCELLED"
+        append(trail of self, "CANCELLED")
+        give state of self
+
+remember o1 as new OrderFSM with id as 101
+remember err_ship_early as false
+try:
+    tell o1 to ship
+on error as e:
+    err_ship_early = contains(e, "invalid ship")
+
+check that err_ship_early is true
+check that state of o1 is "NEW"
+check that ask o1 to pay with 50 is "PAID"
+check that ask o1 to ship is "SHIPPED"
+
+remember err_cancel_late as false
+try:
+    tell o1 to cancel
+on error as e:
+    err_cancel_late = contains(e, "cannot cancel")
+
+check that err_cancel_late is true
+check that ask o1 to deliver is "DELIVERED"
+check that trail of o1 is ["NEW", "PAID", "SHIPPED", "DELIVERED"]
+
+remember o2 as new OrderFSM with id as 102
+check that ask o2 to cancel is "CANCELLED"
+remember err_pay_cancelled as false
+try:
+    tell o2 to pay with 10
+on error as e:
+    err_pay_cancelled = contains(e, "invalid pay")
+
+check that err_pay_cancelled is true
+check that trail of o2 is ["NEW", "CANCELLED"]
+
+show state of o1 trail of o1
+show state of o2 trail of o2

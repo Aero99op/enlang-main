@@ -1,0 +1,40 @@
+type enlng
+
+# g086: int64 boundary & BigInt automatic promotion, division, powers, comparison & equality
+
+remember max64 as 9223372036854775807
+remember min64 as -9223372036854775807 minus 1
+
+remember over_max as max64 plus 1
+remember under_min as min64 minus 1
+remember div_min as min64 divided by -1
+remember pow200 as 2 to the power of 200
+
+check that over_max is 9223372036854775808
+check that under_min is -9223372036854775809
+check that div_min is over_max
+check that over_max minus 1 is max64
+check that under_min plus 1 is min64
+
+# BigInt comparisons & equality across int64 and bigint
+check that over_max is greater than max64
+check that under_min is less than min64
+check that pow200 plus 1 is greater than pow200
+check that pow200 is not equal to pow200 plus 1
+remember pow100 as 2 to the power of 100
+check that pow100 times pow100 is pow200
+check that pow200 minus 1 plus 1 is pow200
+check that min64 mod -1 is 0
+
+# BigInt in collections and type checks
+check that over_max is a whole number
+check that over_max is a number
+remember big_list as [pow200, over_max, min64, under_min]
+sort big_list
+check that big_list is [under_min, min64, over_max, pow200]
+
+show "over_max=" over_max
+show "under_min=" under_min
+show "div_min=" div_min
+show "pow200=" pow200
+show "sorted=" big_list

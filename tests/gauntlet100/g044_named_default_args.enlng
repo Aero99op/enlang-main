@@ -1,0 +1,33 @@
+type enlng
+
+function calc with a, b as 2 plus 3, c as len([1, 2, 3, 4]):
+    give (a times 100) plus (b times 10) plus c
+
+function apply_or_double with x, fn as function with v: v times 2:
+    give fn(x)
+
+function join_parts with p1, p2 as "mid", p3 as "end":
+    give p1 + "-" + p2 + "-" + p3
+
+# Default expressions
+check that calc(1) is 154
+check that calc(1, 7) is 174
+check that calc(1, null, 9) is 159
+
+# Out-of-order named args in English & parens forms
+check that calc with c as 8, b as 6, a as 2 is 268
+check that calc(c as 7, a as 3, b as 4) is 347
+
+# Mixed positional + named out-of-order
+check that calc(4, c as 9, b as 1) is 419
+check that join_parts("start", p3 as "finish") is "start-mid-finish"
+check that join_parts with p3 as "z" and p1 as "a" is "a-mid-z"
+
+# Default lambda parameter
+check that apply_or_double(6) is 12
+check that apply_or_double(6, function with n: n plus 10) is 16
+check that apply_or_double with fn as (function with n: n times n) and x as 5 is 25
+
+show calc(1) calc(4, c as 9, b as 1)
+show apply_or_double(6) apply_or_double(6, function with n: n plus 10)
+show join_parts("start", p3 as "finish")

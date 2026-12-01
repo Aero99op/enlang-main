@@ -1,0 +1,48 @@
+type enlng
+
+# g077: C FFI libc functions + `as` symbol aliasing
+
+function strcmp with a, b from "libc":
+    check that a is a text
+    check that b is a text
+    give a small number
+
+function abs with n from "libc":
+    check that n is a small number
+    give a small number
+
+function atoi with s from "libc":
+    check that s is a text
+    give a small number
+
+function c_cmp with left, right from "libc" as "strcmp":
+    check that left is a text
+    check that right is a text
+    give a small number
+
+function c_abs_val with n from "libc" as "abs":
+    check that n is a small number
+    give a small number
+
+function c_parse_int with raw from "libc" as "atoi":
+    check that raw is a text
+    give a small number
+
+check that strcmp("alpha", "alpha") is 0
+check that strcmp("alpha", "beta") is less than 0
+check that strcmp("gamma", "beta") is greater than 0
+check that c_cmp("enlng", "enlng") is 0
+check that c_cmp("a", "b") is less than 0
+
+check that abs(-2026) is 2026
+check that abs(0) is 0
+check that c_abs_val(-987654) is 987654
+
+check that atoi("42") is 42
+check that atoi("-1337") is -1337
+check that atoi("0") is 0
+check that c_parse_int("  -99abc") is -99
+
+show "strcmp=" strcmp("enlng", "enlng") (c_cmp("abc", "abd") < 0) (c_cmp("abd", "abc") > 0)
+show "abs=" abs(-2026) c_abs_val(-987654)
+show "atoi=" atoi("42") atoi("-1337") c_parse_int("  -99abc")

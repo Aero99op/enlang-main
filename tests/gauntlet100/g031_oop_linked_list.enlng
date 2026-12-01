@@ -1,0 +1,58 @@
+type enlng
+
+class Node:
+    remember val as 0
+    remember nxt as null
+
+class LinkedList:
+    remember head as null
+    remember size as 0
+
+    method push_front with v:
+        remember n as new Node with val as v, nxt as head of self
+        change head of self to n
+        size of self increases by 1
+
+    method push_back with v:
+        remember n as new Node with val as v, nxt as null
+        when head of self is null:
+            change head of self to n
+        otherwise:
+            remember cur as head of self
+            while nxt of cur is not null:
+                cur = nxt of cur
+            change nxt of cur to n
+        size of self increases by 1
+
+    method reverse_list:
+        remember prev as null
+        remember cur as head of self
+        while cur is not null:
+            remember after as nxt of cur
+            change nxt of cur to prev
+            prev = cur
+            cur = after
+        change head of self to prev
+
+    method to_list:
+        remember out as []
+        remember cur as head of self
+        while cur is not null:
+            append(out, val of cur)
+            cur = nxt of cur
+        give out
+
+remember ll as new LinkedList
+tell ll to push_back with 10
+tell ll to push_back with 20
+tell ll to push_front with 5
+tell ll to push_back with 30
+
+check that size of ll is 4
+check that ask ll to to_list is [5, 10, 20, 30]
+
+tell ll to reverse_list
+check that ask ll to to_list is [30, 20, 10, 5]
+check that size of ll is 4
+
+show size of ll ask ll to to_list

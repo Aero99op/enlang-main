@@ -1,0 +1,78 @@
+type enlng
+
+class Ledger:
+    remember balance as 100
+    remember entries as []
+    remember audit_errors as []
+
+    method apply_batch with ops:
+        remember snap_bal as balance of self
+        remember snap_entries as copy(entries of self)
+        try:
+            for each op in ops:
+                remember kind as op["kind"]
+                remember amt as op["amt"]
+                when amt <= 0:
+                    fail "invalid amount: " + amt
+                when kind is "credit":
+                    balance of self increases by amt
+                    append(entries of self, "+" + amt)
+                otherwise when kind is "debit":
+                    when amt > balance of self:
+                        fail "overdraft: " + amt
+                    balance of self decreases by amt
+                    append(entries of self, "-" + amt)
+                otherwise:
+                    fail "unknown op: " + kind
+            give true
+        on error as err:
+            balance of self = snap_bal
+            entries of self = snap_entries
+            append(audit_errors of self, err)
+            give false
+
+    method strict_withdraw with amt:
+        try:
+            when amt <= 0:
+                fail "non-positive"
+            when amt > balance of self:
+                fail "insufficient"
+            balance of self decreases by amt
+            append(entries of self, "-" + amt)
+            give balance of self
+        on error as err:
+            append(audit_errors of self, "strict:" + err)
+            fail err
+
+remember acct as new Ledger with balance as 100
+remember ok1 as ask acct to apply_batch with [
+    {"kind": "credit", "amt": 50},
+    {"kind": "debit", "amt": 20}
+]
+check that ok1 is true
+check that balance of acct is 130
+check that entries of acct is ["+50", "-20"]
+
+# Batch fails on 3rd item after partial mutations on 1st & 2nd -> full rollback
+remember ok2 as ask acct to apply_batch with [
+    {"kind": "credit", "amt": 200},
+    {"kind": "debit", "amt": 10},
+    {"kind": "debit", "amt": 500}
+]
+check that ok2 is false
+check that balance of acct is 130
+check that entries of acct is ["+50", "-20"]
+check that len(audit_errors of acct) is 1
+check that contains(acct.audit_errors[0], "overdraft") is true
+
+# Method that logs and rethrows to caller
+remember caller_caught as ""
+try:
+    tell acct to strict_withdraw with 999
+on error as err:
+    caller_caught = err
+check that caller_caught is "insufficient"
+check that balance of acct is 130
+check that len(audit_errors of acct) is 2
+
+show "g071 ok", balance of acct, entries of acct, audit_errors of acct

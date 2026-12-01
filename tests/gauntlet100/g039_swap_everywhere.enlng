@@ -1,0 +1,49 @@
+type enlng
+
+remember gx as "north"
+remember gy as "south"
+
+function swap_locals with p, q:
+    remember a as p
+    remember b as q
+    swap a and b
+    give [a, b]
+
+function swap_global_pair:
+    global gx, gy
+    swap gx and gy
+
+function reverse_via_swap with arr:
+    remember lo as 0
+    remember hi as len(arr) minus 1
+    while lo is less than hi:
+        swap arr[lo] and arr[hi]
+        lo increases by 1
+        hi decreases by 1
+
+remember t1 as 100
+remember t2 as 200
+swap t1 and t2
+check that t1 is 200
+check that t2 is 100
+
+check that swap_locals(10, 20) is [20, 10]
+
+swap_global_pair()
+check that gx is "south"
+check that gy is "north"
+
+remember xs as [1, 2, 3, 4, 5]
+reverse_via_swap(xs)
+check that xs is [5, 4, 3, 2, 1]
+
+remember items as [42, 7, 19, 3, 25, 11]
+repeat until sorted:
+    for each pair in items:
+        when pair.left > pair.right:
+            swap pair
+check that items is [3, 7, 11, 19, 25, 42]
+
+show t1 t2 gx gy
+show xs
+show items

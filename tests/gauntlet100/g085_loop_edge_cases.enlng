@@ -1,0 +1,62 @@
+type enlng
+
+# g085: Loop edge cases (empty loops, single-iter, negative step -3, step 0 error, repeat 0, until true on entry)
+
+# 1. Empty range loop (5 to 1 with default +1 step)
+remember count_empty as 0
+for i from 5 to 1:
+    count_empty increases by 1
+check that count_empty is 0
+
+# 2. Empty collection loops
+for item in []:
+    count_empty increases by 1
+for ch in "":
+    count_empty increases by 1
+check that count_empty is 0
+
+# 3. Single-iteration loops
+remember single_vals as []
+for i from 7 to 7:
+    append(single_vals, i)
+for i from 7 to 7 by -3:
+    append(single_vals, i)
+check that single_vals is [7, 7]
+
+# 4. Negative step -3
+remember down as []
+for i from 10 to 1 by -3:
+    append(down, i)
+check that down is [10, 7, 4, 1]
+
+# 5. Step 0 error trap
+try:
+    for i from 1 to 5 by 0:
+        show "UNREACHABLE"
+    show "FAIL_STEP_ZERO"
+on error as e_step:
+    show "trap_step0=" (e_step is a text and len(e_step) > 0)
+
+# 6. repeat 0 times (and negative repeat)
+remember rep_cnt as 0
+repeat 0 times:
+    rep_cnt increases by 1
+repeat -2 times:
+    rep_cnt increases by 1
+check that rep_cnt is 0
+
+# 7. until true on entry (0 iterations)
+remember already_done as true
+remember until_cnt as 0
+repeat until already_done:
+    until_cnt increases by 1
+until already_done:
+    until_cnt increases by 1
+check that until_cnt is 0
+
+# 8. while false on entry (0 iterations)
+repeat while false:
+    until_cnt increases by 1
+check that until_cnt is 0
+
+show "empty=" count_empty "single=" single_vals "down=" down "rep=" rep_cnt "until=" until_cnt

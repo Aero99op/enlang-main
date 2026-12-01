@@ -1,0 +1,111 @@
+type enlng
+
+# g100: Capstone — In-memory SQL-like mini table engine (OOP + closures + regex + `when is:` + `try/on error` + JSON + C libm + comprehensions)
+
+function c_sqrt with x from "libm" as "sqrt":
+    check that x is a decimal
+    give a decimal
+
+function c_floor with x from "libm" as "floor":
+    check that x is a decimal
+    give a decimal
+
+class MiniTable:
+    remember name as ""
+    remember schema as []
+    remember rows as []
+
+    method insert with row:
+        for each col in self.schema:
+            when not has_key(row, col):
+                fail "Missing required column '" + col + "' for table '" + self.name + "'"
+        append(self.rows, row)
+        give len(self.rows)
+
+    method query with pred, projector:
+        remember matched as every r in self.rows where pred(r)
+        give projector(r) for every r in matched
+
+    method execute_cmd with cmd_text:
+        remember parts as regex_groups("^([A-Z_]+)\\s+(.*)$", trim(cmd_text))
+        when parts is null:
+            fail "Invalid command syntax"
+        remember verb as parts[1]
+        remember arg as trim(parts[2])
+        when verb is:
+            "COUNT":
+                when arg is:
+                    "*": give len(self.rows)
+                    otherwise:
+                        remember hits as every r in self.rows where r.dept is arg
+                        give len(hits)
+            "AVG_SCORE":
+                remember subset as every r in self.rows where (arg is "*" or r.dept is arg)
+                when len(subset) is 0:
+                    fail "No rows for department '" + arg + "'"
+                remember scores as r.score for every r in subset
+                give sum(scores) divided by (len(scores) plus 0.0)
+            "EXPORT":
+                give to_json({"table": self.name, "count": len(self.rows), "rows": self.rows})
+            otherwise:
+                fail "Unsupported verb '" + verb + "'"
+
+function make_dept_email_filter with target_dept, domain_pat:
+    give function with r: (r.dept is target_dept) and regex_match(domain_pat, r.email)
+
+remember tbl as new MiniTable with name as "employees", schema as ["id", "name", "dept", "score", "email"]
+
+remember seed_json as """[
+  {"id": 1, "name": "Asha", "dept": "ENG", "score": 96, "email": "asha@enlng.dev"},
+  {"id": 2, "name": "Ravi", "dept": "OPS", "score": 84, "email": "ravi@legacy.org"},
+  {"id": 3, "name": "Meera", "dept": "ENG", "score": 92, "email": "meera@enlng.dev"},
+  {"id": 4, "name": "Kiran", "dept": "FIN", "score": 88, "email": "kiran@enlng.dev"}
+]"""
+
+remember parsed_rows as from_json(seed_json)
+for each r in parsed_rows:
+    tell tbl to insert with r
+
+# Schema validation trap
+try:
+    tell tbl to insert with {"id": 99, "name": "Bad"}
+    show "FAIL_SCHEMA"
+on error as e_schema:
+    show "schema_trap=" (contains(e_schema, "Missing required column"))
+
+# Unsupported command & empty-agg traps
+try:
+    show ask tbl to execute_cmd with "DROP employees"
+on error as e_cmd:
+    show "cmd_trap=" (contains(e_cmd, "Unsupported verb"))
+
+try:
+    show ask tbl to execute_cmd with "AVG_SCORE HR"
+on error as e_empty:
+    show "empty_trap=" (contains(e_empty, "No rows"))
+
+# Closure + regex + comprehension query
+remember eng_dev_pred as make_dept_email_filter("ENG", "^[a-z]+@enlng\\.dev$")
+remember eng_names as ask tbl to query with eng_dev_pred, function with r: r.name
+check that eng_names is ["Asha", "Meera"]
+
+# Command dispatch + C libm math over query results
+remember total_cnt as ask tbl to execute_cmd with "COUNT *"
+remember eng_cnt as ask tbl to execute_cmd with "COUNT ENG"
+remember eng_avg as ask tbl to execute_cmd with "AVG_SCORE ENG"
+remember rms_bonus as c_floor(c_sqrt(eng_avg) times 10.0)
+
+check that total_cnt is 4
+check that eng_cnt is 2
+check that eng_avg is 94.0
+
+# JSON round-trip check
+remember exported_json as ask tbl to execute_cmd with "EXPORT all"
+remember reimported as from_json(exported_json)
+check that reimported["table"] is "employees"
+check that reimported["count"] is 4
+check that len(reimported["rows"]) is 4
+
+show "eng_names=" eng_names
+show "counts=" total_cnt eng_cnt "eng_avg=" eng_avg "rms_bonus=" rms_bonus
+show "exported_ok=" (reimported["count"] is 4)

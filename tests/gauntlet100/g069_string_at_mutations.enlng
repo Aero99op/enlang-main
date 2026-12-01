@@ -1,0 +1,51 @@
+type enlng
+
+# Statement forms with at_first, at_last, positive and negative indices
+remember s as "bcd"
+string_add "a" in s at at_first
+check that s is "abcd"
+string_add "e" in s at at_last
+check that s is "abcde"
+string_add "-" in s at 2
+check that s is "ab-cde"
+string_add "^" in s at -1
+check that s is "^ab-cde"
+
+string_replace "Z" in s at at_first
+check that s is "Zab-cde"
+string_replace "Q" in s at at_last
+check that s is "Zab-cdQ"
+string_replace "X" in s at -2
+check that s is "Zab-cXQ"
+
+string_remove from s at at_first
+check that s is "ab-cXQ"
+string_remove from s at at_last
+check that s is "ab-cX"
+string_remove from s at -2
+check that s is "ab-X"
+string_remove from s at 2
+check that s is "abX"
+
+# at_first / at_last postfix indexing on strings & lists
+check that s at_first is "a"
+check that s at_last is "X"
+remember xs as [10, 20, 30]
+check that xs at_first is 10
+check that xs at_last is 30
+
+# Functional forms (non-mutating on original binding)
+remember orig as "café"
+remember f1 as string_add("!", orig, "at_last")
+remember f2 as string_add(">", orig, "at_first")
+remember f3 as string_replace("E", orig, -1)
+remember f4 as string_remove(orig, -1)
+remember f5 as string_remove(orig, "at_first")
+check that orig is "café"
+check that f1 is "café!"
+check that f2 is ">café"
+check that f3 is "cafE"
+check that f4 is "caf"
+check that f5 is "afé"
+
+show "g069 ok", s, f1, f2, f3, f4, f5

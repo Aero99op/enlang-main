@@ -1,0 +1,77 @@
+type enlng
+
+function parse_csv_rfc with text:
+    remember rows as []
+    remember row as []
+    remember field as ""
+    remember in_quotes as false
+    remember i as 0
+    remember n as len(text)
+    while i < n:
+        remember ch as text[i]
+        when in_quotes:
+            when ch is "\"":
+                when i plus 1 < n and text[i plus 1] is "\"":
+                    field = field + "\""
+                    i = i plus 2
+                otherwise:
+                    in_quotes = false
+                    i = i plus 1
+            otherwise:
+                field = field + ch
+                i = i plus 1
+        otherwise:
+            when ch is "\"":
+                in_quotes = true
+                i = i plus 1
+            otherwise when ch is ",":
+                append(row, field)
+                field = ""
+                i = i plus 1
+            otherwise when ch is "\r":
+                when i plus 1 < n and text[i plus 1] is "\n":
+                    i = i plus 2
+                otherwise:
+                    i = i plus 1
+                append(row, field)
+                append(rows, row)
+                row = []
+                field = ""
+            otherwise when ch is "\n":
+                append(row, field)
+                append(rows, row)
+                row = []
+                field = ""
+                i = i plus 1
+            otherwise:
+                field = field + ch
+                i = i plus 1
+    when in_quotes:
+        fail "Unterminated quoted CSV field"
+    when len(field) > 0 or len(row) > 0:
+        append(row, field)
+        append(rows, row)
+    give rows
+
+remember sample as "name,role,note\r\nAsha,\"Engineer, Lead\",\"Says \"\"hello\"\"\"\r\n\"Rao, K\",,\"line1\nline2\"\r\n\"\",\"\"\"\",\"a,b,c\""
+remember parsed as parse_csv_rfc(sample)
+check that len(parsed) is 4
+check that parsed[0] is ["name", "role", "note"]
+check that parsed[1] is ["Asha", "Engineer, Lead", "Says \"hello\""]
+check that parsed[2] is ["Rao, K", "", "line1\nline2"]
+check that parsed[3] is ["", "\"", "a,b,c"]
+
+remember empty_rows as parse_csv_rfc("")
+check that len(empty_rows) is 0
+
+remember single as parse_csv_rfc("x,y,")
+check that single is [["x", "y", ""]]
+
+remember bad_caught as false
+try:
+    parse_csv_rfc("a,\"unclosed")
+on error as err:
+    bad_caught = contains(err, "Unterminated")
+check that bad_caught is true
+
+show "g051 ok", len(parsed), parsed[1][2], parsed[3][1]

@@ -1,0 +1,66 @@
+type enlng
+
+function count_nqueens with n:
+    remember cols as []
+    remember diag1 as []
+    remember diag2 as []
+    for i from 0 to n minus 1:
+        append(cols, false)
+    for i from 0 to 2 times n:
+        append(diag1, false)
+        append(diag2, false)
+    remember first_sol as []
+    remember total as [0]
+
+    function backtrack with row, board:
+        when row is n:
+            total[0] = total[0] plus 1
+            when len(first_sol) is 0:
+                for each c in board:
+                    append(first_sol, c)
+            give 0
+        for col from 0 to n minus 1:
+            remember d1 as row minus col plus n
+            remember d2 as row plus col
+            when not cols[col] and not diag1[d1] and not diag2[d2]:
+                cols[col] = true
+                diag1[d1] = true
+                diag2[d2] = true
+                append(board, col)
+                backtrack(row plus 1, board)
+                pop(board)
+                cols[col] = false
+                diag1[d1] = false
+                diag2[d2] = false
+        give 0
+
+    remember board as []
+    backtrack(0, board)
+    give [total[0], first_sol]
+
+function valid_queens with sol:
+    remember n as len(sol)
+    for i from 0 to n minus 1:
+        for j from i plus 1 to n minus 1:
+            when sol[i] is sol[j]:
+                give false
+            remember dr as j minus i
+            remember dc as abs(sol[i] minus sol[j])
+            when dr is dc:
+                give false
+    give true
+
+remember r1 as count_nqueens(1)
+remember r4 as count_nqueens(4)
+remember r5 as count_nqueens(5)
+remember r8 as count_nqueens(8)
+
+check that r1[0] is 1
+check that r4[0] is 2
+check that r5[0] is 10
+check that r8[0] is 92
+check that len(r8[1]) is 8
+check that valid_queens(r4[1]) is true
+check that valid_queens(r8[1]) is true
+
+show f"g001 ok n4={r4[0]} n8={r8[0]} sol4={r4[1]}"

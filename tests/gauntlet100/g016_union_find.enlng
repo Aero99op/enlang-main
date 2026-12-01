@@ -1,0 +1,76 @@
+type enlng
+
+function make_dsu with n:
+    remember parent as []
+    remember rnk as []
+    for i from 0 to n minus 1:
+        append(parent, i)
+        append(rnk, 0)
+    give {"parent": parent, "rank": rnk}
+
+function dsu_find with dsu, x:
+    remember p as dsu["parent"]
+    when p[x] is not x:
+        p[x] = dsu_find(dsu, p[x])
+    give p[x]
+
+function dsu_union with dsu, a, b:
+    remember ra as dsu_find(dsu, a)
+    remember rb as dsu_find(dsu, b)
+    when ra is rb:
+        give false
+    remember p as dsu["parent"]
+    remember rnk as dsu["rank"]
+    when rnk[ra] < rnk[rb]:
+        remember tmp as ra
+        ra = rb
+        rb = tmp
+    p[rb] = ra
+    when rnk[ra] is rnk[rb]:
+        rnk[ra] = rnk[ra] plus 1
+    give true
+
+function kruskal_mst with n, edges:
+    # Sort edges by (weight, u, v) using insertion sort on copy
+    remember sorted_edges as []
+    for each e in edges:
+        remember pos as len(sorted_edges)
+        while pos > 0:
+            remember prev as sorted_edges[pos minus 1]
+            remember swap_needed as false
+            when prev[2] > e[2]:
+                swap_needed = true
+            otherwise when prev[2] is e[2] and prev[0] > e[0]:
+                swap_needed = true
+            otherwise when prev[2] is e[2] and prev[0] is e[0] and prev[1] > e[1]:
+                swap_needed = true
+            when not swap_needed:
+                stop
+            pos decreases by 1
+        insert_at(sorted_edges, pos, e)
+
+    remember dsu as make_dsu(n)
+    remember total_w as 0
+    remember picked as []
+    for each e in sorted_edges:
+        when dsu_union(dsu, e[0], e[1]):
+            total_w increases by e[2]
+            append(picked, e)
+    give {"weight": total_w, "edges": picked, "connected": len(picked) is (n minus 1)}
+
+remember edges as [
+    [0, 1, 7], [0, 3, 5], [1, 2, 8], [1, 3, 9], [1, 4, 7],
+    [2, 4, 5], [3, 4, 15], [3, 5, 6], [4, 5, 8], [4, 6, 9], [5, 6, 11]
+]
+
+remember mst as kruskal_mst(7, edges)
+check that mst["connected"] is true
+check that mst["weight"] is 39
+check that len(mst["edges"]) is 6
+
+# Disconnected graph (8 vertices, vertex 7 isolated)
+remember mst_disc as kruskal_mst(8, edges)
+check that mst_disc["connected"] is false
+check that mst_disc["weight"] is 39
+
+show f"g016 ok weight={mst['weight']} edges={len(mst['edges'])}"

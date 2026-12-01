@@ -1,0 +1,70 @@
+type enlng
+
+function fib_fast_doubling with n:
+    when n is 0:
+        give [0, 1]
+    remember ab as fib_fast_doubling(n divided by 2)
+    remember a as ab[0]
+    remember b as ab[1]
+    remember c as a times (2 times b minus a)
+    remember d as a times a plus b times b
+    when n mod 2 is 0:
+        give [c, d]
+    give [d, c plus d]
+
+function mod_pow with base, exp, modulus:
+    remember acc as 1
+    remember b as base mod modulus
+    remember e as exp
+    while e > 0:
+        when e mod 2 is 1:
+            acc = (acc times b) mod modulus
+        b = (b times b) mod modulus
+        e = e divided by 2
+    give acc
+
+function mod_inverse with a, m:
+    remember t as 0
+    remember new_t as 1
+    remember r as m
+    remember new_r as a
+    while new_r is not 0:
+        remember q as r divided by new_r
+        remember tmp_t as t minus q times new_t
+        t = new_t
+        new_t = tmp_t
+        remember tmp_r as r minus q times new_r
+        r = new_r
+        new_r = tmp_r
+    check that r is 1
+    when t < 0:
+        t = t plus m
+    give t
+
+remember f200_pair as fib_fast_doubling(200)
+remember f200 as f200_pair[0]
+remember f201 as f200_pair[1]
+remember f200_str as to_text(f200)
+check that f200_str is "280571172992510140037611932413038677189525"
+check that to_text(f201) is "453973694165307953197296969697410619233826"
+check that len(f200_str) is 42
+
+# Toy BigInt RSA with 21-digit modulus n > INT64_MAX
+remember p as 10000000019
+remember q as 10000000033
+remember n as p times q
+remember phi as (p minus 1) times (q minus 1)
+remember e as 65537
+remember d as mod_inverse(e, phi)
+
+check that to_text(n) is "100000000520000000627"
+check that to_text(d) is "55107801975342173441"
+
+remember msg as 1234567890123456789
+remember cipher as mod_pow(msg, e, n)
+remember plain as mod_pow(cipher, d, n)
+
+check that to_text(cipher) is "42477661262078183147"
+check that plain is msg
+
+show f"g025 ok f200={f200_str} plain={plain}"

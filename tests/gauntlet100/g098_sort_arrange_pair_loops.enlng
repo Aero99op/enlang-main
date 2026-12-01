@@ -1,0 +1,43 @@
+type enlng
+
+# g098: `sort xs`, `sort xs descending`, `reverse xs`, `arrange xs by ...`, nested `repeat until sorted:` with `for each pair`
+
+remember nums as [42, 7, 19, -3, 100, 0]
+sort nums
+check that nums is [-3, 0, 7, 19, 42, 100]
+
+sort nums descending
+check that nums is [100, 42, 19, 7, 0, -3]
+
+reverse nums
+check that nums is [-3, 0, 7, 19, 42, 100]
+remember rev_copy as reverse [1, 2, 3]
+check that rev_copy is [3, 2, 1]
+
+remember letters as ["d", "a", "c", "b"]
+arrange letters by [1, 3, 2, 0]
+check that letters is ["a", "b", "c", "d"]
+
+remember word as "DCBA"
+arrange word by [3, 2, 1, 0]
+check that word is "ABCD"
+
+# Nested `repeat until sorted:` with `for each pair` on 2D buckets
+remember buckets as [[9, 3, 6], [4, 1, 8], [7, 2, 5]]
+for each row in buckets:
+    repeat until sorted:
+        for each pair in row:
+            when left of pair is greater than right of pair:
+                swap pair
+
+# Sort outer buckets by their first element using `repeat until sorted:` + `for each pair`
+repeat until sorted:
+    for each pair in buckets:
+        when pair.left[0] is greater than pair.right[0]:
+            swap pair
+
+check that buckets is [[1, 4, 8], [2, 5, 7], [3, 6, 9]]
+
+show "nums=" nums
+show "letters=" letters "word=" word
+show "buckets=" buckets

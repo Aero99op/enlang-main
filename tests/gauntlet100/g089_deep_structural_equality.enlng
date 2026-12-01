@@ -1,0 +1,26 @@
+type enlng
+
+# g089: Deep structural equality, numeric int/float equivalence, map key-order independence, `is not`
+
+remember left as [1, {"a": [2, 3], "b": {"ok": true, "z": 1.0}}, "end"]
+remember right as [1.0, {"b": {"z": 1, "ok": true}, "a": [2.0, 3]}, "end"]
+
+check that left is right
+check that not (left is not right)
+check that 1 is 1.0
+check that 0 is 0.0
+check that -5 is -5.0
+
+remember m1 as {"alpha": 1, "beta": [10, 20], "gamma": {"x": 1, "y": 2}}
+remember m2 as {"gamma": {"y": 2.0, "x": 1}, "alpha": 1.0, "beta": [10, 20]}
+remember m3 as {"gamma": {"y": 2, "x": 1}, "alpha": 1, "beta": [10, 21]}
+
+check that m1 is m2
+check that m1 is not m3
+check that [] is []
+check that {} is {}
+check that [1, 2] is not [1, 2, 3]
+check that {"a": 1} is not {"a": 1, "b": 2}
+check that {"a": true} is not {"a": 1}
+
+show "deep_eq=" (left is right) "num_eq=" (1 is 1.0) "map_order=" (m1 is m2) "diff=" (m1 is not m3)

@@ -1,0 +1,59 @@
+type enlng
+
+# g092: `unique(...)` order preservation across ints/floats/lists/maps, `contains`, `remove_at`, `insert_at`
+
+remember mixed as [
+    3,
+    1,
+    3.0,
+    1.0,
+    2.5,
+    [10, 20],
+    [10.0, 20],
+    {"a": 1, "b": 2},
+    {"b": 2.0, "a": 1},
+    "hi",
+    "hi",
+    {"a": 2}
+]
+
+remember uniq as unique(mixed)
+check that uniq is [3, 1, 2.5, [10, 20], {"a": 1, "b": 2}, "hi", {"a": 2}]
+check that len(uniq) is 7
+
+# contains on list and text
+check that contains(uniq, 2.5) is true
+check that contains(uniq, [10, 20]) is true
+check that contains(uniq, {"b": 2, "a": 1}) is true
+check that contains(uniq, "missing") is false
+check that contains("enlang-set-test", "set") is true
+check that contains("enlang-set-test", "xyz") is false
+
+# insert_at and remove_at (including negative positions & end insertion)
+remember xs as ["b", "d"]
+insert_at(xs, 0, "a")
+insert_at(xs, 2, "c")
+insert_at(xs, len(xs), "e")
+check that xs is ["a", "b", "c", "d", "e"]
+
+remember r_mid as remove_at(xs, 2)
+remember r_end as remove_at(xs, -1)
+check that r_mid is "c"
+check that r_end is "e"
+check that xs is ["a", "b", "d"]
+
+# Out-of-bounds traps for insert_at / remove_at
+try:
+    remove_at(xs, 10)
+    show "FAIL_REMOVE_OOB"
+on error as e1:
+    show "trap_remove_oob=" (e1 is a text and len(e1) > 0)
+
+try:
+    insert_at(xs, 99, "z")
+    show "FAIL_INSERT_OOB"
+on error as e2:
+    show "trap_insert_oob=" (e2 is a text and len(e2) > 0)
+
+show "uniq=" uniq
+show "mutated=" xs "removed=" r_mid r_end

@@ -1,0 +1,45 @@
+type enlng
+
+remember fn_sqrt as sqrt
+remember fn_txt as to_text
+remember fn_abs as abs
+
+check that fn_sqrt is sqrt
+check that fn_abs is not sqrt
+check that fn_sqrt(81) is 9
+check that fn_abs(-42) is 42
+check that fn_txt(123) is "123"
+
+remember ops_list as [abs, sqrt, floor, ceil]
+remember results as []
+remember inputs as [-15, 25, 3.9, 3.1]
+for i from 0 to 3:
+    remember op as ops_list[i]
+    append(results, op(inputs[i]))
+check that results is [15, 5, 3, 4]
+
+remember ops_map as {
+    "s": sqrt,
+    "a": abs,
+    "t": to_text,
+    "r": round
+}
+
+function call_from_map with tbl, key, arg:
+    remember f as tbl[key]
+    give f(arg)
+
+check that call_from_map(ops_map, "s", 144) is 12
+check that call_from_map(ops_map, "a", -99) is 99
+check that call_from_map(ops_map, "t", true) is "true"
+check that call_from_map(ops_map, "r", 3.6) is 4
+
+remember bad_arity as false
+try:
+    show fn_abs()
+on error as e:
+    bad_arity = true
+check that bad_arity is true
+
+show results
+show call_from_map(ops_map, "s", 144) call_from_map(ops_map, "a", -99) call_from_map(ops_map, "t", true)

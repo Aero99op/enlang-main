@@ -1,0 +1,78 @@
+type enlng
+
+function parse_url with url:
+    remember scheme_idx as find "://" in url
+    when scheme_idx < 0:
+        fail "Missing scheme"
+    remember scheme as url[:scheme_idx]
+    remember rest as url[scheme_idx plus 3:]
+
+    remember frag as ""
+    remember hash_idx as find "#" in rest
+    when hash_idx >= 0:
+        frag = rest[hash_idx plus 1:]
+        rest = rest[:hash_idx]
+
+    remember query_str as ""
+    remember q_idx as find "?" in rest
+    when q_idx >= 0:
+        query_str = rest[q_idx plus 1:]
+        rest = rest[:q_idx]
+
+    remember path as "/"
+    remember slash_idx as find "/" in rest
+    remember host_port as rest
+    when slash_idx >= 0:
+        host_port = rest[:slash_idx]
+        path = rest[slash_idx:]
+
+    remember host as host_port
+    remember port as ""
+    remember colon_idx as find ":" in host_port
+    when colon_idx >= 0:
+        host = host_port[:colon_idx]
+        port = host_port[colon_idx plus 1:]
+
+    remember query as {}
+    when len(query_str) > 0:
+        for each kv in split(query_str, "&"):
+            remember eq_i as find "=" in kv
+            when eq_i >= 0:
+                query[kv[:eq_i]] = kv[eq_i plus 1:]
+            otherwise:
+                query[kv] = ""
+
+    give {"scheme": scheme, "host": host, "port": port, "path": path, "query": query, "fragment": frag}
+
+function escape_html with s:
+    remember out as replace(s, "&", "&amp;")
+    out = replace(out, "<", "&lt;")
+    out = replace(out, ">", "&gt;")
+    out = replace(out, "\"", "&quot;")
+    out = replace(out, "'", "&#39;")
+    give out
+
+function render_template with tmpl, ctx:
+    remember out as tmpl
+    for each k in keys(ctx):
+        remember token as "{{" + k + "}}"
+        out = replace(out, token, escape_html(to_text(ctx[k])))
+    give out
+
+remember parsed as parse_url("https://api.enlng.dev:8443/v1/users/search?q=asha&limit=10#top")
+check that parsed["scheme"] is "https"
+check that parsed["host"] is "api.enlng.dev"
+check that parsed["port"] is "8443"
+check that parsed["path"] is "/v1/users/search"
+check that parsed["query"] is {"q": "asha", "limit": "10"}
+check that parsed["fragment"] is "top"
+
+remember html_tpl as "<div data-host=\"{{host}}\"><h1>{{title}}</h1><p>{{body}}</p></div>"
+remember rendered as render_template(html_tpl, {
+    "host": parsed["host"],
+    "title": "<script>alert('xss')</script>",
+    "body": "A & B \"quoted\""
+})
+check that rendered is "<div data-host=\"api.enlng.dev\"><h1>&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;</h1><p>A &amp; B &quot;quoted&quot;</p></div>"
+
+show "g072 ok", parsed["host"], parsed["port"], parsed["query"]["q"]

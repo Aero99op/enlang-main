@@ -1,0 +1,38 @@
+type enlng
+
+# g083: List comprehensions (`every n in xs where ...`, `expr for every n in xs`, closures/globals)
+
+remember global_bias as 100
+remember global_min as 3
+
+remember nums as [1, 2, 3, 4, 5, 6, 7, 8]
+remember filtered as every n in nums where n >= global_min and n mod 2 is 0
+check that filtered is [4, 6, 8]
+
+remember mapped as n times 10 plus global_bias for every n in filtered
+check that mapped is [140, 160, 180]
+
+function make_scaler_filter with factor, threshold:
+    remember pred as function with v: (v times factor) is greater than threshold
+    remember xs as [1, 2, 3, 4, 5, 6]
+    give v times factor plus global_bias for every v in xs where pred(v)
+
+remember scaled as make_scaler_filter(3, 10)
+check that scaled is [112, 115, 118]
+
+# Comprehension capturing closure variable inside another function
+function filter_and_tag with items, prefix:
+    give f"{prefix}:{x}" for every x in items where x is greater than global_min
+
+remember tagged as filter_and_tag([1, 3, 4, 9], "ok")
+check that tagged is ["ok:4", "ok:9"]
+
+# Empty result comprehension
+remember empty_res as x times 2 for every x in [1, 2, 3] where x > 100
+check that empty_res is []
+
+show filtered
+show mapped
+show scaled
+show tagged
+show empty_res

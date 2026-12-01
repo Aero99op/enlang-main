@@ -1,0 +1,66 @@
+type enlng
+
+# g095: Short-circuit proof for `and`, `or`, and `if ... otherwise` ensuring skipped branch side-effects never run
+
+remember hits as {"lhs": 0, "rhs": 0, "then": 0, "else": 0}
+
+function bump_lhs with val:
+    hits["lhs"] = hits["lhs"] plus 1
+    give val
+
+function bump_rhs with val:
+    hits["rhs"] = hits["rhs"] plus 1
+    give val
+
+function bump_then with val:
+    hits["then"] = hits["then"] plus 1
+    give val
+
+function bump_else with val:
+    hits["else"] = hits["else"] plus 1
+    give val
+
+# 1. `false and rhs` skips rhs
+remember a1 as bump_lhs(false) and bump_rhs(true)
+check that a1 is false
+check that hits["lhs"] is 1
+check that hits["rhs"] is 0
+
+# 2. `true and rhs` evaluates rhs
+remember a2 as bump_lhs(true) and bump_rhs(false)
+check that a2 is false
+check that hits["lhs"] is 2
+check that hits["rhs"] is 1
+
+# 3. `true or rhs` skips rhs
+remember o1 as bump_lhs(true) or bump_rhs(false)
+check that o1 is true
+check that hits["lhs"] is 3
+check that hits["rhs"] is 1
+
+# 4. `false or rhs` evaluates rhs
+remember o2 as bump_lhs(false) or bump_rhs(true)
+check that o2 is true
+check that hits["lhs"] is 4
+check that hits["rhs"] is 2
+
+# 5. Inline `if ... otherwise` skips untaken branch
+remember c1 as bump_then("taken-then") if true otherwise bump_else("skipped-else")
+check that c1 is "taken-then"
+check that hits["then"] is 1
+check that hits["else"] is 0
+
+remember c2 as bump_then("skipped-then") if false otherwise bump_else("taken-else")
+check that c2 is "taken-else"
+check that hits["then"] is 1
+check that hits["else"] is 1
+
+# 6. Chained short-circuit combined with `if ... otherwise`
+remember c3 as bump_then("hit") if (bump_lhs(false) and bump_rhs(true)) otherwise bump_else("fallback")
+check that c3 is "fallback"
+check that hits["lhs"] is 5
+check that hits["rhs"] is 2
+check that hits["then"] is 1
+check that hits["else"] is 2
+
+show "hits=" hits

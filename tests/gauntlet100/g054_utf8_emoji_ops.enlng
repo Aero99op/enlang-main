@@ -1,0 +1,39 @@
+type enlng
+
+remember latin as "café résumé"
+remember hindi as "नमस्ते दुनिया"
+remember cjk as "你好世界"
+remember emoji as "a😀b🚀🌍"
+
+check that len(latin) is 11
+check that count of hindi is 13
+check that len(cjk) is 4
+check that len(emoji) is 5
+
+check that latin[3] is "é"
+check that latin[-1] is "é"
+check that hindi[0] is "न"
+check that cjk[2] is "世"
+check that emoji[1] is "😀"
+check that emoji[-2] is "🚀"
+
+check that latin[0:4] is "café"
+check that hindi[7:] is "दुनिया"
+check that cjk[1:3] is "好世"
+check that emoji[1:4] is "😀b🚀"
+
+check that reverse cjk is "界世好你"
+check that reverse emoji is "🌍🚀b😀a"
+
+remember chars as split(cjk, "")
+check that chars is ["你", "好", "世", "界"]
+check that split("a😀b😀c", "😀") is ["a", "b", "c"]
+
+remember replaced as replace(hindi, "दुनिया", "Enlng🚀")
+check that replaced is "नमस्ते Enlng🚀"
+
+remember joined as latin plus " | " plus cjk plus " | " plus emoji
+check that contains(joined, "🚀") is true
+check that count of joined is 11 plus 3 plus 4 plus 3 plus 5
+
+show "g054 ok", emoji[1], reverse cjk, replaced

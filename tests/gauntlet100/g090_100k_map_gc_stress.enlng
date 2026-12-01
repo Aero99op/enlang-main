@@ -1,0 +1,34 @@
+type enlng
+
+# g090: 100,000 map inserts, updates, remove_key, lookups verifying checksum & GC reclamation
+
+remember store as {}
+remember window as 128
+remember checksum as 0
+remember removed_count as 0
+remember hit_count as 0
+
+for i from 1 to 100000:
+    remember k as "k" + to_text(i)
+    store[k] = i
+    store[k] = store[k] plus (i mod 7)
+    remember v as store[k]
+    when v is (i plus (i mod 7)):
+        hit_count increases by 1
+    checksum = checksum plus v
+    when i is greater than window:
+        remember old_k as "k" + to_text(i minus window)
+        when remove_key(store, old_k):
+            removed_count increases by 1
+
+check that len(store) is window
+check that hit_count is 100000
+check that removed_count is (100000 minus window)
+check that checksum is 5000350000
+
+# Verify surviving tail entries
+remember tail_sum as 0
+for j from (100000 minus window plus 1) to 100000:
+    tail_sum increases by store["k" + to_text(j)]
+
+show "len=" len(store) "hits=" hit_count "removed=" removed_count "checksum=" checksum "tail=" tail_sum

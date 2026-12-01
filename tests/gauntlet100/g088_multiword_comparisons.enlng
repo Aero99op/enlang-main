@@ -1,0 +1,42 @@
+type enlng
+
+# g088: Multiword comparisons mixed with `not`
+
+remember a as 10
+remember b as 20
+remember c as 10
+remember xs as [10, 20, 30]
+remember s as "enlang-gauntlet"
+
+check that a is greater than or equal to c
+check that b is greater than or equal to a
+check that not (a is greater than or equal to b)
+
+check that a is less than or equal to b
+check that a is less than or equal to c
+check that not (b is less than or equal to a)
+
+check that a is not equal to b
+check that not (a is not equal to c)
+
+check that b is at least 20
+check that not (a is at least 11)
+check that a is at most 10
+check that not (b is at most 19)
+
+check that 20 is in xs
+check that 99 is not in xs
+check that not (99 is in xs)
+check that not (20 is not in xs)
+check that "gauntlet" is in s
+check that "legacy" is not in s
+
+remember ok_count as 0
+when (a is less than or equal to c) and (b is not equal to c) and (10 is in xs) and (not (5 is in xs)):
+    ok_count increases by 1
+when (a is at most 10) and (b is at least 20) and ("lang" is in s) and ("xyz" is not in s):
+    ok_count increases by 1
+
+check that ok_count is 2
+show "multiword_ok=" ok_count
+show (a is greater than or equal to c) (a is not equal to b) (20 is in xs) (99 is not in xs) (not (10 is not in xs))

@@ -1,0 +1,52 @@
+type enlng
+
+# g093: Pure-Enlng CRC32 polynomial / XOR table via integer arithmetic ("123456789" -> 0xCBF43926 = 3421780262)
+
+function pure_xor32 with a, b:
+    remember x as a
+    remember y as b
+    remember out as 0
+    remember weight as 1
+    repeat 32 times:
+        remember ba as x mod 2
+        remember bb as y mod 2
+        when ba is not equal to bb:
+            out = out plus weight
+        x = x divided by 2
+        y = y divided by 2
+        weight = weight times 2
+    give out
+
+# Build standard 256-entry IEEE 802.3 CRC32 table (poly = 0xEDB88320 = 3988292384)
+remember poly as 3988292384
+remember crc_table as []
+for n from 0 to 255:
+    remember c as n
+    repeat 8 times:
+        when (c mod 2) is 1:
+            c = pure_xor32(c divided by 2, poly)
+        otherwise:
+            c = c divided by 2
+    append(crc_table, c)
+
+function crc32_bytes with s:
+    remember crc as 4294967295
+    for ch in s:
+        remember byte_val as char_code(ch)
+        remember low_byte as crc mod 256
+        remember idx as pure_xor32(low_byte, byte_val)
+        remember upper as crc divided by 256
+        crc = pure_xor32(crc_table[idx], upper)
+    give pure_xor32(crc, 4294967295)
+
+remember check_std as crc32_bytes("123456789")
+check that check_std is 3421780262
+check that check_std is 0xCBF43926
+
+remember check_empty as crc32_bytes("")
+check that check_empty is 0
+
+remember check_enlng as crc32_bytes("enlng")
+show "crc32_123456789=" check_std "expected=" 0xCBF43926
+show "crc32_empty=" check_empty
+show "crc32_enlng=" check_enlng

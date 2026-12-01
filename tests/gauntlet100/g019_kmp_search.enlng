@@ -1,0 +1,59 @@
+type enlng
+
+function kmp_lps with pat:
+    remember m as len(pat)
+    remember lps as []
+    for i from 0 to m minus 1:
+        append(lps, 0)
+    remember cur_len as 0
+    remember i as 1
+    while i < m:
+        when pat[i] is pat[cur_len]:
+            cur_len increases by 1
+            lps[i] = cur_len
+            i increases by 1
+        otherwise when cur_len is not 0:
+            cur_len = lps[cur_len minus 1]
+        otherwise:
+            lps[i] = 0
+            i increases by 1
+    give lps
+
+function kmp_search with txt, pat:
+    remember n as len(txt)
+    remember m as len(pat)
+    when m is 0 or m > n:
+        give []
+    remember lps as kmp_lps(pat)
+    remember matches as []
+    remember i as 0
+    remember j as 0
+    while i < n:
+        when txt[i] is pat[j]:
+            i increases by 1
+            j increases by 1
+            when j is m:
+                append(matches, i minus j)
+                j = lps[j minus 1]
+        otherwise when j is not 0:
+            j = lps[j minus 1]
+        otherwise:
+            i increases by 1
+    give matches
+
+remember lps1 as kmp_lps("ABABCABAB")
+check that lps1 is [0, 0, 1, 2, 0, 1, 2, 3, 4]
+
+remember m1 as kmp_search("ABABABABA", "ABA")
+check that m1 is [0, 2, 4, 6]
+
+remember m2 as kmp_search("AAAAAA", "AAAA")
+check that m2 is [0, 1, 2]
+
+remember m3 as kmp_search("ABABDABACDABABCABAB", "ABABCABAB")
+check that m3 is [10]
+
+remember m4 as kmp_search("HELLO WORLD", "XYZ")
+check that m4 is []
+
+show f"g019 ok lps={lps1} m1={m1}"

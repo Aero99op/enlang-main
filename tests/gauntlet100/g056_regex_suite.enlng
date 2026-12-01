@@ -1,0 +1,35 @@
+type enlng
+
+check that regex_match("^[a-z0-9._]+@[a-z]+\\.[a-z]{2,}$", "asha.99@enlng.io") is true
+check that regex_match("^[a-z0-9._]+@[a-z]+\\.[a-z]{2,}$", "bad@domain") is false
+
+check that regex_find("\\d{2,4}", "id: 7, code: 4281, tail: 9") is "4281"
+check that regex_find("xyz", "abcdef") is null
+
+remember all_nums as regex_find_all("\\d+", "a1 b22 c333 d4")
+check that all_nums is ["1", "22", "333", "4"]
+
+remember grp as regex_groups("(\\w+)-(\\d+)-(\\w+)", "item=abc-42-ok;")
+check that grp is ["abc-42-ok", "abc", "42", "ok"]
+check that regex_groups("(\\d+)", "no digits") is null
+
+remember swapped as regex_replace("(\\w+)=(\\d+)", "x=10 y=20", "$2:$1")
+check that swapped is "10:x 20:y"
+
+remember dollar_esc as regex_replace("(\\d+)", "price 50", "$$$1")
+check that dollar_esc is "price $50"
+
+remember parts as regex_split("[,;\\s]+", "alpha, beta;gamma   delta")
+check that parts is ["alpha", "beta", "gamma", "delta"]
+
+check that regex_find_all("(?i)enlng", "Enlng ENLNG enlng") is ["Enlng", "ENLNG", "enlng"]
+
+remember invalid_caught as 0
+for each pat in ["(unclosed", "[a-z", "*bad"]:
+    try:
+        remember r as regex_match(pat, "test")
+    on error as err:
+        invalid_caught increases by 1
+check that invalid_caught is 3
+
+show "g056 ok", swapped, dollar_esc, len(parts), invalid_caught

@@ -1,0 +1,49 @@
+type enlng
+
+# g096: `to the power of`, `squared`, float vs int powers, `-5 squared` / `(-5) squared`, negative/zero base cases
+
+# Whole number non-negative powers preserve exact int / BigInt
+check that 2 to the power of 10 is 1024
+check that 5 squared is 25
+check that -5 squared is 25
+remember neg5_paren as (-5) squared
+check that neg5_paren is 25
+remember neg_outer as -(5 squared)
+check that neg_outer is -25
+remember neg2_pow3 as (-2) to the power of 3
+remember neg2_pow4 as (-2) to the power of 4
+check that neg2_pow3 is -8
+check that neg2_pow4 is 16
+
+# Zero base & zero exponent edge cases
+check that 0 to the power of 0 is 1
+check that 0 to the power of 5 is 0
+check that 0 squared is 0
+check that 9 to the power of 0 is 1
+remember neg9_pow0 as (-9) to the power of 0
+check that neg9_pow0 is 1
+check that 0.0 to the power of 0.0 is 1.0
+
+# Float vs int powers & roots
+remember int_pow as 3 to the power of 4
+remember flt_pow as 3.0 to the power of 4
+remember neg_exp as 2 to the power of -2
+remember root_half as 9.0 to the power of 0.5
+remember cbrt_27 as cbrt(27.0)
+
+check that int_pow is 81
+check that int_pow is a whole number
+check that flt_pow is 81.0
+check that neg_exp is 0.25
+check that neg_exp is a decimal
+check that root_half is 3.0
+check that cbrt_27 is 3.0
+check that sqrt(16) is 4.0
+
+# Chained power & squared
+check that 2 squared squared is 16
+check that 2 to the power of 3 to the power of 2 is 64
+
+show "int_pow=" int_pow "neg_exp=" neg_exp "root=" root_half
+show "neg_sq=" (-5 squared) (-5) squared -(5 squared)
+show "zero_cases=" (0 to the power of 0) (0 to the power of 5) (7 to the power of 0)

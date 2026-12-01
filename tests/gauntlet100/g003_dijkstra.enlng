@@ -1,0 +1,77 @@
+type enlng
+
+function heap_push with heap, item:
+    append(heap, item)
+    remember idx as len(heap) minus 1
+    while idx > 0:
+        remember parent as (idx minus 1) divided by 2
+        when heap[idx][0] < heap[parent][0]:
+            swap heap[idx] with heap[parent]
+            idx = parent
+        otherwise:
+            stop
+
+function heap_pop with heap:
+    remember top as heap[0]
+    remember tail as pop(heap)
+    when len(heap) > 0:
+        heap[0] = tail
+        remember idx as 0
+        remember sz as len(heap)
+        while true:
+            remember lch as 2 times idx plus 1
+            remember rch as 2 times idx plus 2
+            remember best as idx
+            when lch < sz and heap[lch][0] < heap[best][0]:
+                best = lch
+            when rch < sz and heap[rch][0] < heap[best][0]:
+                best = rch
+            when best is idx:
+                stop
+            swap heap[idx] with heap[best]
+            idx = best
+    give top
+
+function dijkstra with n, edges, src:
+    remember inf as 1000000000
+    remember adj as []
+    remember dist as []
+    for i from 0 to n minus 1:
+        append(adj, [])
+        append(dist, inf)
+    for each e in edges:
+        append(adj[e[0]], [e[1], e[2]])
+    dist[src] = 0
+    remember pq as []
+    heap_push(pq, [0, src])
+    while len(pq) > 0:
+        remember cur as heap_pop(pq)
+        remember d as cur[0]
+        remember u as cur[1]
+        when d > dist[u]:
+            skip
+        for each nxt in adj[u]:
+            remember v as nxt[0]
+            remember w as nxt[1]
+            when d plus w < dist[v]:
+                dist[v] = d plus w
+                heap_push(pq, [dist[v], v])
+    give dist
+
+remember graph_edges as [
+    [0, 1, 4],
+    [0, 2, 2],
+    [2, 1, 1],
+    [1, 3, 5],
+    [2, 3, 8],
+    [2, 4, 10],
+    [3, 4, 2],
+    [3, 5, 6],
+    [4, 5, 3]
+]
+
+remember dists as dijkstra(7, graph_edges, 0)
+check that dists is [0, 3, 2, 8, 10, 13, 1000000000]
+check that dists[6] is 1000000000
+
+show f"g003 ok dists={dists}"

@@ -1,0 +1,38 @@
+type enlng
+
+function build_chain with depth, acc_fn:
+    when depth is 0:
+        give acc_fn
+    remember d as depth
+    remember prev as acc_fn
+    function next_fn with x:
+        give prev(x plus d)
+    give build_chain(depth minus 1, next_fn)
+
+function sum_closures with n:
+    when n is 0:
+        give 0
+    remember box as [n]
+    remember reader as function with k: box[0] plus k
+    give reader(0) plus sum_closures(n minus 1)
+
+# Depth 120 closure chain: f(0) = sum of 1 through 120 = 120 * 121 / 2 = 7260
+remember id_fn as function with x: x
+remember chain as build_chain(120, id_fn)
+remember chain_val as chain(0)
+check that chain_val is 7260
+
+# Sum of 1..150 via per-frame closure allocations = 150 * 151 / 2 = 11325
+remember rec_sum as sum_closures(150)
+check that rec_sum is 11325
+
+# Multi-round closure allocation + recursion stress under GC
+remember rounds_total as 0
+for round from 1 to 25:
+    remember c as build_chain(40, id_fn)
+    rounds_total increases by c(round)
+# Each round adds (40*41/2 + round) = 820 + round
+# Total = 25 * 820 + (25 * 26 / 2) = 20500 + 325 = 20825
+check that rounds_total is 20825
+
+show chain_val rec_sum rounds_total

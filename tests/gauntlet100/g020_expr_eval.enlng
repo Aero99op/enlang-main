@@ -1,0 +1,101 @@
+type enlng
+
+function tokenize_expr with src:
+    remember toks as []
+    remember n as len(src)
+    remember i as 0
+    while i < n:
+        remember ch as src[i]
+        when is_space(ch):
+            i increases by 1
+            skip
+        when is_digit(ch):
+            remember num_str as ""
+            while i < n and is_digit(src[i]):
+                num_str = num_str plus src[i]
+                i increases by 1
+            append(toks, {"kind": "NUM", "val": to_number(num_str)})
+            skip
+        when ch is "+" or ch is "-" or ch is "*" or ch is "/" or ch is "%" or ch is "(" or ch is ")":
+            append(toks, {"kind": "OP", "val": ch})
+            i increases by 1
+            skip
+        fail f"unexpected char: {ch}"
+    give toks
+
+function parse_expr with toks, state:
+    remember lhs as parse_term(toks, state)
+    while state["pos"] < len(toks):
+        remember tk as toks[state["pos"]]
+        when tk["kind"] is "OP" and (tk["val"] is "+" or tk["val"] is "-"):
+            state["pos"] = state["pos"] plus 1
+            remember rhs as parse_term(toks, state)
+            when tk["val"] is "+":
+                lhs = lhs plus rhs
+            otherwise:
+                lhs = lhs minus rhs
+        otherwise:
+            stop
+    give lhs
+
+function parse_term with toks, state:
+    remember lhs as parse_unary(toks, state)
+    while state["pos"] < len(toks):
+        remember tk as toks[state["pos"]]
+        when tk["kind"] is "OP" and (tk["val"] is "*" or tk["val"] is "/" or tk["val"] is "%"):
+            state["pos"] = state["pos"] plus 1
+            remember rhs as parse_unary(toks, state)
+            when tk["val"] is "*":
+                lhs = lhs times rhs
+            otherwise when tk["val"] is "/":
+                lhs = lhs divided by rhs
+            otherwise:
+                lhs = lhs mod rhs
+        otherwise:
+            stop
+    give lhs
+
+function parse_unary with toks, state:
+    remember tk as toks[state["pos"]]
+    when tk["kind"] is "OP" and tk["val"] is "-":
+        state["pos"] = state["pos"] plus 1
+        give 0 minus parse_unary(toks, state)
+    when tk["kind"] is "OP" and tk["val"] is "+":
+        state["pos"] = state["pos"] plus 1
+        give parse_unary(toks, state)
+    give parse_primary(toks, state)
+
+function parse_primary with toks, state:
+    remember tk as toks[state["pos"]]
+    when tk["kind"] is "NUM":
+        state["pos"] = state["pos"] plus 1
+        give tk["val"]
+    when tk["kind"] is "OP" and tk["val"] is "(":
+        state["pos"] = state["pos"] plus 1
+        remember val as parse_expr(toks, state)
+        remember close_tk as toks[state["pos"]]
+        check that close_tk["val"] is ")"
+        state["pos"] = state["pos"] plus 1
+        give val
+    fail "unexpected token in primary"
+
+function eval_expr with src:
+    remember toks as tokenize_expr(src)
+    remember state as {"pos": 0}
+    remember val as parse_expr(toks, state)
+    check that state["pos"] is len(toks)
+    give val
+
+remember e1 as eval_expr("3 + 4 * 2 / (1 - 5)")
+remember e2 as eval_expr("-3 * (4 + 5) + 10 / 2")
+remember e3 as eval_expr("((2 + 3) * (7 - 4)) % 6 + 1")
+remember e4 as eval_expr("100 - 20 * 3 + (14 / 2 - 3) * 5")
+remember e5 as eval_expr("7 / 2 + -(3 - 8)")
+
+check that e1 is 1
+check that e2 is -22
+check that e3 is 4
+check that e4 is 60
+check that e5 is 8
+
+show f"g020 ok vals=[{e1}, {e2}, {e3}, {e4}, {e5}]"

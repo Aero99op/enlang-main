@@ -1,0 +1,52 @@
+type enlng
+
+# g079: Calling C FFI functions inside class methods, closures, and `run together:`
+
+function ffi_hypot with a, b from "libm" as "hypot":
+    check that a is a decimal
+    check that b is a decimal
+    give a decimal
+
+function ffi_pow with b, e from "libm" as "pow":
+    check that b is a decimal
+    check that e is a decimal
+    give a decimal
+
+function ffi_abs with n from "libc" as "abs":
+    check that n is a small number
+    give a small number
+
+function ffi_strcmp with a, b from "libc" as "strcmp":
+    check that a is a text
+    check that b is a text
+    give a small number
+
+class Vec2:
+    remember x as 0.0
+    remember y as 0.0
+    method norm:
+        give ffi_hypot(self.x, self.y)
+    method scaled_norm with k:
+        give ffi_hypot(self.x times k, self.y times k)
+
+function make_power_adder with exp, bias:
+    give function with base: ffi_pow(base, exp) plus bias
+
+remember v as new Vec2 with x as 3.0, y as 4.0
+show "vec_norm=" ask v to norm
+show "vec_scaled=" ask v to scaled_norm with 2.0
+
+remember sq_plus_10 as make_power_adder(2.0, 10.0)
+show "closure=" sq_plus_10(5.0)
+
+run together:
+    remember t1 as ffi_hypot(5.0, 12.0)
+    remember t2 as ffi_pow(2.0, 8.0)
+    remember t3 as ffi_abs(-314)
+    remember t4 as ffi_strcmp("abc", "abc")
+
+check that t1 is 13.0
+check that t2 is 256.0
+check that t3 is 314
+check that t4 is 0
+show "parallel=" t1 t2 t3 t4

@@ -1,0 +1,54 @@
+type enlng
+
+# g084: Destructuring & error traps (`remember a and b from ...`, `for each k and v in ...`, `try/on error`)
+
+remember pair_list as [11, 22, 33]
+remember first_v and second_v from pair_list
+check that first_v is 11
+check that second_v is 22
+
+remember rec as {"user": "asha", "score": 98, "extra": true}
+remember user and score from rec
+check that user is "asha"
+check that score is 98
+
+remember pair_sum as 0
+remember rows as [["a", 10], ["b", 20], ["c", 30]]
+remember tags as []
+for each k and v in rows:
+    append(tags, k + "=" + v)
+    pair_sum increases by v
+check that tags is ["a=10", "b=20", "c=30"]
+check that pair_sum is 60
+
+# Map iteration with key and value
+remember m as {"k1": 5, "k2": 7}
+remember map_sum as 0
+remember map_keys as []
+for each mk and mv in m:
+    append(map_keys, mk)
+    map_sum increases by mv
+sort map_keys
+check that map_keys is ["k1", "k2"]
+check that map_sum is 12
+
+# Destructuring traps
+try:
+    remember x, y, z from [1, 2]
+    show "FAIL_SHORT_LIST"
+on error as e1:
+    show "trap_short_list=" (e1 is a text and len(e1) > 0)
+
+try:
+    remember user and missing_field from {"user": "asha"}
+    show "FAIL_MISSING_KEY"
+on error as e2:
+    show "trap_missing_key=" (e2 is a text and len(e2) > 0)
+
+try:
+    remember p and q from 42
+    show "FAIL_BAD_SRC"
+on error as e3:
+    show "trap_bad_src=" (e3 is a text and len(e3) > 0)
+
+show first_v second_v user score pair_sum map_sum

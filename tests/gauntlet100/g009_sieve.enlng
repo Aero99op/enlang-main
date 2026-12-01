@@ -1,0 +1,45 @@
+type enlng
+
+function sieve_primes with limit:
+    remember flags as []
+    for i from 0 to limit:
+        append(flags, true)
+    when limit >= 0:
+        flags[0] = false
+    when limit >= 1:
+        flags[1] = false
+
+    remember p as 2
+    while p times p <= limit:
+        when flags[p]:
+            remember mult as p times p
+            while mult <= limit:
+                flags[mult] = false
+                mult increases by p
+        p increases by 1
+
+    remember primes as []
+    for i from 2 to limit:
+        when flags[i]:
+            append(primes, i)
+    give primes
+
+remember primes as sieve_primes(2000)
+remember total_primes as len(primes)
+remember p1 as primes[0]
+remember p100 as primes[99]
+remember p200 as primes[199]
+remember plast as primes[total_primes minus 1]
+
+remember psum as 0
+for each pr in primes:
+    psum increases by pr
+
+check that total_primes is 303
+check that p1 is 2
+check that p100 is 541
+check that p200 is 1223
+check that plast is 1999
+check that psum is 277050
+
+show f"g009 ok count={total_primes} p100={p100} plast={plast} sum={psum}"

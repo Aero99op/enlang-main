@@ -1,0 +1,85 @@
+type enlng
+
+remember b64_alpha as "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+function make_b64_rev:
+    remember rev as {}
+    for i from 0 to 63:
+        rev[b64_alpha[i]] = i
+    give rev
+
+remember b64_rev as make_b64_rev()
+
+function b64_encode with raw:
+    remember n as len(raw)
+    when n is 0:
+        give ""
+    remember out as []
+    remember i as 0
+    while i < n:
+        remember b0 as char_code(raw[i])
+        remember has1 as (i plus 1) < n
+        remember has2 as (i plus 2) < n
+        remember b1 as char_code(raw[i plus 1]) if has1 otherwise 0
+        remember b2 as char_code(raw[i plus 2]) if has2 otherwise 0
+
+        remember triple as bit_or(shift_left(b0, 16), bit_or(shift_left(b1, 8), b2))
+        remember c0 as bit_and(shift_right(triple, 18), 63)
+        remember c1 as bit_and(shift_right(triple, 12), 63)
+        remember c2 as bit_and(shift_right(triple, 6), 63)
+        remember c3 as bit_and(triple, 63)
+
+        append(out, b64_alpha[c0])
+        append(out, b64_alpha[c1])
+        append(out, b64_alpha[c2] if has1 otherwise "=")
+        append(out, b64_alpha[c3] if has2 otherwise "=")
+        i increases by 3
+    give join(out, "")
+
+function b64_decode with enc:
+    remember n as len(enc)
+    when n is 0:
+        give ""
+    check that n mod 4 is 0
+    remember out as []
+    remember i as 0
+    while i < n:
+        remember ch0 as enc[i]
+        remember ch1 as enc[i plus 1]
+        remember ch2 as enc[i plus 2]
+        remember ch3 as enc[i plus 3]
+
+        remember v0 as b64_rev[ch0]
+        remember v1 as b64_rev[ch1]
+        remember v2 as 0 if ch2 is "=" otherwise b64_rev[ch2]
+        remember v3 as 0 if ch3 is "=" otherwise b64_rev[ch3]
+
+        remember triple as bit_or(shift_left(v0, 18), bit_or(shift_left(v1, 12), bit_or(shift_left(v2, 6), v3)))
+        append(out, char_of(bit_and(shift_right(triple, 16), 255)))
+        when ch2 is not "=":
+            append(out, char_of(bit_and(shift_right(triple, 8), 255)))
+        when ch3 is not "=":
+            append(out, char_of(bit_and(triple, 255)))
+        i increases by 4
+    give join(out, "")
+
+remember vectors as [
+    ["", ""],
+    ["f", "Zg=="],
+    ["fo", "Zm8="],
+    ["foo", "Zm9v"],
+    ["foob", "Zm9vYg=="],
+    ["fooba", "Zm9vYmE="],
+    ["foobar", "Zm9vYmFy"],
+    ["Hello, Enlng!", "SGVsbG8sIEVubG5nIQ=="]
+]
+
+for each pair_vec in vectors:
+    remember plain as pair_vec[0]
+    remember want_enc as pair_vec[1]
+    remember got_enc as b64_encode(plain)
+    remember got_dec as b64_decode(got_enc)
+    check that got_enc is want_enc
+    check that got_dec is plain
+
+show f"g024 ok last={b64_encode('Hello, Enlng!')}"

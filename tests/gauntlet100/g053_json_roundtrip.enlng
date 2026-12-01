@@ -1,0 +1,41 @@
+type enlng
+
+remember deep as {
+    "service": "enlng-edge",
+    "version": 5,
+    "ratio": 0.25,
+    "active": true,
+    "nothing": null,
+    "escapes": "quote:\" slash:\\ tab:\t newline:\n",
+    "items": [
+        {"id": 1, "tags": ["alpha", "é", "😀"]},
+        {"id": 2, "nested": {"ok": false, "empty_list": [], "empty_map": {}}}
+    ]
+}
+
+remember pretty as to_json_pretty(deep)
+check that contains(pretty, "\n") is true
+check that contains(pretty, "  \"service\"") is true
+
+remember back as from_json(pretty)
+check that back is deep
+check that back["items"][0]["tags"][2] is "😀"
+check that back["items"][1]["nested"]["empty_map"] is {}
+check that back["nothing"] is null
+
+remember unicode_json as "{\"latin\":\"\\u00e9\",\"emoji\":\"\\ud83d\\ude00\",\"arr\":[1, -2.5, true, false, null]}"
+remember u as from_json(unicode_json)
+check that u["latin"] is "é"
+check that u["emoji"] is "😀"
+check that u["arr"] is [1, -2.5, true, false, null]
+
+remember bad_inputs as ["", "{\"a\": }", "[1, 2", "\"unterminated", "tru", "{1: 2}"]
+remember caught_count as 0
+for each bad in bad_inputs:
+    try:
+        remember dummy as from_json(bad)
+    on error as err:
+        caught_count increases by 1
+check that caught_count is len(bad_inputs)
+
+show "g053 ok", caught_count, u["latin"], u["emoji"]

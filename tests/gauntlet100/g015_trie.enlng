@@ -1,0 +1,81 @@
+type enlng
+
+function trie_node:
+    give {"end": false, "pass_cnt": 0, "children": {}}
+
+function trie_insert with root, word:
+    remember cur as root
+    cur["pass_cnt"] = cur["pass_cnt"] plus 1
+    for i from 0 to len(word) minus 1:
+        remember ch as word[i]
+        remember kids as cur["children"]
+        when not has_key(kids, ch):
+            kids[ch] = trie_node()
+        cur = kids[ch]
+        cur["pass_cnt"] = cur["pass_cnt"] plus 1
+    cur["end"] = true
+
+function trie_find_node with root, text_val:
+    remember cur as root
+    for i from 0 to len(text_val) minus 1:
+        remember ch as text_val[i]
+        remember kids as cur["children"]
+        when not has_key(kids, ch):
+            give null
+        cur = kids[ch]
+    give cur
+
+function trie_search with root, word:
+    remember node as trie_find_node(root, word)
+    when node is null:
+        give false
+    give node["end"]
+
+function trie_starts_with with root, prefix:
+    remember node as trie_find_node(root, prefix)
+    give node is not null
+
+function trie_count_subtree with node:
+    when node is null:
+        give 0
+    remember total as 1 if node["end"] otherwise 0
+    remember kids as node["children"]
+    for each k in keys(kids):
+        total increases by trie_count_subtree(kids[k])
+    give total
+
+function trie_autocomplete_count with root, prefix:
+    remember node as trie_find_node(root, prefix)
+    when node is null:
+        give 0
+    remember dfs_cnt as trie_count_subtree(node)
+    check that dfs_cnt is node["pass_cnt"]
+    give dfs_cnt
+
+remember root as trie_node()
+remember words as ["app", "apple", "apply", "apt", "bat", "bath", "baton", "cat"]
+for each w in words:
+    trie_insert(root, w)
+
+# Re-inserting existing word must not double-count if we insert only unique, or wait:
+check that trie_search(root, "app") is true
+check that trie_search(root, "apple") is true
+check that trie_search(root, "ap") is false
+check that trie_search(root, "batman") is false
+check that trie_starts_with(root, "ap") is true
+check that trie_starts_with(root, "bat") is true
+check that trie_starts_with(root, "dog") is false
+
+remember cnt_ap as trie_autocomplete_count(root, "ap")
+remember cnt_app as trie_autocomplete_count(root, "app")
+remember cnt_ba as trie_autocomplete_count(root, "ba")
+remember cnt_z as trie_autocomplete_count(root, "z")
+remember cnt_all as trie_autocomplete_count(root, "")
+
+check that cnt_ap is 4
+check that cnt_app is 3
+check that cnt_ba is 3
+check that cnt_z is 0
+check that cnt_all is 8
+
+show f"g015 ok ap={cnt_ap} app={cnt_app} ba={cnt_ba} all={cnt_all}"

@@ -1,0 +1,39 @@
+type enlng
+
+# g099: Exact BigInt C(100, 50) via Pascal's triangle + Catalan numbers check
+
+# Pascal's triangle rows 0..100
+remember row as [1]
+for n from 1 to 100:
+    remember next_row as [1]
+    for k from 1 to n minus 1:
+        append(next_row, row[k minus 1] plus row[k])
+    append(next_row, 1)
+    row = next_row
+
+remember c_100_50 as row[50]
+remember expected_c as 100891344545564193334812497256
+check that c_100_50 is expected_c
+check that row[0] is 1
+check that row[100] is 1
+check that row[1] is 100
+check that sum(row) is 2 to the power of 100
+
+# Catalan numbers C_0..C_50 via recurrence: C_n = sum_{i=0..n-1} C_i * C_{n-1-i}
+remember cat as [1]
+for n from 1 to 50:
+    remember acc as 0
+    for i from 0 to n minus 1:
+        acc = acc plus cat[i] times cat[n minus 1 minus i]
+    append(cat, acc)
+
+remember expected_cat50 as 1978261657756160653623774456
+check that cat[50] is expected_cat50
+check that c_100_50 divided by 51 is cat[50]
+check that c_100_50 mod 51 is 0
+check that cat[5] is 42
+check that cat[10] is 16796
+
+show "C(100,50)=" c_100_50
+show "Catalan(50)=" cat[50]
+show "sum_row_100=" sum(row)

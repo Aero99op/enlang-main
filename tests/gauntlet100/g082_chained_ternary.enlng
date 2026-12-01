@@ -1,0 +1,44 @@
+type enlng
+
+# g082: Chained inline conditionals (`A if c1 otherwise B if c2 otherwise C`), nesting & short-circuit
+
+remember evals as [0, 0, 0, 0]
+
+function bump with idx, val:
+    evals[idx] = evals[idx] plus 1
+    give val
+
+function grade with score:
+    give "A" if score is at least 90 otherwise "B" if score is at least 75 otherwise "C" if score is at least 60 otherwise "F"
+
+check that grade(95) is "A"
+check that grade(80) is "B"
+check that grade(60) is "C"
+check that grade(40) is "F"
+
+# Nested inline conditionals on both branches
+function nested_pick with x, y:
+    give ("pos-even" if x mod 2 is 0 otherwise "pos-odd") if x > 0 otherwise ("zero-hi" if y > 10 otherwise "zero-lo") if x is 0 otherwise "neg"
+
+check that nested_pick(4, 0) is "pos-even"
+check that nested_pick(3, 0) is "pos-odd"
+check that nested_pick(0, 15) is "zero-hi"
+check that nested_pick(0, 5) is "zero-lo"
+check that nested_pick(-1, 99) is "neg"
+
+# Short-circuit proof: only the selected arm evaluates
+remember r1 as bump(0, "first") if true otherwise bump(1, "second") if bump(2, true) otherwise bump(3, "third")
+check that r1 is "first"
+check that evals is [1, 0, 0, 0]
+
+remember r2 as bump(0, "first") if false otherwise bump(1, "second") if true otherwise bump(3, "third")
+check that r2 is "second"
+check that evals is [1, 1, 0, 0]
+
+remember r3 as bump(0, "first") if false otherwise bump(1, "second") if false otherwise bump(3, "third")
+check that r3 is "third"
+check that evals is [1, 1, 0, 1]
+
+show grade(92) grade(77) grade(61) grade(12)
+show nested_pick(4, 1) nested_pick(0, 20) nested_pick(-5, 0)
+show evals

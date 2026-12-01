@@ -1,0 +1,69 @@
+type enlng
+
+function kahn_topo_sort with n, edges:
+    remember adj as []
+    remember indeg as []
+    for i from 0 to n minus 1:
+        append(adj, [])
+        append(indeg, 0)
+    for each e in edges:
+        append(adj[e[0]], e[1])
+        indeg[e[1]] increases by 1
+
+    remember queue as []
+    for i from 0 to n minus 1:
+        when indeg[i] is 0:
+            append(queue, i)
+
+    remember topo as []
+    remember head as 0
+    while head < len(queue):
+        remember u as queue[head]
+        head increases by 1
+        append(topo, u)
+        for each v in adj[u]:
+            indeg[v] decreases by 1
+            when indeg[v] is 0:
+                append(queue, v)
+
+    remember has_cycle as len(topo) is not n
+    give {"order": topo, "has_cycle": has_cycle}
+
+function verify_topo with n, edges, topo:
+    when len(topo) is not n:
+        give false
+    remember pos as []
+    for i from 0 to n minus 1:
+        append(pos, -1)
+    for idx from 0 to n minus 1:
+        pos[topo[idx]] = idx
+    for each e in edges:
+        when pos[e[0]] >= pos[e[1]]:
+            give false
+    give true
+
+remember dag_edges as [
+    [5, 2],
+    [5, 0],
+    [4, 0],
+    [4, 1],
+    [2, 3],
+    [3, 1]
+]
+
+remember dag_res as kahn_topo_sort(6, dag_edges)
+check that dag_res["has_cycle"] is false
+check that dag_res["order"] is [4, 5, 2, 0, 3, 1]
+check that verify_topo(6, dag_edges, dag_res["order"]) is true
+
+remember cyclic_edges as [
+    [0, 1],
+    [1, 2],
+    [2, 0],
+    [2, 3]
+]
+remember cyc_res as kahn_topo_sort(4, cyclic_edges)
+check that cyc_res["has_cycle"] is true
+check that len(cyc_res["order"]) is 0
+
+show f"g005 ok dag={dag_res['order']} cyc={cyc_res['has_cycle']}"

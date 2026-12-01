@@ -1,0 +1,28 @@
+type enlng
+
+# g091: 100,000 ephemeral strings + 100,000-iteration string build verifying GC reclamation & exact digest
+
+# Phase 1: 100,000 ephemeral strings (each discarded next iteration)
+remember ep_len_sum as 0
+remember ep_last as ""
+for i from 1 to 100000:
+    remember tag as "ep-" + to_text(i) + ":" + to_text(i mod 13)
+    ep_len_sum increases by len(tag)
+    ep_last = tag
+
+check that ep_last is "ep-100000:4"
+check that len(ep_last) is 11
+
+# Phase 2: 100,000-iteration loop string build
+remember built as ""
+remember alphabet as "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+for i from 0 to 99999:
+    built = built + alphabet[i mod 26]
+
+check that len(built) is 100000
+check that built[0:5] is "ABCDE"
+check that built[-5:] is "ZABCD"
+remember digest as sha256(built)
+
+show "ep_len_sum=" ep_len_sum "ep_last=" ep_last
+show "built_len=" len(built) "head=" built[0:5] "tail=" built[-5:] "sha256=" digest

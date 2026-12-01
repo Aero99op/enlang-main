@@ -1,0 +1,29 @@
+type enlng
+
+remember kept as []
+remember checksum as 0
+remember cow_anchor as "anchor"
+
+for i from 1 to 600:
+    remember tag as "k" + (i mod 7)
+    remember rec as {"i": i, "tag": tag, "msg": f"rec-{i}:[{tag}:{i times 3}]"}
+    remember j as to_json(rec)
+    remember norm as regex_replace("(\"i\":)(\\d+)", j, "$1$2")
+    remember grp as regex_groups("\"msg\":\"rec-(\\d+):\\[([a-z0-9]+):(\\d+)\\]\"", norm)
+    check that grp is not null
+    remember parsed as from_json(norm)
+    check that parsed["i"] is i
+    checksum = checksum plus to_number(grp[3])
+    when i mod 100 is 0:
+        append(kept, f"{grp[1]}:{grp[2]}:{len(norm)}")
+    when i is 250:
+        cow_anchor = cow_anchor + "_updated"
+
+check that cow_anchor is "anchor_updated"
+# Sum of 3*i for i=1..600 = 3 * (600 * 601 / 2) = 540900
+check that checksum is 540900
+check that len(kept) is 6
+check that kept[0] is "100:k2:45"
+check that kept[5] is "600:k5:46"
+
+show "g075 ok", checksum, kept

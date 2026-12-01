@@ -1,0 +1,54 @@
+type enlng
+
+function mat_mul with mat_a, mat_b:
+    remember rows_a as len(mat_a)
+    remember cols_a as len(mat_a[0])
+    remember rows_b as len(mat_b)
+    remember cols_b as len(mat_b[0])
+    when cols_a is not rows_b:
+        fail "matrix dimensions incompatible"
+    remember mat_c as []
+    for i from 0 to rows_a minus 1:
+        remember row as []
+        for j from 0 to cols_b minus 1:
+            remember acc as 0
+            for k from 0 to cols_a minus 1:
+                acc increases by mat_a[i][k] times mat_b[k][j]
+            append(row, acc)
+        append(mat_c, row)
+    give mat_c
+
+function mat_trace with mat:
+    remember n as len(mat)
+    remember tr as 0
+    for i from 0 to n minus 1:
+        tr increases by mat[i][i]
+    give tr
+
+remember mat_a as [
+    [1, -2, 3, 4],
+    [5, 0, -1, 2],
+    [-3, 7, 2, 1]
+]
+remember mat_b as [
+    [2, 1, -1],
+    [0, -3, 4],
+    [5, 2, 0],
+    [-1, 6, 3]
+]
+
+remember mat_c as mat_mul(mat_a, mat_b)
+remember tr as mat_trace(mat_c)
+
+check that len(mat_c) is 3
+check that len(mat_c[0]) is 3
+check that mat_c[0] is [13, 37, 3]
+check that mat_c[1] is [3, 15, 1]
+check that mat_c[2] is [3, -14, 34]
+check that tr is 62
+
+# Also check 2x3 * 3x1
+remember rect as mat_mul([[2, 3, 4], [-1, 0, 5]], [[10], [20], [-5]])
+check that rect is [[60], [-35]]
+
+show f"g011 ok trace={tr} c0={mat_c[0]}"

@@ -1,0 +1,38 @@
+type enlng
+
+function mandelbrot_checksum with width, height, max_iter:
+    remember palette as " .:-=+*#%@"
+    remember pal_len as len(palette)
+    remember total_iters as 0
+    remember ascii_sum as 0
+    remember rows as []
+
+    for py from 0 to height minus 1:
+        remember ci as -1.2 plus py times (2.4 divided by 15.0)
+        remember line_chars as []
+        for px from 0 to width minus 1:
+            remember cr as -2.0 plus px times (2.8 divided by 23.0)
+            remember zr as 0.0
+            remember zi as 0.0
+            remember iters as 0
+            while (zr times zr plus zi times zi) <= 4.0 and iters < max_iter:
+                remember nzr as zr times zr minus zi times zi plus cr
+                remember nzi as 2.0 times zr times zi plus ci
+                zr = nzr
+                zi = nzi
+                iters increases by 1
+            total_iters increases by iters
+            remember pidx as (iters times (pal_len minus 1)) divided by max_iter
+            remember ch as palette[pidx]
+            append(line_chars, ch)
+            ascii_sum increases by char_code(ch)
+        append(rows, join(line_chars, ""))
+    give {"total_iters": total_iters, "ascii_sum": ascii_sum, "rows": rows}
+
+remember res as mandelbrot_checksum(24, 16, 32)
+check that res["total_iters"] is 4028
+check that res["ascii_sum"] is 16944
+check that len(res["rows"]) is 16
+check that res["rows"][8] is " ....-+@@@@@@@@@@@@@... "
+
+show f"g013 ok iters={res['total_iters']} sum={res['ascii_sum']}"

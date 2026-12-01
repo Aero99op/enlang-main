@@ -1,0 +1,44 @@
+type enlng
+
+remember table as [
+    [{"k": 10, "meta": {"hp": 50}}, {"k": 20, "meta": {"hp": 60}}],
+    [{"k": 30, "meta": {"hp": 70}}, {"k": 40, "meta": {"hp": 80}}]
+]
+
+remember i as 0
+remember j as 1
+remember new_v as 99
+remember delta as 15
+remember drop_amt as 7
+
+table[i][j]["k"] = new_v
+check that table[0][1]["k"] is 99
+
+table[1][0]["k"] += delta
+check that table[1][0]["k"] is 45
+
+table[0][0]["k"] increases by delta
+check that table[0][0]["k"] is 25
+
+table[1][1]["k"] decreases by drop_amt
+check that table[1][1]["k"] is 33
+
+# 4-level nested access & mutation with live variables
+remember ii as 1
+remember jj as 1
+table[ii][jj]["meta"]["hp"] += delta
+check that table[1][1]["meta"]["hp"] is 95
+table[ii][jj]["meta"]["hp"] decreases by drop_amt
+check that table[1][1]["meta"]["hp"] is 88
+
+# Also test inside a function
+function patch_cell with grid, r, c, key_name, add_v:
+    grid[r][c][key_name]["hp"] increases by add_v
+    give grid[r][c][key_name]["hp"]
+
+remember res_hp as patch_cell(table, 0, 1, "meta", 25)
+check that res_hp is 85
+check that table[0][1]["meta"]["hp"] is 85
+
+show table[0][0]["k"] table[0][1]["k"] table[1][0]["k"] table[1][1]["k"]
+show table[0][1]["meta"]["hp"] table[1][1]["meta"]["hp"]

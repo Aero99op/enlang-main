@@ -1,0 +1,37 @@
+type enlng
+
+# g081: `when X is:` value matching (commas, `or`, strings/ints/booleans, `otherwise:`, nested)
+
+function classify with kind, code, flag:
+    when kind is:
+        "num":
+            when code is:
+                1, 2, 3:
+                    when flag is:
+                        true: give "small-true"
+                        false: give "small-false"
+                4 or 5:
+                    give "mid"
+                otherwise:
+                    give "other-num"
+        "alpha" or "beta":
+            when flag is:
+                true: give "greek-on"
+                otherwise: give "greek-off"
+        "zero", "nil":
+            give "empty-tag"
+        otherwise:
+            give "unknown:" + kind
+
+check that classify("num", 1, true) is "small-true"
+check that classify("num", 3, false) is "small-false"
+check that classify("num", 4, true) is "mid"
+check that classify("num", 5, false) is "mid"
+check that classify("num", 99, true) is "other-num"
+check that classify("alpha", 0, true) is "greek-on"
+check that classify("beta", 0, false) is "greek-off"
+check that classify("nil", 0, false) is "empty-tag"
+check that classify("zzz", 0, false) is "unknown:zzz"
+
+for each item in [["num", 2, true], ["num", 5, false], ["alpha", 1, false], ["zero", 0, true], ["other", 9, true]]:
+    show classify(item[0], item[1], item[2])

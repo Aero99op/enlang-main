@@ -1,0 +1,55 @@
+type enlng
+
+# g078: First-class C FFI functions in variables, lists, maps, and higher-order apply_all
+
+function ffi_sqrt with x from "libm" as "sqrt":
+    check that x is a decimal
+    give a decimal
+
+function ffi_floor with x from "libm" as "floor":
+    check that x is a decimal
+    give a decimal
+
+function ffi_ceil with x from "libm" as "ceil":
+    check that x is a decimal
+    give a decimal
+
+function ffi_abs with n from "libc" as "abs":
+    check that n is a small number
+    give a small number
+
+function ffi_atoi with s from "libc" as "atoi":
+    check that s is a text
+    give a small number
+
+function apply_all with fns, arg:
+    remember out as []
+    for each fn in fns:
+        append(out, fn(arg))
+    give out
+
+function compose_two with f, g:
+    give function with x: f(g(x))
+
+remember fn_var as ffi_sqrt
+check that fn_var is a function
+check that fn_var(81.0) is 9.0
+
+remember fn_list as [ffi_sqrt, ffi_floor, ffi_ceil]
+remember r1 as apply_all(fn_list, 9.25)
+show "list_apply=" r1
+
+remember fn_map as {
+    "abs": ffi_abs,
+    "atoi": ffi_atoi,
+    "sqrt": ffi_sqrt
+}
+show "map_abs=" fn_map["abs"](-55)
+show "map_atoi=" fn_map.atoi("128")
+show "map_sqrt=" fn_map["sqrt"](25.0)
+
+remember sqrt_of_ceil as compose_two(ffi_sqrt, ffi_ceil)
+show "composed=" sqrt_of_ceil(15.2)
+
+remember ops as [fn_map["abs"], fn_map["atoi"]]
+show "mixed=" ops[0](-12) ops[1]("-34")

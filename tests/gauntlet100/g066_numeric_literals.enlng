@@ -1,0 +1,28 @@
+type enlng
+
+remember hex_val as 0xFF_FF
+remember bin_val as 0b1010_0101
+remember mil_val as 1_000_000
+remember sci_small as 2.5e-3
+remember sci_big as 1e6
+remember sci_pos as 1.5E+2
+remember dec_under as 1_234.56_25
+remember neg_zero_int as -0
+remember neg_zero_flt as -0.0
+
+check that hex_val is 65535
+check that bin_val is 165
+check that mil_val is 1000000
+check that sci_small is 0.0025
+check that sci_big is 1000000.0
+check that sci_big is mil_val
+check that sci_pos is 150.0
+check that dec_under is 1234.5625
+
+check that neg_zero_int is 0
+check that neg_zero_flt is 0
+check that neg_zero_flt is 0.0
+check that neg_zero_int is neg_zero_flt
+check that 0x10_00 plus 0b0001_0000 is 4112
+
+show "g066 ok", hex_val, bin_val, mil_val, sci_small, sci_big, neg_zero_int is 0

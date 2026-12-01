@@ -1,0 +1,58 @@
+type enlng
+
+# g087: Error traps for division/modulo by zero, null arithmetic, missing map key mutation, and non-numeric arithmetic
+
+remember traps as 0
+
+# 1. Integer division by zero
+try:
+    remember x as 10 divided by 0
+    show "FAIL_INT_DIV0"
+on error as e1:
+    traps increases by 1
+    show "int_div0=" (contains(e1, "zero"))
+
+# 2. Float division by zero
+try:
+    remember y as 10.5 divided by 0.0
+    show "FAIL_FLT_DIV0"
+on error as e2:
+    traps increases by 1
+    show "flt_div0=" (contains(e2, "zero"))
+
+# 3. Modulo by zero
+try:
+    remember z as 10 mod 0
+    show "FAIL_MOD0"
+on error as e3:
+    traps increases by 1
+    show "mod0=" (contains(e3, "zero"))
+
+# 4. null + 1
+try:
+    remember n as null
+    remember bad_n as n plus 1
+    show "FAIL_NULL_ADD"
+on error as e4:
+    traps increases by 1
+    show "null_add=" (e4 is a text and len(e4) > 0)
+
+# 5. missing_map["k"] += 1
+try:
+    remember missing_map as {}
+    missing_map["k"] += 1
+    show "FAIL_MISSING_KEY_INC"
+on error as e5:
+    traps increases by 1
+    show "missing_inc=" (e5 is a text and len(e5) > 0)
+
+# 6. Non-numeric arithmetic: "a" - 1
+try:
+    remember bad_sub as "a" minus 1
+    show "FAIL_STR_SUB"
+on error as e6:
+    traps increases by 1
+    show "str_sub=" (e6 is a text and len(e6) > 0)
+
+check that traps is 6
+show "total_traps=" traps

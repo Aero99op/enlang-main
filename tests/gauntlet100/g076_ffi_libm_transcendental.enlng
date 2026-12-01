@@ -1,0 +1,71 @@
+type enlng
+
+# g076: C FFI transcendental & math functions from "libm"
+
+function c_cos with x from "libm" as "cos":
+    check that x is a decimal
+    give a decimal
+
+function c_sin with x from "libm" as "sin":
+    check that x is a decimal
+    give a decimal
+
+function c_pow with base, exp from "libm" as "pow":
+    check that base is a decimal
+    check that exp is a decimal
+    give a decimal
+
+function c_sqrt with x from "libm" as "sqrt":
+    check that x is a decimal
+    give a decimal
+
+function c_fabs with x from "libm" as "fabs":
+    check that x is a decimal
+    give a decimal
+
+function c_floor with x from "libm" as "floor":
+    check that x is a decimal
+    give a decimal
+
+function c_ceil with x from "libm" as "ceil":
+    check that x is a decimal
+    give a decimal
+
+function c_fmod with a, b from "libm" as "fmod":
+    check that a is a decimal
+    check that b is a decimal
+    give a decimal
+
+function c_atan2 with y, x from "libm" as "atan2":
+    check that y is a decimal
+    check that x is a decimal
+    give a decimal
+
+function c_hypot with a, b from "libm" as "hypot":
+    check that a is a decimal
+    check that b is a decimal
+    give a decimal
+
+check that c_cos(0.0) is 1.0
+check that c_sin(0.0) is 0.0
+check that c_pow(2.0, 10.0) is 1024.0
+check that c_sqrt(144.0) is 12.0
+check that c_fabs(-42.5) is 42.5
+check that c_floor(3.9) is 3.0
+check that c_floor(-3.1) is -4.0
+check that c_ceil(3.1) is 4.0
+check that c_ceil(-3.9) is -3.0
+check that c_fmod(10.5, 3.0) is 1.5
+check that c_atan2(0.0, 1.0) is 0.0
+check that c_hypot(3.0, 4.0) is 5.0
+
+remember trig_sum as c_pow(c_sin(0.5), 2.0) plus c_pow(c_cos(0.5), 2.0)
+check that c_fabs(trig_sum minus 1.0) is less than 0.000000001
+remember pi_approx as c_atan2(1.0, 1.0) times 4.0
+check that c_fabs(pi_approx minus 3.141592653589793) is less than 0.000000001
+
+show "cos(0)=" c_cos(0.0) "sin(0)=" c_sin(0.0)
+show "pow=" c_pow(2.0, 10.0) "sqrt=" c_sqrt(144.0)
+show "fabs=" c_fabs(-42.5) "floor=" c_floor(-3.1) "ceil=" c_ceil(3.1)
+show "fmod=" c_fmod(10.5, 3.0) "hypot=" c_hypot(5.0, 12.0)
+show "trig_id=" (c_fabs(trig_sum minus 1.0) is less than 0.000000001)

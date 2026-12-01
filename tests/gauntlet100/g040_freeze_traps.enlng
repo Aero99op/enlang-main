@@ -1,0 +1,88 @@
+type enlng
+
+class Box:
+    remember val as 1
+    remember label as "fixed"
+
+function try_mutate_list_append with xs:
+    append(xs, 99)
+
+function try_mutate_list_index with xs:
+    xs[0] = 999
+
+function try_mutate_list_change with xs:
+    change xs at 0 to 888
+
+function try_mutate_map with m:
+    change k of m to 42
+
+function try_mutate_map_eq with m:
+    m["k"] = 43
+
+function try_mutate_obj with o:
+    change val of o to 888
+
+function try_reassign_param with v:
+    v = v plus 10
+    give v
+
+freeze f_num as 50
+freeze f_list as [1, 2, 3]
+freeze f_map as {"k": 10}
+freeze f_box as new Box with val as 7, label as "sealed"
+
+# Passing frozen scalar into a function rebinds parameter locally; frozen binding stays 50
+check that try_reassign_param(f_num) is 60
+check that f_num is 50
+
+remember caught_append as false
+try:
+    try_mutate_list_append(f_list)
+on error as e:
+    caught_append = true
+check that caught_append is true
+check that f_list is [1, 2, 3]
+
+remember caught_index as false
+try:
+    try_mutate_list_index(f_list)
+on error as e:
+    caught_index = true
+check that caught_index is true
+check that f_list is [1, 2, 3]
+
+remember caught_change_list as false
+try:
+    try_mutate_list_change(f_list)
+on error as e:
+    caught_change_list = true
+check that caught_change_list is true
+check that f_list is [1, 2, 3]
+
+remember caught_map as false
+try:
+    try_mutate_map(f_map)
+on error as e:
+    caught_map = true
+check that caught_map is true
+check that f_map["k"] is 10
+
+remember caught_map_eq as false
+try:
+    try_mutate_map_eq(f_map)
+on error as e:
+    caught_map_eq = true
+check that caught_map_eq is true
+check that f_map["k"] is 10
+
+remember caught_obj as false
+try:
+    try_mutate_obj(f_box)
+on error as e:
+    caught_obj = true
+check that caught_obj is true
+check that val of f_box is 7
+check that label of f_box is "sealed"
+
+show f_num f_list f_map["k"] val of f_box
+show caught_append caught_index caught_change_list caught_map caught_map_eq caught_obj

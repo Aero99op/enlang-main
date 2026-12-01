@@ -1,0 +1,33 @@
+type enlng
+
+function run_pipeline with initial, stages:
+    remember cur as initial
+    for each stage in stages:
+        cur = stage(cur)
+    give cur
+
+function make_threshold with min_v:
+    give function with xs: filter(xs, function with v: v is at least min_v)
+
+remember zero_a as function: 42
+remember zero_b as function(): "ready"
+check that zero_a() is 42
+check that zero_b() is "ready"
+
+remember stages as [
+    make_threshold(2),
+    function with xs: map(xs, function with n: n times n),
+    function with xs: filter(xs, function with n: n mod 2 is 0),
+    function with xs: reduce(xs, function with a, b: a plus b, 0)
+]
+remember final_val as run_pipeline([1, -2, 3, 4, -5, 6, 7], stages)
+
+# Threshold >= 2: [3, 4, 6, 7] -> sq: [9, 16, 36, 49] -> evens: [16, 36] -> sum: 52
+check that final_val is 52
+
+remember tag_fn as function with prefix, item: prefix + ":" + to_text(item)
+remember tagged as map([10, 20, 30], function with x: tag_fn("v", x))
+check that tagged is ["v:10", "v:20", "v:30"]
+
+show zero_a() zero_b() final_val
+show tagged

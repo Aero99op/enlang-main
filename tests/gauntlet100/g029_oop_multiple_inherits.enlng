@@ -1,0 +1,51 @@
+type enlng
+
+class Root:
+    remember log as []
+    method identify:
+        give "Root"
+    method ping:
+        append(log of self, "Root")
+        give "Root"
+
+class Left inherits from Root:
+    remember left_val as 10
+    method identify:
+        give "Left>" + call identify from Root on self
+    method only_left:
+        give left_val of self
+
+class Right inherits from Root:
+    remember right_val as 20
+    method identify:
+        give "Right>" + call identify from Root on self
+    method only_right:
+        give right_val of self
+    method ping:
+        append(log of self, "Right")
+        give "Right"
+
+class Diamond inherits from Left, Right:
+    remember tag as "D"
+    method identify:
+        give tag of self + ":" + call identify from Left on self + "+" + call identify from Right on self
+
+class Sibling:
+    remember s as 1
+
+remember obj as new Diamond with left_val as 11, right_val as 22
+check that obj is a Diamond
+check that obj is a Left
+check that obj is a Right
+check that obj is a Root
+check that not (obj is a Sibling)
+
+check that ask obj to identify is "D:Left>Root+Right>Root"
+check that ask obj to ping is "Right"
+check that ask obj to only_left is 11
+check that ask obj to only_right is 22
+check that log of obj is ["Right"]
+
+show ask obj to identify
+show ask obj to ping
+show (obj is a Root), " ", (obj is a Left), " ", (obj is a Right), " ", (not (obj is a Sibling))

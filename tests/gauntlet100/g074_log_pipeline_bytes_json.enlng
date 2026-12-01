@@ -1,0 +1,77 @@
+type enlng
+
+function get_temp_root:
+    remember t as env("TEMP")
+    when t is null or len(t) is 0:
+        t = env("TMPDIR")
+    when t is null or len(t) is 0:
+        t = ".tmp_run"
+    give t
+
+remember run_dir as path_join(get_temp_root(), "enlng_g074_" + uuid())
+remember stage_json as path_join(run_dir, "stage.json")
+remember pkt_path as path_join(run_dir, "packet.bin")
+remember out_json as path_join(run_dir, "decoded.json")
+
+function cleanup_files:
+    when file_exists(stage_json):
+        delete_file(stage_json)
+    when file_exists(pkt_path):
+        delete_file(pkt_path)
+    when file_exists(out_json):
+        delete_file(out_json)
+    when is_folder(run_dir):
+        delete_file(run_dir)
+
+make_folder(run_dir)
+remember decoded as {}
+
+try:
+    remember event as {
+        "id": 404,
+        "level": "WARN",
+        "msg": "café overload 🚀",
+        "tags": ["net", "io"]
+    }
+    remember payload_str as to_json(event)
+    write_file(stage_json, payload_str)
+    remember payload_bytes as read bytes from stage_json
+    remember plen as len(payload_bytes)
+
+    remember xor_sum as 0
+    for each b in payload_bytes:
+        xor_sum = bit_xor(xor_sum, b)
+
+    remember hi as floor(plen divided by 256)
+    remember lo as plen mod 256
+    # Header: magic "ENLG" (69,78,76,71), version 1, 2-byte length, xor checksum
+    remember packet as [69, 78, 76, 71, 1, hi, lo, xor_sum]
+    for each b in payload_bytes:
+        append(packet, b)
+
+    write packet to pkt_path
+    remember raw_pkt as read bytes from pkt_path
+    check that len(raw_pkt) is 8 plus plen
+    check that raw_pkt[0:4] is [69, 78, 76, 71]
+    check that raw_pkt[4] is 1
+
+    remember dec_len as (raw_pkt[5] times 256) plus raw_pkt[6]
+    check that dec_len is plen
+    remember dec_csum as raw_pkt[7]
+    remember dec_body as raw_pkt[8:]
+
+    remember verify_xor as 0
+    for each b in dec_body:
+        verify_xor = bit_xor(verify_xor, b)
+    check that verify_xor is dec_csum
+
+    write dec_body to out_json
+    decoded = from_json(read_file(out_json))
+    check that decoded is event
+on error as err:
+    cleanup_files()
+    fail err
+
+cleanup_files()
+check that is_folder(run_dir) is false
+show "g074 ok", decoded["id"], decoded["msg"]

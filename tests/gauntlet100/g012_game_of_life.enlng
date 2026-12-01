@@ -1,0 +1,78 @@
+type enlng
+
+function make_grid with rows, cols:
+    remember g as []
+    for r from 0 to rows minus 1:
+        remember row as []
+        for c from 0 to cols minus 1:
+            append(row, 0)
+        append(g, row)
+    give g
+
+function step_life with grid:
+    remember rows as len(grid)
+    remember cols as len(grid[0])
+    remember nxt as make_grid(rows, cols)
+    for r from 0 to rows minus 1:
+        for c from 0 to cols minus 1:
+            remember live_n as 0
+            for dr from -1 to 1:
+                for dc from -1 to 1:
+                    when dr is 0 and dc is 0:
+                        skip
+                    remember nr as r plus dr
+                    remember nc as c plus dc
+                    when nr >= 0 and nr < rows and nc >= 0 and nc < cols:
+                        live_n increases by grid[nr][nc]
+            when grid[r][c] is 1:
+                when live_n is 2 or live_n is 3:
+                    nxt[r][c] = 1
+            otherwise:
+                when live_n is 3:
+                    nxt[r][c] = 1
+    give nxt
+
+function count_alive with grid:
+    remember total as 0
+    for each row in grid:
+        for each cell in row:
+            total increases by cell
+    give total
+
+remember world as make_grid(10, 10)
+# Glider at top-left
+world[0][1] = 1
+world[1][2] = 1
+world[2][0] = 1
+world[2][1] = 1
+world[2][2] = 1
+
+# Blinker at row 7, cols 6..8
+world[7][6] = 1
+world[7][7] = 1
+world[7][8] = 1
+
+remember counts as []
+for gen from 1 to 8:
+    world = step_life(world)
+    append(counts, count_alive(world))
+    when gen is 1:
+        # Blinker rotated vertically at col 7, rows 6..8
+        check that world[6][7] is 1
+        check that world[7][7] is 1
+        check that world[8][7] is 1
+        check that world[7][6] is 0
+        check that world[7][8] is 0
+
+check that counts is [8, 8, 8, 8, 8, 8, 8, 8]
+# After 8 gens, blinker returns horizontal, glider shifted (+2, +2)
+check that world[7][6] is 1
+check that world[7][7] is 1
+check that world[7][8] is 1
+check that world[2][3] is 1
+check that world[3][4] is 1
+check that world[4][2] is 1
+check that world[4][3] is 1
+check that world[4][4] is 1
+
+show f"g012 ok counts={counts}"

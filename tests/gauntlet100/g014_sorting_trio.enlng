@@ -1,0 +1,103 @@
+type enlng
+
+function quicksort_range with arr, lo, hi:
+    when lo >= hi:
+        give 0
+    remember pivot as arr[(lo plus hi) divided by 2]
+    remember i as lo
+    remember j as hi
+    while i <= j:
+        while arr[i] < pivot:
+            i increases by 1
+        while arr[j] > pivot:
+            j decreases by 1
+        when i <= j:
+            swap arr[i] with arr[j]
+            i increases by 1
+            j decreases by 1
+    when lo < j:
+        quicksort_range(arr, lo, j)
+    when i < hi:
+        quicksort_range(arr, i, hi)
+    give 0
+
+function do_quicksort with xs:
+    remember arr as copy(xs)
+    when len(arr) > 1:
+        quicksort_range(arr, 0, len(arr) minus 1)
+    give arr
+
+function merge_halves with left_arr, right_arr:
+    remember out as []
+    remember i as 0
+    remember j as 0
+    while i < len(left_arr) and j < len(right_arr):
+        when left_arr[i] <= right_arr[j]:
+            append(out, left_arr[i])
+            i increases by 1
+        otherwise:
+            append(out, right_arr[j])
+            j increases by 1
+    while i < len(left_arr):
+        append(out, left_arr[i])
+        i increases by 1
+    while j < len(right_arr):
+        append(out, right_arr[j])
+        j increases by 1
+    give out
+
+function do_mergesort with xs:
+    remember n as len(xs)
+    when n <= 1:
+        give copy(xs)
+    remember mid as n divided by 2
+    remember lhs as do_mergesort(slc(xs, 0, mid))
+    remember rhs as do_mergesort(slc(xs, mid, n))
+    give merge_halves(lhs, rhs)
+
+function sift_down with arr, n, root:
+    remember cur as root
+    while true:
+        remember largest as cur
+        remember lch as 2 times cur plus 1
+        remember rch as 2 times cur plus 2
+        when lch < n and arr[lch] > arr[largest]:
+            largest = lch
+        when rch < n and arr[rch] > arr[largest]:
+            largest = rch
+        when largest is cur:
+            stop
+        swap arr[cur] with arr[largest]
+        cur = largest
+
+function do_heapsort with xs:
+    remember arr as copy(xs)
+    remember n as len(arr)
+    when n <= 1:
+        give arr
+    for i from (n divided by 2) minus 1 to 0 by -1:
+        sift_down(arr, n, i)
+    for end_idx from n minus 1 to 1 by -1:
+        swap arr[0] with arr[end_idx]
+        sift_down(arr, end_idx, 0)
+    give arr
+
+remember sample as [12, -5, 0, 12, -99, 7, 3, -5, 42, 0, 18, -1, 7, 100, -42, 3]
+remember expected as [-99, -42, -5, -5, -1, 0, 0, 3, 3, 7, 7, 12, 12, 18, 42, 100]
+
+remember q1 as do_quicksort(sample)
+remember m1 as do_mergesort(sample)
+remember h1 as do_heapsort(sample)
+check that q1 is expected
+check that m1 is expected
+check that h1 is expected
+
+# Edge cases: empty, singleton, duplicates, reverse
+for each edge in [[], [42], [7, 7, 7, 7], [5, 4, 3, 2, 1]]:
+    remember qe as do_quicksort(edge)
+    remember me as do_mergesort(edge)
+    remember he as do_heapsort(edge)
+    check that qe is me
+    check that me is he
+
+show f"g014 ok sorted={q1}"

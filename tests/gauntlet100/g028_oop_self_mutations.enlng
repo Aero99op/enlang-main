@@ -1,0 +1,53 @@
+type enlng
+
+class Wallet:
+    remember owner as "anon"
+    remember balance as 0
+    remember limit as 100
+    remember history as []
+
+    method deposit with amount:
+        balance of self increases by amount
+        append(history of self, amount)
+        give balance of self
+
+    method withdraw with amount:
+        when amount is greater than balance of self:
+            fail "insufficient"
+        balance of self decreases by amount
+        append(history of self, 0 minus amount)
+        give balance of self
+
+    method rename with new_owner:
+        change owner of self to new_owner
+        give owner of self
+
+    method boost_limit with delta:
+        self.limit increases by delta
+        give self.limit
+
+    method apply_fee with fee:
+        self.balance decreases by fee
+        give self.balance
+
+remember w as new Wallet with owner as "Asha", balance as 50
+remember d1 as 25
+remember d2 as 15
+remember f1 as 5
+
+check that ask w to deposit with d1 is 75
+check that ask w to withdraw with d2 is 60
+check that ask w to rename with "Kiran" is "Kiran"
+check that ask w to boost_limit with 40 is 140
+check that ask w to apply_fee with f1 is 55
+
+change balance of w to 200
+remember extra as 30
+balance of w increases by extra
+check that balance of w is 230
+balance of w decreases by extra
+check that balance of w is 200
+check that owner of w is "Kiran"
+check that history of w is [25, -15]
+
+show owner of w balance of w limit of w history of w

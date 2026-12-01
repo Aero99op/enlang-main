@@ -1,0 +1,37 @@
+type enlng
+
+class Accumulator:
+    remember base as 0
+    remember step_log as []
+
+    method make_scaler with factor:
+        remember me as self
+        function apply with x:
+            remember val as (x plus base of me) times factor
+            append(step_log of me, val)
+            give val
+        give apply
+
+    method make_mutator with delta:
+        function bump with times_n:
+            base of self increases by delta times times_n
+            give base of self
+        give bump
+
+remember acc1 as new Accumulator with base as 10
+remember s1 as ask acc1 to make_scaler with 3
+remember m1 as ask acc1 to make_mutator with 5
+
+check that s1(2) is 36
+check that m1(2) is 20
+check that s1(2) is 66
+check that base of acc1 is 20
+check that step_log of acc1 is [36, 66]
+
+remember acc2 as new Accumulator with base as 100
+remember s2 as ask acc2 to make_scaler with 2
+check that s2(5) is 210
+check that base of acc1 is 20
+check that base of acc2 is 100
+
+show base of acc1 step_log of acc1 s2(5)

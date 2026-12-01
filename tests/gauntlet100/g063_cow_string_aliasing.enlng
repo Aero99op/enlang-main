@@ -1,0 +1,47 @@
+type enlng
+
+# Literal aliasing & CoW growth
+remember a as "base"
+remember b as a
+a = a + "_x"
+check that b is "base"
+check that a is "base_x"
+
+# Self-concatenation doubling
+remember s as "ab"
+remember s_snap as s
+for i from 1 to 6:
+    s = s + s
+check that s_snap is "ab"
+check that len(s) is 128
+
+# List & map aliasing when underlying string variable grows
+remember item as "token"
+remember xs as [item, item]
+remember mp as {"k": item, "other": "ok"}
+for i from 1 to 5:
+    item = item + "-" + i
+check that xs is ["token", "token"]
+check that mp["k"] is "token"
+check that item is "token-1-2-3-4-5"
+
+# Function parameter CoW isolation
+function append_bang with txt:
+    txt = txt + "!"
+    give txt
+
+remember orig as "immutable"
+remember updated as append_bang(orig)
+check that orig is "immutable"
+check that updated is "immutable!"
+
+# Mutating nested list/map containing shared strings
+remember shared as "hello"
+remember container as {"v": shared}
+remember alias_v as container["v"]
+container["v"] = container["v"] + " world"
+check that shared is "hello"
+check that alias_v is "hello"
+check that container["v"] is "hello world"
+
+show "g063 ok", len(s), item, container["v"]

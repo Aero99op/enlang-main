@@ -1,0 +1,23 @@
+type enlng
+
+remember args as arguments()
+check that args is a list
+check that len(args) >= 0
+
+remember path_val as env("PATH")
+check that path_val is a text
+check that len(path_val) > 0
+
+remember missing as env("ENLNG_DEFINITELY_MISSING_VAR_77123")
+check that missing is null
+
+remember res_ok as run_command("echo enlng_sub_ok")
+check that res_ok is a map
+check that res_ok["code"] is 0
+check that contains(trim res_ok["output"], "enlng_sub_ok") is true
+
+remember fail_cmd as "cmd /c exit 7" if os_name() is "windows" otherwise "sh -c 'exit 7'"
+remember res_fail as run_command(fail_cmd)
+check that res_fail["code"] is 7
+
+show "g070 ok", args is a list, missing is null, res_ok["code"], res_fail["code"]

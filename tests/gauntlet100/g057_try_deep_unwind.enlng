@@ -1,0 +1,53 @@
+type enlng
+
+remember trace as []
+
+function level6 with n, fail_at:
+    append(trace, "L6:" + n)
+    when n is fail_at:
+        fail "boom_at_" + n
+    give n times 10
+
+function level5 with n, fail_at:
+    append(trace, "L5:" + n)
+    remember acc as 0
+    for i from 1 to 3:
+        acc = acc plus level6(n plus i, fail_at)
+    give acc
+
+function level4 with n, fail_at:
+    append(trace, "L4")
+    give level5(n, fail_at) plus 1
+
+function level3 with n, fail_at:
+    append(trace, "L3")
+    give level4(n, fail_at) plus 1
+
+function level2 with n, fail_at:
+    append(trace, "L2")
+    give level3(n, fail_at) plus 1
+
+function level1 with n, fail_at:
+    append(trace, "L1")
+    remember total as 0
+    for k from 1 to 2:
+        total = total plus level2(n plus k, fail_at)
+    give total
+
+remember ok_val as level1(10, 999)
+check that ok_val is 816
+
+trace = []
+remember caught as ""
+try:
+    remember unreachable as level1(10, 12)
+on error as err:
+    caught = err
+
+check that caught is "boom_at_12"
+check that trace is ["L1", "L2", "L3", "L4", "L5:11", "L6:12"]
+
+remember after_err as level1(1, 999)
+check that after_err is 276
+
+show "g057 ok", ok_val, caught, len(trace), after_err

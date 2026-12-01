@@ -1,0 +1,67 @@
+type enlng
+
+function next_permutation with arr:
+    remember n as len(arr)
+    when n <= 1:
+        give false
+    remember i as n minus 2
+    while i >= 0 and arr[i] >= arr[i plus 1]:
+        i decreases by 1
+    when i < 0:
+        give false
+    remember j as n minus 1
+    while arr[j] <= arr[i]:
+        j decreases by 1
+    swap arr[i] with arr[j]
+    remember lo as i plus 1
+    remember hi as n minus 1
+    while lo < hi:
+        swap arr[lo] with arr[hi]
+        lo increases by 1
+        hi decreases by 1
+    give true
+
+function kth_permutation with items, k:
+    remember pool as copy(items)
+    sort pool
+    remember n as len(pool)
+    remember facts as [1]
+    for i from 1 to n:
+        append(facts, facts[i minus 1] times i)
+    remember rem as k
+    remember out as []
+    for pos from n minus 1 to 0 by -1:
+        remember block_sz as facts[pos]
+        remember idx as rem divided by block_sz
+        rem = rem mod block_sz
+        append(out, pool[idx])
+        remove_at(pool, idx)
+    give out
+
+remember cur as [1, 2, 3, 4]
+remember count_perms as 0
+remember all_ok as true
+
+while true:
+    remember expected_k as kth_permutation([1, 2, 3, 4], count_perms)
+    check that cur is expected_k
+    when count_perms is 9:
+        check that cur is [2, 3, 4, 1]
+    count_perms increases by 1
+    when not next_permutation(cur):
+        stop
+
+check that count_perms is 24
+check that cur is [4, 3, 2, 1]
+
+# Duplicate elements permutation count: [1, 1, 2] has 3 unique permutations
+remember dup as [1, 1, 2]
+remember dup_list as [copy(dup)]
+while next_permutation(dup):
+    append(dup_list, copy(dup))
+check that dup_list is [[1, 1, 2], [1, 2, 1], [2, 1, 1]]
+
+remember big_k as kth_permutation([1, 2, 3, 4, 5, 6, 7], 3000)
+check that big_k is [5, 2, 1, 3, 4, 6, 7]
+
+show f"g021 ok perms={count_perms} k3000={big_k}"

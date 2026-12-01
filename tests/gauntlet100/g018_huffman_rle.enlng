@@ -1,0 +1,128 @@
+type enlng
+
+function rle_encode with text_in:
+    remember n as len(text_in)
+    when n is 0:
+        give ""
+    remember parts as []
+    remember cur as text_in[0]
+    remember run_len as 1
+    for i from 1 to n minus 1:
+        when text_in[i] is cur:
+            run_len increases by 1
+        otherwise:
+            append(parts, to_text(run_len) plus cur)
+            cur = text_in[i]
+            run_len = 1
+    append(parts, to_text(run_len) plus cur)
+    give join(parts, "")
+
+function rle_decode with enc:
+    remember n as len(enc)
+    remember parts as []
+    remember num_str as ""
+    for i from 0 to n minus 1:
+        remember ch as enc[i]
+        when is_digit(ch):
+            num_str = num_str plus ch
+        otherwise:
+            remember cnt as to_number(num_str)
+            append(parts, ch times cnt)
+            num_str = ""
+    give join(parts, "")
+
+function node_less with a, b:
+    when a["freq"] < b["freq"]:
+        give true
+    when a["freq"] > b["freq"]:
+        give false
+    give a["min_sym"] < b["min_sym"]
+
+function build_huffman_tree with text_in:
+    remember freq_map as {}
+    for i from 0 to len(text_in) minus 1:
+        remember ch as text_in[i]
+        when has_key(freq_map, ch):
+            freq_map[ch] = freq_map[ch] plus 1
+        otherwise:
+            freq_map[ch] = 1
+
+    remember forest as []
+    for each k in sorted(keys(freq_map)):
+        append(forest, {"freq": freq_map[k], "min_sym": k, "sym": k, "left": null, "right": null})
+
+    while len(forest) > 1:
+        # Sort forest deterministically
+        for i from 0 to len(forest) minus 1:
+            for j from i plus 1 to len(forest) minus 1:
+                when node_less(forest[j], forest[i]):
+                    swap forest[i] with forest[j]
+        remember n1 as forest[0]
+        remember n2 as forest[1]
+        remove_at(forest, 0)
+        remove_at(forest, 0)
+        remember ms as n1["min_sym"] if n1["min_sym"] < n2["min_sym"] otherwise n2["min_sym"]
+        remember parent as {"freq": n1["freq"] plus n2["freq"], "min_sym": ms, "sym": "", "left": n1, "right": n2}
+        append(forest, parent)
+    give forest[0]
+
+function extract_codes with node, prefix, codes:
+    when node["left"] is null and node["right"] is null:
+        remember code_str as "0" if len(prefix) is 0 otherwise prefix
+        codes[node["sym"]] = code_str
+        give 0
+    when node["left"] is not null:
+        extract_codes(node["left"], prefix plus "0", codes)
+    when node["right"] is not null:
+        extract_codes(node["right"], prefix plus "1", codes)
+    give 0
+
+function huffman_encode with text_in, codes:
+    remember bits as []
+    for i from 0 to len(text_in) minus 1:
+        append(bits, codes[text_in[i]])
+    give join(bits, "")
+
+function huffman_decode with bits, root:
+    when root["left"] is null and root["right"] is null:
+        give root["sym"] times len(bits)
+    remember out as []
+    remember cur as root
+    for i from 0 to len(bits) minus 1:
+        when bits[i] is "0":
+            cur = cur["left"]
+        otherwise:
+            cur = cur["right"]
+        when cur["left"] is null and cur["right"] is null:
+            append(out, cur["sym"])
+            cur = root
+    give join(out, "")
+
+remember rle_src as "AAAAAAAAAAAAABBBCCDDDD"
+remember rle_enc as rle_encode(rle_src)
+remember rle_dec as rle_decode(rle_enc)
+check that rle_enc is "13A3B2C4D"
+check that rle_dec is rle_src
+check that rle_decode(rle_encode("")) is ""
+
+remember huf_src as "ABRACADABRA"
+remember tree as build_huffman_tree(huf_src)
+remember codes as {}
+extract_codes(tree, "", codes)
+remember huf_bits as huffman_encode(huf_src, codes)
+remember huf_dec as huffman_decode(huf_bits, tree)
+
+check that codes["A"] is "0"
+check that len(huf_bits) is 23
+check that huf_dec is huf_src
+
+# Single distinct symbol edge case
+remember mono_src as "ZZZZZ"
+remember mono_tree as build_huffman_tree(mono_src)
+remember mono_codes as {}
+extract_codes(mono_tree, "", mono_codes)
+remember mono_bits as huffman_encode(mono_src, mono_codes)
+check that mono_bits is "00000"
+check that huffman_decode(mono_bits, mono_tree) is mono_src
+
+show f"g018 ok rle={rle_enc} huf_bits={len(huf_bits)}"

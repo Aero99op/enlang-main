@@ -1,0 +1,47 @@
+type enlng
+
+function compose with f, g:
+    give function with x: f(g(x))
+
+function curry2 with fn:
+    function step1 with a:
+        function step2 with b:
+            give fn(a, b)
+        give step2
+    give step1
+
+function mul_add with a, b:
+    give (a times 10) plus b
+
+remember nums as [5, 1, 8, 3, 2, 7, 4, 6]
+remember evens as filter(nums, function with x: x mod 2 is 0)
+remember squares as map(evens, function with x: x times x)
+remember total as reduce(squares, function with acc, x: acc plus x, 0)
+
+check that evens is [8, 2, 4, 6]
+check that squares is [64, 4, 16, 36]
+check that total is 120
+
+remember people as [
+    {"name": "Zed", "score": 40},
+    {"name": "Asha", "score": 95},
+    {"name": "Mira", "score": 70}
+]
+remember sorted_people as sort_by(people, function with p: p["score"])
+remember names as map(sorted_people, function with p: p["name"])
+check that names is ["Zed", "Mira", "Asha"]
+
+remember inc as function with n: n plus 1
+remember dbl as function with n: n times 2
+remember inc_then_dbl as compose(dbl, inc)
+remember dbl_then_inc as compose(inc, dbl)
+check that inc_then_dbl(5) is 12
+check that dbl_then_inc(5) is 11
+
+remember curried as curry2(mul_add)
+remember with_7 as curried(7)
+check that with_7(3) is 73
+
+show total
+show names
+show inc_then_dbl(5) dbl_then_inc(5) with_7(3)

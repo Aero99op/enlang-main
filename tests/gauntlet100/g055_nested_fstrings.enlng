@@ -1,0 +1,31 @@
+type enlng
+
+function calc with x, y:
+    give (x plus y) times 2
+
+remember a as 3
+remember b as 4
+remember info as {"user": "Asha", "scores": [10, 20, 30]}
+
+remember s1 as f"sum={a plus b}, mul={a times b}, fn={calc(a, b)}"
+check that s1 is "sum=7, mul=12, fn=14"
+
+remember s2 as f"braces {{ and }} around {a plus 1} and {{{b}}}"
+check that s2 is "braces { and } around 4 and {4}"
+
+remember s3 as f"user={info['user']}, second={info['scores'][1]}, list={[1, 2, 3]}"
+check that s3 is "user=Asha, second=20, list=[1, 2, 3]"
+
+remember s4 as f'single-outer {info["user"]} and {upper("ok")}'
+check that s4 is "single-outer Asha and OK"
+
+remember s5 as f"nested={f'in:{a times 10 plus b}'}"
+check that s5 is "nested=in:34"
+
+remember s6 as f"{a}{b}{a plus b}"
+check that s6 is "347"
+
+remember s7 as f"ternary={'big' if b > a otherwise 'small'}"
+check that s7 is "ternary=big"
+
+show "g055 ok", s1, s2, s3, s4, s5, s6, s7

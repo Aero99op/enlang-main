@@ -1,0 +1,83 @@
+type enlng
+
+function can_place with grid, row, col, val:
+    for i from 0 to 8:
+        when grid[row][i] is val or grid[i][col] is val:
+            give false
+    remember br as (row divided by 3) times 3
+    remember bc as (col divided by 3) times 3
+    for dr from 0 to 2:
+        for dc from 0 to 2:
+            when grid[br plus dr][bc plus dc] is val:
+                give false
+    give true
+
+function solve_sudoku with grid:
+    for r from 0 to 8:
+        for c from 0 to 8:
+            when grid[r][c] is 0:
+                for val from 1 to 9:
+                    when can_place(grid, r, c, val):
+                        grid[r][c] = val
+                        when solve_sudoku(grid):
+                            give true
+                        grid[r][c] = 0
+                give false
+    give true
+
+function validate_sudoku with grid:
+    when len(grid) is not 9:
+        give false
+    for r from 0 to 8:
+        remember seen_r as []
+        remember seen_c as []
+        for d from 0 to 9:
+            append(seen_r, false)
+            append(seen_c, false)
+        for i from 0 to 8:
+            remember vr as grid[r][i]
+            remember vc as grid[i][r]
+            when vr < 1 or vr > 9 or vc < 1 or vc > 9:
+                give false
+            when seen_r[vr] or seen_c[vc]:
+                give false
+            seen_r[vr] = true
+            seen_c[vc] = true
+    for br from 0 to 6 by 3:
+        for bc from 0 to 6 by 3:
+            remember seen_b as []
+            for d from 0 to 9:
+                append(seen_b, false)
+            for dr from 0 to 2:
+                for dc from 0 to 2:
+                    remember vb as grid[br plus dr][bc plus dc]
+                    when seen_b[vb]:
+                        give false
+                    seen_b[vb] = true
+    give true
+
+remember puzzle as [
+    [5, 3, 0, 0, 7, 0, 0, 0, 0],
+    [6, 0, 0, 1, 9, 5, 0, 0, 0],
+    [0, 9, 8, 0, 0, 0, 0, 6, 0],
+    [8, 0, 0, 0, 6, 0, 0, 0, 3],
+    [4, 0, 0, 8, 0, 3, 0, 0, 1],
+    [7, 0, 0, 0, 2, 0, 0, 0, 6],
+    [0, 6, 0, 0, 0, 0, 2, 8, 0],
+    [0, 0, 0, 4, 1, 9, 0, 0, 5],
+    [0, 0, 0, 0, 8, 0, 0, 7, 9]
+]
+
+remember solved as solve_sudoku(puzzle)
+check that solved is true
+check that validate_sudoku(puzzle) is true
+check that puzzle[0] is [5, 3, 4, 6, 7, 8, 9, 1, 2]
+check that puzzle[4] is [4, 2, 6, 8, 5, 3, 7, 9, 1]
+check that puzzle[8] is [3, 4, 5, 2, 8, 6, 1, 7, 9]
+
+remember diag_sum as 0
+for i from 0 to 8:
+    diag_sum increases by puzzle[i][i]
+check that diag_sum is 50
+
+show f"g002 ok diag_sum={diag_sum} row0={puzzle[0]}"

@@ -1,0 +1,48 @@
+type enlng
+
+function compute_lcs with a, b:
+    remember m as len(a)
+    remember n as len(b)
+    remember dp as []
+    for i from 0 to m:
+        remember row as []
+        for j from 0 to n:
+            append(row, 0)
+        append(dp, row)
+
+    for i from 1 to m:
+        for j from 1 to n:
+            when a[i minus 1] is b[j minus 1]:
+                dp[i][j] = dp[i minus 1][j minus 1] plus 1
+            otherwise:
+                dp[i][j] = max(dp[i minus 1][j], dp[i][j minus 1])
+
+    remember chars as []
+    remember i as m
+    remember j as n
+    while i > 0 and j > 0:
+        when a[i minus 1] is b[j minus 1]:
+            append(chars, a[i minus 1])
+            i decreases by 1
+            j decreases by 1
+        otherwise when dp[i minus 1][j] >= dp[i][j minus 1]:
+            i decreases by 1
+        otherwise:
+            j decreases by 1
+    reverse chars
+    remember text_out as join(chars, "")
+    give {"len": dp[m][n], "seq": text_out}
+
+remember r1 as compute_lcs("AGGTABXMZ", "GXTXAYBMZ")
+check that r1["len"] is 6
+check that r1["seq"] is "GTABMZ"
+
+remember r2 as compute_lcs("ABC", "")
+check that r2["len"] is 0
+check that r2["seq"] is ""
+
+remember r3 as compute_lcs("ABCDGH", "AEDFHR")
+check that r3["len"] is 3
+check that r3["seq"] is "ADH"
+
+show f"g007 ok len={r1['len']} seq={r1['seq']} r3={r3['seq']}"

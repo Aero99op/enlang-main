@@ -1,0 +1,40 @@
+type enlng
+
+remember t_feb28 as make_time({"year": 2024, "month": 2, "day": 28, "hour": 12, "minute": 0, "second": 0})
+remember t_feb29 as make_time({"year": 2024, "month": 2, "day": 29, "hour": 12, "minute": 0, "second": 0})
+remember t_mar01 as make_time({"year": 2024, "month": 3, "day": 1, "hour": 12, "minute": 0, "second": 0})
+
+check that t_feb29 minus t_feb28 is 86400
+check that t_mar01 minus t_feb29 is 86400
+
+remember p_feb29 as date_parts(t_feb29)
+check that p_feb29["year"] is 2024
+check that p_feb29["month"] is 2
+check that p_feb29["day"] is 29
+check that p_feb29["hour"] is 12
+check that p_feb29["minute"] is 0
+check that p_feb29["second"] is 0
+check that p_feb29["weekday"] is "Thursday"
+check that p_feb29["day_of_year"] is 60
+
+remember f_feb29 as format_time(t_feb29, "%Y-%m-%d %H:%M:%S")
+check that f_feb29 is "2024-02-29 12:00:00"
+
+# Year 2000 leap year (divisible by 400) vs 2025 non-leap year
+remember t_2000 as make_time({"year": 2000, "month": 2, "day": 29, "hour": 10})
+check that date_parts(t_2000)["weekday"] is "Tuesday"
+check that date_parts(t_2000)["day_of_year"] is 60
+
+remember t_2025_mar1 as make_time({"year": 2025, "month": 3, "day": 1, "hour": 10})
+check that date_parts(t_2025_mar1)["weekday"] is "Saturday"
+check that date_parts(t_2025_mar1)["day_of_year"] is 60
+
+# Bad input check
+remember bad_time as false
+try:
+    make_time(123)
+on error as err:
+    bad_time = contains(err, "make_time")
+check that bad_time is true
+
+show "g067 ok", f_feb29, p_feb29["weekday"], p_feb29["day_of_year"]

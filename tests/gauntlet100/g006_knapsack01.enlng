@@ -1,0 +1,51 @@
+type enlng
+
+function knapsack01 with weights, vals, cap:
+    remember n as len(weights)
+    remember dp as []
+    for i from 0 to n:
+        remember row as []
+        for w from 0 to cap:
+            append(row, 0)
+        append(dp, row)
+
+    for i from 1 to n:
+        remember wt as weights[i minus 1]
+        remember vl as vals[i minus 1]
+        for w from 0 to cap:
+            remember best as dp[i minus 1][w]
+            when wt <= w:
+                remember cand as dp[i minus 1][w minus wt] plus vl
+                when cand > best:
+                    best = cand
+            dp[i][w] = best
+
+    remember chosen as []
+    remember rem as cap
+    for i from n to 1 by -1:
+        when dp[i][rem] is not dp[i minus 1][rem]:
+            append(chosen, i minus 1)
+            rem decreases by weights[i minus 1]
+    reverse chosen
+    give {"max_val": dp[n][cap], "items": chosen}
+
+remember wts as [2, 3, 4, 5, 9, 7]
+remember vls as [3, 4, 8, 8, 15, 11]
+remember res as knapsack01(wts, vls, 15)
+
+check that res["max_val"] is 26
+check that res["items"] is [0, 2, 4]
+
+remember total_w as 0
+remember total_v as 0
+for each idx in res["items"]:
+    total_w increases by wts[idx]
+    total_v increases by vls[idx]
+check that total_w <= 15
+check that total_v is 26
+
+remember zero_res as knapsack01(wts, vls, 0)
+check that zero_res["max_val"] is 0
+check that len(zero_res["items"]) is 0
+
+show f"g006 ok max={res['max_val']} items={res['items']}"

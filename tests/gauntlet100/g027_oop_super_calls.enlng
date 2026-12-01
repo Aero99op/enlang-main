@@ -1,0 +1,41 @@
+type enlng
+
+class Base:
+    remember label as "base"
+    method trace with x:
+        give "Base(" + label of self + "," + to_text(x) + ")"
+    method compute with n:
+        give n plus 1
+
+class Mid inherits from Base:
+    remember bonus as 10
+    method trace with x:
+        remember up as call trace from Base on self with x
+        give "Mid->" + up
+    method compute with n:
+        remember b as call compute from Base on self with n
+        give b plus bonus of self
+
+class Leaf inherits from Mid:
+    remember scale as 3
+    method trace with x:
+        remember up_mid as call trace from Mid on self with x
+        remember up_base as call trace from Base on self with x times 2
+        give "Leaf->" + up_mid + "|" + up_base
+    method compute with n:
+        remember m as call compute from Mid on self with n
+        give m times scale of self
+
+remember leaf as new Leaf with label as "L", bonus as 5, scale as 4
+remember tr as ask leaf to trace with 7
+remember val as ask leaf to compute with 9
+
+check that tr is "Leaf->Mid->Base(L,7)|Base(L,14)"
+check that val is 60
+check that call compute from Base on leaf with 9 is 10
+check that call compute from Mid on leaf with 9 is 15
+
+show tr
+show val
+show call compute from Base on leaf with 9
+show call compute from Mid on leaf with 9

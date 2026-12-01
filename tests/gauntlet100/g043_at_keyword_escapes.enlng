@@ -1,0 +1,37 @@
+type enlng
+
+remember @times as 4
+remember @show as "display"
+remember @for as [10, 20]
+remember @when as 7
+remember @stop as false
+remember @from as 2
+remember @as as 9
+
+function @with_keywords with @times, @from, @as:
+    remember @when as @times times @from
+    when not @stop:
+        give @when plus @as
+    give 0
+
+class @Item:
+    remember @for as 3
+    remember @as as "tag"
+    method @show with @when:
+        give @as of self + ":" + to_text(@for of self times @when)
+
+check that 3 times @times is 12
+check that @with_keywords(5, 6, 7) is 37
+check that @show is "display"
+check that @for[1] is 20
+check that @when is 7
+check that @from is 2
+check that @as is 9
+
+remember obj as new @Item with @for as 5, @as as "ok"
+check that ask obj to @show with 4 is "ok:20"
+change @for of obj to 8
+check that ask obj to @show with 2 is "ok:16"
+
+show @times @show @when @from @as
+show ask obj to @show with 3

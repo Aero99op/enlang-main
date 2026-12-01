@@ -1,0 +1,51 @@
+type enlng
+
+function make_adder with n:
+    function add with x:
+        give x plus n
+    give add
+
+function make_counter with start, step_amt:
+    remember box as [start]
+    function next_val:
+        box[0] = box[0] plus step_amt
+        give box[0]
+    give next_val
+
+function make_mult with k:
+    give function with x: x times k
+
+remember add7 as make_adder(7)
+remember add20 as make_adder(20)
+check that add7(3) is 10
+check that add20(3) is 23
+
+remember c1 as make_counter(0, 3)
+remember c2 as make_counter(100, -5)
+check that c1() is 3
+check that c1() is 6
+check that c2() is 95
+check that c2() is 90
+check that c1() is 9
+
+remember factories as []
+for i from 1 to 4:
+    append(factories, make_mult(i))
+
+remember out as []
+for each fn in factories:
+    append(out, fn(10))
+check that out is [10, 20, 30, 40]
+
+remember direct_fns as []
+for k from 1 to 3:
+    append(direct_fns, function with x: x plus k)
+
+remember direct_out as []
+for each fn in direct_fns:
+    append(direct_out, fn(10))
+check that direct_out is [11, 12, 13]
+
+show out
+show direct_out
+show c1() c2()

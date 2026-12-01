@@ -1,0 +1,63 @@
+type enlng
+
+function get_temp_root:
+    remember t as env("TEMP")
+    when t is null or len(t) is 0:
+        t = env("TMPDIR")
+    when t is null or len(t) is 0:
+        t = ".tmp_run"
+    give t
+
+remember root as path_join(get_temp_root(), "enlng_g062_" + uuid())
+remember sub_a as path_join(root, "alpha")
+remember sub_b as path_join(sub_a, "beta")
+remember file1 as path_join(sub_b, "one.txt")
+remember file2 as path_join(sub_b, "two.txt")
+remember file_renamed as path_join(sub_a, "moved.txt")
+
+function cleanup_all:
+    when file_exists(file1):
+        delete_file(file1)
+    when file_exists(file2):
+        delete_file(file2)
+    when file_exists(file_renamed):
+        delete_file(file_renamed)
+    when is_folder(sub_b):
+        delete_file(sub_b)
+    when is_folder(sub_a):
+        delete_file(sub_a)
+    when is_folder(root):
+        delete_file(root)
+
+remember listed as []
+try:
+    check that make_folder(sub_b) is true
+    check that is_folder(root) is true
+    check that is_folder(sub_a) is true
+    check that is_folder(sub_b) is true
+
+    write_file(file1, "hello")
+    append_file(file1, " world")
+    check that read_file(file1) is "hello world"
+
+    write_file(file2, "second")
+    listed = list_folder(sub_b)
+    check that listed is ["one.txt", "two.txt"]
+
+    check that rename_file(file2, file_renamed) is true
+    check that list_folder(sub_b) is ["one.txt"]
+    check that list_folder(sub_a) is ["beta", "moved.txt"]
+    check that read_file(file_renamed) is "second"
+
+    check that delete_file(file1) is true
+    check that list_folder(sub_b) is []
+    check that delete_file(file_renamed) is true
+    check that delete_file(sub_b) is true
+    check that delete_file(sub_a) is true
+    check that delete_file(root) is true
+on error as err:
+    cleanup_all()
+    fail err
+
+check that is_folder(root) is false
+show "g062 ok", listed

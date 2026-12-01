@@ -1,0 +1,85 @@
+type enlng
+
+function strip_inline_comment with raw:
+    remember out as ""
+    remember in_quote as false
+    remember quote_ch as ""
+    remember i as 0
+    remember n as len(raw)
+    while i < n:
+        remember ch as raw[i]
+        when in_quote:
+            out = out + ch
+            when ch is quote_ch:
+                in_quote = false
+        otherwise:
+            when ch is "\"" or ch is "'":
+                in_quote = true
+                quote_ch = ch
+                out = out + ch
+            otherwise when ch is "#" or ch is ";":
+                stop
+            otherwise:
+                out = out + ch
+        i = i plus 1
+    give trim out
+
+function unquote with val:
+    remember n as len(val)
+    when n >= 2 and ((val[0] is "\"" and val[-1] is "\"") or (val[0] is "'" and val[-1] is "'")):
+        give val[1:-1]
+    give val
+
+function parse_ini with text:
+    remember doc as {"_global": {}}
+    remember current as "_global"
+    remember lines as split(replace(text, "\r\n", "\n"), "\n")
+    for each raw_line in lines:
+        remember line as trim raw_line
+        when len(line) is 0 or line[0] is "#" or line[0] is ";":
+            skip
+        when line[0] is "[" and line[-1] is "]":
+            current = trim line[1:-1]
+            when len(current) is 0:
+                fail "Empty INI section name"
+            when not (current is in doc):
+                doc[current] = {}
+            skip
+        remember eq_pos as find "=" in line
+        when eq_pos < 0:
+            fail "Malformed INI line: " + line
+        remember key as trim line[:eq_pos]
+        remember val_raw as strip_inline_comment(line[eq_pos plus 1:])
+        remember sec as doc[current]
+        sec[key] = unquote(val_raw)
+    give doc
+
+remember ini_src as """
+# Global settings
+app = "Enlng Server" ; inline comment
+
+[database]
+host = 127.0.0.1
+port = 5432 # port comment
+note = "keep # hash and ; semi"
+
+[auth]
+enabled = true
+enabled = false
+"""
+
+remember cfg as parse_ini(ini_src)
+check that cfg["_global"]["app"] is "Enlng Server"
+check that cfg["database"]["host"] is "127.0.0.1"
+check that cfg["database"]["port"] is "5432"
+check that cfg["database"]["note"] is "keep # hash and ; semi"
+check that cfg["auth"]["enabled"] is "false"
+
+remember bad_ini as false
+try:
+    parse_ini("[bad]\nno_equals_here\n")
+on error as err:
+    bad_ini = contains(err, "Malformed INI")
+check that bad_ini is true
+
+show "g052 ok", cfg["database"]["note"], cfg["auth"]["enabled"]

@@ -1,0 +1,28 @@
+type enlng
+
+remember s as ""
+remember pattern as "0123456789"
+for i from 0 to 49999:
+    s = s + pattern[i mod 10]
+
+check that len(s) is 50000
+remember chunk as s[100:250]
+check that len(chunk) is 150
+check that chunk[0:10] is "0123456789"
+check that chunk[-10:] is "0123456789"
+
+# CoW aliasing after 50k build
+remember frozen_snap as s
+s = s + "XYZ"
+check that len(frozen_snap) is 50000
+check that len(s) is 50003
+check that frozen_snap[-5:] is "56789"
+check that s[-5:] is "89XYZ"
+
+# Verify slice is independent of subsequent mutations on s
+remember slice_snap as s[49990:50003]
+s = s + "!"
+check that slice_snap is "0123456789XYZ"
+check that len(s) is 50004
+
+show "g064 ok", len(frozen_snap), len(chunk), slice_snap

@@ -1,0 +1,58 @@
+type enlng
+
+function aggregate with values, opts as {}:
+    remember mode as get(opts, "mode", "sum")
+    remember scale as get(opts, "scale", 1)
+    remember offset as get(opts, "offset", 0)
+    remember skip_neg as get(opts, "skip_neg", false)
+
+    remember filtered as []
+    for each v in values:
+        when skip_neg and v is less than 0:
+            skip
+        append(filtered, v)
+
+    when len(filtered) is 0:
+        give offset
+
+    when mode is "sum":
+        remember acc as 0
+        for each v in filtered:
+            acc increases by v
+        give (acc times scale) plus offset
+    when mode is "prod":
+        remember acc as 1
+        for each v in filtered:
+            acc = acc times v
+        give (acc times scale) plus offset
+    when mode is "max":
+        remember best as filtered[0]
+        for each v in filtered:
+            when v is greater than best:
+                best = v
+        give (best times scale) plus offset
+    fail "unknown mode: " + mode
+
+function format_tags with items, cfg as null:
+    remember sep as ", "
+    remember prefix as "["
+    remember suffix as "]"
+    when cfg is not null:
+        sep = get(cfg, "sep", ", ")
+        prefix = get(cfg, "prefix", "[")
+        suffix = get(cfg, "suffix", "]")
+    remember parts as map(items, function with x: to_text(x))
+    give prefix + join(parts, sep) + suffix
+
+check that aggregate([1, 2, 3, 4]) is 10
+check that aggregate([1, -5, 2, -3, 4], {"skip_neg": true, "scale": 2, "offset": 1}) is 15
+check that aggregate([2, 3, 4], {"mode": "prod", "offset": 6}) is 30
+check that aggregate([-10, -2, -7], {"mode": "max"}) is -2
+check that aggregate([-5, -2], {"skip_neg": true, "offset": 99}) is 99
+
+check that format_tags([1, 2, 3]) is "[1, 2, 3]"
+check that format_tags(["a", "b"], {"sep": "|", "prefix": "<", "suffix": ">"}) is "<a|b>"
+
+show aggregate([1, -5, 2, -3, 4], {"skip_neg": true, "scale": 2, "offset": 1})
+show aggregate([2, 3, 4], {"mode": "prod", "offset": 6})
+show format_tags(["a", "b"], {"sep": "|", "prefix": "<", "suffix": ">"})

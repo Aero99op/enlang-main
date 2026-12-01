@@ -1,0 +1,52 @@
+type enlng
+
+check that trim "  \t hello world \n\r " is "hello world"
+check that trim("   ") is ""
+check that trim("") is ""
+
+check that uppercase of "abC_123!" is "ABC_123!"
+check that lowercase of "XYz_123!" is "xyz_123!"
+check that upper("miX") is "MIX"
+check that lower("MiX") is "mix"
+
+# split preserving empty pieces
+check that split("a,,b", ",") is ["a", "", "b"]
+check that split("-a-", "-") is ["", "a", ""]
+check that split("", ",") is []
+check that split("ab", "") is ["a", "b"]
+
+check that join([], ",") is ""
+check that join(["a", "", "b"], "-") is "a--b"
+
+check that replace("banana", "na", "X") is "baXX"
+check that replace("abc", "", "Z") is "abc"
+
+check that find "world" in "hello world" is 6
+check that find "missing" in "hello" is -1
+check that find "दुनिया" in "नमस्ते दुनिया" is 7
+check that index_of("नमस्ते दुनिया", "दुनिया") is 7
+
+check that char_code("A") is 65
+check that char_code("é") is 233
+check that char_code("😀") is 128512
+check that char_of(65) is "A"
+check that char_of(233) is "é"
+check that char_of(2309) is "अ"
+check that char_of(128512) is "😀"
+
+remember err_count as 0
+try:
+    char_code("")
+on error as err:
+    err_count increases by 1
+try:
+    char_of(0)
+on error as err:
+    err_count increases by 1
+try:
+    char_of(55296)
+on error as err:
+    err_count increases by 1
+check that err_count is 3
+
+show "g068 ok", char_code("😀"), char_of(2309), err_count

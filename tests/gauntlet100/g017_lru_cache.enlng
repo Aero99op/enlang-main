@@ -1,0 +1,86 @@
+type enlng
+
+class LRUCache:
+    remember cap as 2
+    remember entries as {}
+    remember recency as []
+
+    method touch with k:
+        remember lst as recency of self
+        remember found_idx as -1
+        for i from 0 to len(lst) minus 1:
+            when lst[i] is k:
+                found_idx = i
+                stop
+        when found_idx >= 0:
+            remove_at(lst, found_idx)
+        append(lst, k)
+
+    method get_val with key:
+        remember k as to_text(key)
+        remember mp as entries of self
+        when not has_key(mp, k):
+            give -1
+        tell self to touch with k
+        give mp[k]
+
+    method put_val with key, val:
+        remember k as to_text(key)
+        remember mp as entries of self
+        remember lst as recency of self
+        when has_key(mp, k):
+            mp[k] = val
+            tell self to touch with k
+            give 0
+        when len(lst) >= cap of self:
+            remember evict_k as lst[0]
+            remove_at(lst, 0)
+            remove_key(mp, evict_k)
+        mp[k] = val
+        append(lst, k)
+        give 0
+
+remember lru as new LRUCache with cap as 3, entries as {}, recency as []
+tell lru to put_val with 1, 100
+tell lru to put_val with 2, 200
+tell lru to put_val with 3, 300
+
+# Access 1 -> promotes 1 to MRU; order is [2, 3, 1]
+remember g1 as ask lru to get_val with 1
+check that g1 is 100
+
+# Put 4 -> evicts LRU (2)
+tell lru to put_val with 4, 400
+remember g2 as ask lru to get_val with 2
+remember g3 as ask lru to get_val with 3
+check that g2 is -1
+check that g3 is 300
+
+# Update existing key 4 -> promotes 4, no eviction; order [1, 3, 4]
+tell lru to put_val with 4, 444
+remember g4 as ask lru to get_val with 4
+remember g1b as ask lru to get_val with 1
+check that g4 is 444
+check that g1b is 100
+
+# Put 5 -> evicts 3 (since order before put 5 was [3, 4, 1])
+tell lru to put_val with 5, 500
+remember g3b as ask lru to get_val with 3
+remember g4b as ask lru to get_val with 4
+remember g1c as ask lru to get_val with 1
+remember g5 as ask lru to get_val with 5
+check that g3b is -1
+check that g4b is 444
+check that g1c is 100
+check that g5 is 500
+
+# Capacity-1 cache isolation test
+remember tiny as new LRUCache with cap as 1, entries as {}, recency as []
+tell tiny to put_val with "a", 10
+tell tiny to put_val with "b", 20
+remember ta as ask tiny to get_val with "a"
+remember tb as ask tiny to get_val with "b"
+check that ta is -1
+check that tb is 20
+
+show f"g017 ok order={recency of lru} v4={g4b}"

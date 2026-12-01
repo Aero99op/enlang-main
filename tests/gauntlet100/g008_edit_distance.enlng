@@ -1,0 +1,39 @@
+type enlng
+
+function levenshtein with a, b:
+    remember m as len(a)
+    remember n as len(b)
+    remember dp as []
+    for i from 0 to m:
+        remember row as []
+        for j from 0 to n:
+            append(row, 0)
+        append(dp, row)
+
+    for i from 0 to m:
+        dp[i][0] = i
+    for j from 0 to n:
+        dp[0][j] = j
+
+    for i from 1 to m:
+        for j from 1 to n:
+            remember cost as 0 if a[i minus 1] is b[j minus 1] otherwise 1
+            remember del_cost as dp[i minus 1][j] plus 1
+            remember ins_cost as dp[i][j minus 1] plus 1
+            remember sub_cost as dp[i minus 1][j minus 1] plus cost
+            dp[i][j] = min(del_cost, min(ins_cost, sub_cost))
+    give dp[m][n]
+
+remember d1 as levenshtein("kitten", "sitting")
+remember d2 as levenshtein("intention", "execution")
+remember d3 as levenshtein("", "abc")
+remember d4 as levenshtein("abc", "")
+remember d5 as levenshtein("enlng", "enlng")
+
+check that d1 is 3
+check that d2 is 5
+check that d3 is 3
+check that d4 is 3
+check that d5 is 0
+
+show f"g008 ok d1={d1} d2={d2} d3={d3} d5={d5}"

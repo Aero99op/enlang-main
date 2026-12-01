@@ -1,0 +1,72 @@
+type enlng
+
+class Entity:
+    remember tag as "entity"
+    remember weight as 1
+    method kind:
+        give "entity"
+    method describe:
+        give tag of self + ":" + to_text(ask self to kind) + ":w=" + to_text(weight of self)
+
+class Living inherits from Entity:
+    remember tag as "living"
+    remember hp as 50
+    method kind:
+        give "living"
+    method status:
+        give tag of self + ":hp=" + to_text(hp of self)
+
+class Mammal inherits from Living:
+    remember legs as 4
+    remember warm as true
+    method kind:
+        give "mammal"
+    method stride:
+        give legs of self times weight of self
+
+class Canine inherits from Mammal:
+    remember tag as "canine"
+    remember bark_vol as 10
+    method kind:
+        give "canine"
+    method speak:
+        give tag of self + " barks @" + to_text(bark_vol of self)
+
+remember e as new Entity
+remember l as new Living with hp as 80
+remember m as new Mammal with weight as 12, hp as 120
+remember d as new Canine with weight as 20, hp as 150, bark_vol as 95
+
+check that ask e to kind is "entity"
+check that ask l to kind is "living"
+check that ask m to kind is "mammal"
+check that ask d to kind is "canine"
+
+check that tag of e is "entity"
+check that tag of l is "living"
+check that tag of m is "living"
+check that tag of d is "canine"
+
+check that legs of d is 4
+check that warm of d is true
+check that ask d to stride is 80
+check that ask d to status is "canine:hp=150"
+check that ask d to describe is "canine:canine:w=20"
+check that ask d to speak is "canine barks @95"
+
+check that d is a Entity
+check that d is a Living
+check that d is a Mammal
+check that d is a Canine
+check that not (m is a Canine)
+
+remember pack as [e, l, m, d]
+remember kinds as []
+for each member in pack:
+    append(kinds, ask member to kind)
+check that kinds is ["entity", "living", "mammal", "canine"]
+
+show ask d to describe
+show ask d to status
+show ask d to speak
+show kinds

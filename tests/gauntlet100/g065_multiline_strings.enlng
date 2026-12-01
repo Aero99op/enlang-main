@@ -1,0 +1,34 @@
+type enlng
+
+remember doc as """first line
+second line with "double quotes" and 'single quotes'
+third line with tab:\tand slash:\\
+fourth line"""
+
+remember lines as split(doc, "\n")
+check that len(lines) is 4
+check that lines[0] is "first line"
+check that lines[1] is "second line with \"double quotes\" and 'single quotes'"
+check that lines[2] is "third line with tab:\tand slash:\\"
+check that lines[3] is "fourth line"
+
+remember single_triple as '''alpha
+beta "quoted"
+gamma'''
+remember s_lines as split(single_triple, "\n")
+check that len(s_lines) is 3
+check that s_lines[1] is "beta \"quoted\""
+
+remember empty_triple as """"""
+check that empty_triple is ""
+check that len(empty_triple) is 0
+
+remember indented_in_fn as function:
+    give """line A
+    indented B
+line C"""
+
+remember fn_lines as split(indented_in_fn(), "\n")
+check that fn_lines is ["line A", "    indented B", "line C"]
+
+show "g065 ok", len(lines), len(s_lines), fn_lines[1]

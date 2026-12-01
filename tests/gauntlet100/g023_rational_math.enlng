@@ -1,0 +1,63 @@
+type enlng
+
+function rat_gcd with a, b:
+    remember x as abs(a)
+    remember y as abs(b)
+    while y is not 0:
+        remember rem as x mod y
+        x = y
+        y = rem
+    give x
+
+function rat_make with num, den:
+    when den is 0:
+        fail "zero denominator"
+    when num is 0:
+        give [0, 1]
+    remember n as num
+    remember d as den
+    when d < 0:
+        n = 0 minus n
+        d = 0 minus d
+    remember g as rat_gcd(n, d)
+    give [n divided by g, d divided by g]
+
+function rat_add with a, b:
+    give rat_make(a[0] times b[1] plus b[0] times a[1], a[1] times b[1])
+
+function rat_sub with a, b:
+    give rat_make(a[0] times b[1] minus b[0] times a[1], a[1] times b[1])
+
+function rat_mul with a, b:
+    give rat_make(a[0] times b[0], a[1] times b[1])
+
+function rat_div with a, b:
+    when b[0] is 0:
+        fail "divide by zero rational"
+    give rat_make(a[0] times b[1], a[1] times b[0])
+
+remember r1 as rat_make(6, -8)
+check that r1 is [-3, 4]
+
+remember r2 as rat_make(5, 6)
+remember added as rat_add(r1, r2)
+check that added is [1, 12]
+
+remember subbed as rat_sub(r2, r2)
+check that subbed is [0, 1]
+
+remember a as rat_make(7, 12)
+remember b as rat_make(-14, 9)
+remember divided as rat_div(a, b)
+check that divided is [-3, 8]
+
+remember prod as rat_mul(rat_make(2, 3), rat_make(9, 4))
+check that prod is [3, 2]
+
+# Harmonic partial sum H_6 = 1 + 1/2 + 1/3 + 1/4 + 1/5 + 1/6 = 49/20
+remember h as rat_make(0, 1)
+for k from 1 to 6:
+    h = rat_add(h, rat_make(1, k))
+check that h is [49, 20]
+
+show f"g023 ok add={added} div={divided} H6={h}"

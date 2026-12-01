@@ -1,0 +1,54 @@
+type enlng
+
+class Engine:
+    remember hp as 100
+    remember tags as ["stock"]
+    method boost with delta:
+        hp of self increases by delta
+        give hp of self
+
+class Ship:
+    remember name as "Alpha"
+    remember engine as null
+    remember crew as []
+    method summary:
+        give name of self + ":hp=" + to_text(hp of engine of self) + ":crew=" + to_text(len(crew of self))
+
+remember shared_eng as new Engine with hp as 200
+remember s1 as new Ship with name as "S1", engine as shared_eng, crew as ["Ana"]
+remember s2 as new Ship with name as "S2", engine as shared_eng, crew as ["Bo"]
+
+# Shared sub-object mutation is visible from both owners
+tell shared_eng to boost with 50
+check that hp of engine of s1 is 250
+check that hp of engine of s2 is 250
+
+# Shallow copy isolates top-level scalar fields, shares nested sub-objects & lists
+remember s_shallow as copy(s1)
+change name of s_shallow to "S1-shallow"
+check that name of s1 is "S1"
+check that name of s_shallow is "S1-shallow"
+remember eng_shallow as engine of s_shallow
+change hp of eng_shallow to 300
+check that hp of engine of s1 is 300
+
+# Deep copy isolates nested sub-objects and nested lists while preserving class behavior
+remember s_deep as deep_copy(s1)
+change name of s_deep to "S1-deep"
+remember eng_deep as engine of s_deep
+change hp of eng_deep to 999
+append(tags of eng_deep, "turbo")
+append(crew of s_deep, "Cy")
+
+check that s_deep is a Ship
+check that engine of s_deep is a Engine
+check that hp of engine of s1 is 300
+check that hp of engine of s_deep is 999
+check that tags of engine of s1 is ["stock"]
+check that tags of engine of s_deep is ["stock", "turbo"]
+check that crew of s1 is ["Ana"]
+check that crew of s_deep is ["Ana", "Cy"]
+
+show ask s1 to summary
+show ask s2 to summary
+show ask s_deep to summary
