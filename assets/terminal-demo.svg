@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 300" width="960" height="300" role="img" aria-label="Enlangg 2026.1 Terminal Session Demo">
+  <defs>
+    <clipPath id="termClip">
+      <rect x="1" y="1" width="958" height="298" rx="14" />
+    </clipPath>
+  </defs>
+
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    @keyframes blink {
+      0%, 49% { opacity: 1; }
+      50%, 100% { opacity: 0; }
+    }
+    @keyframes step1Show {
+      0%, 93% { opacity: 1; }
+      97% { opacity: 0.25; }
+      100% { opacity: 1; }
+    }
+    @keyframes step2Show {
+      0%, 16% { opacity: 0.14; }
+      22%, 93% { opacity: 1; }
+      97% { opacity: 0.14; }
+      100% { opacity: 0.14; }
+    }
+    @keyframes step3Show {
+      0%, 42% { opacity: 0.14; }
+      48%, 93% { opacity: 1; }
+      97% { opacity: 0.14; }
+      100% { opacity: 0.14; }
+    }
+    .cursor { animation: blink 1.05s step-end infinite; }
+    .s1 { animation: step1Show 12s ease-in-out infinite; }
+    .s2 { animation: step2Show 12s ease-in-out infinite; }
+    .s3 { animation: step3Show 12s ease-in-out infinite; }
+  </style>
+
+  <g clip-path="url(#termClip)">
+    <!-- Terminal Window Background -->
+    <rect x="1" y="1" width="958" height="298" rx="14" fill="#0B1120" />
+    <!-- Top Chrome -->
+    <rect x="1" y="1" width="958" height="36" fill="#0F172A" />
+    <line x1="1" y1="37" x2="959" y2="37" stroke="#1E293B" stroke-width="1.2" />
+
+    <!-- Traffic Light Dots -->
+    <circle cx="24" cy="19" r="5.5" fill="#475569" />
+    <circle cx="44" cy="19" r="5.5" fill="#64748B" />
+    <circle cx="64" cy="19" r="5.5" fill="#F59E0B" />
+    <text x="480" y="23" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#94A3B8">enlangg 2026.1 &#8212; Register VM, GCC Native &amp; EnlngDB</text>
+
+    <!-- Step 1: Register VM -->
+    <g class="s1">
+      <text x="28" y="64" class="mono" font-size="13.5">
+        <tspan fill="#FBBF24" font-weight="700">$</tspan>
+        <tspan fill="#F8FAFC"> enlng run payroll.enlng</tspan>
+      </text>
+      <text x="44" y="86" class="mono" font-size="13" fill="#CBD5E1">Higher tier</text>
+      <text x="44" y="106" class="mono" font-size="13">
+        <tspan fill="#FDE68A">Net pay: 63140</tspan>
+        <tspan fill="#64748B">   (0.002s &#183; register VM, zero C compiler)</tspan>
+      </text>
+    </g>
+
+    <!-- Step 2: Native C99 + gcc -->
+    <g class="s2">
+      <text x="28" y="138" class="mono" font-size="13.5">
+        <tspan fill="#FBBF24" font-weight="700">$</tspan>
+        <tspan fill="#F8FAFC"> enlng build payroll.enlng -o payroll &amp;&amp; ./payroll</tspan>
+      </text>
+      <text x="44" y="160" class="mono" font-size="13" fill="#CBD5E1">Higher tier</text>
+      <text x="44" y="180" class="mono" font-size="13">
+        <tspan fill="#FDE68A">Net pay: 63140</tspan>
+        <tspan fill="#64748B">   (C99 + gcc standalone binary &#183; shadow-root GC)</tspan>
+      </text>
+    </g>
+
+    <!-- Step 3: EnlngDB V5 WAL -->
+    <g class="s3">
+      <text x="28" y="212" class="mono" font-size="13.5">
+        <tspan fill="#FBBF24" font-weight="700">$</tspan>
+        <tspan fill="#F8FAFC"> enlngdb -e 'use database app; find id, name from users where active is "yes"'</tspan>
+      </text>
+      <text x="44" y="233" class="mono" font-size="13" fill="#94A3B8">+----+------+</text>
+      <text x="44" y="250" class="mono" font-size="13" fill="#CBD5E1">| id | name |</text>
+      <text x="44" y="267" class="mono" font-size="13">
+        <tspan fill="#FDE68A">| 1  | Asha |</tspan>
+        <tspan fill="#64748B">   1 row(s) in set (1.00 ms &#183; V5 WAL verified)</tspan>
+      </text>
+    </g>
+
+    <!-- Prompt + Blinking Cursor -->
+    <text x="28" y="287" class="mono" font-size="13.5" fill="#FBBF24" font-weight="700">$</text>
+    <rect class="cursor" x="44" y="275" width="8.5" height="14" rx="1.5" fill="#FBBF24" />
+  </g>
+
+  <!-- Card Border -->
+  <rect x="1" y="1" width="958" height="298" rx="14" fill="none" stroke="#1E293B" stroke-width="2" />
+</svg>

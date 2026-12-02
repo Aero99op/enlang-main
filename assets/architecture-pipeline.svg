@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 190" width="960" height="190" role="img" aria-label="Enlangg Compilation and Execution Pipeline">
+  <defs>
+    <linearGradient id="pipeBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120" />
+      <stop offset="100%" stop-color="#0F172A" />
+    </linearGradient>
+    <marker id="arrowHead" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <polygon points="0,1 6.5,3.5 0,6" fill="#F59E0B" />
+    </marker>
+    <path id="pIn" d="M 224 95 L 284 95" />
+    <path id="pTop" d="M 510 95 C 550 95, 548 42, 586 42" />
+    <path id="pMid" d="M 510 95 L 586 95" />
+    <path id="pBot" d="M 510 95 C 550 95, 548 148, 586 148" />
+  </defs>
+
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    @keyframes flowDash {
+      to { stroke-dashoffset: -24; }
+    }
+    .flow-line {
+      stroke-dasharray: 5 7;
+      animation: flowDash 1.6s linear infinite;
+    }
+  </style>
+
+  <!-- Outer Card -->
+  <rect x="1" y="1" width="958" height="188" rx="14" fill="url(#pipeBg)" stroke="#1E293B" stroke-width="2" />
+
+  <!-- Stage 1: .enlng Source -->
+  <rect x="26" y="50" width="198" height="90" rx="10" fill="#0F172A" stroke="#334155" stroke-width="1.4" />
+  <text x="125" y="88" text-anchor="middle" class="mono" font-size="14" font-weight="700" fill="#F8FAFC">.enlng Source</text>
+  <text x="125" y="109" text-anchor="middle" class="sans" font-size="12" fill="#94A3B8">Plain English or Symbolic</text>
+
+  <!-- Connector 1 -> 2 -->
+  <path d="M 224 95 L 284 95" fill="none" stroke="#334155" stroke-width="2" />
+  <path class="flow-line" d="M 224 95 L 284 95" fill="none" stroke="#F59E0B" stroke-width="1.8" marker-end="url(#arrowHead)" />
+  <circle r="3.2" fill="#FDE68A">
+    <animateMotion dur="1.8s" repeatCount="indefinite">
+      <mpath href="#pIn" />
+    </animateMotion>
+  </circle>
+
+  <!-- Stage 2: Lexer & Bounded Parser -->
+  <rect x="292" y="50" width="218" height="90" rx="10" fill="#0F172A" stroke="#F59E0B" stroke-width="1.5" />
+  <text x="401" y="88" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#FBBF24">Lexer &amp; Bounded Parser</text>
+  <text x="401" y="109" text-anchor="middle" class="mono" font-size="12" fill="#CBD5E1">Pure C99 &#183; Single AST</text>
+
+  <!-- Connectors 2 -> Targets -->
+  <path d="M 510 95 C 550 95, 548 42, 586 42" fill="none" stroke="#334155" stroke-width="2" />
+  <path class="flow-line" d="M 510 95 C 550 95, 548 42, 586 42" fill="none" stroke="#F59E0B" stroke-width="1.7" marker-end="url(#arrowHead)" />
+
+  <path d="M 510 95 L 586 95" fill="none" stroke="#334155" stroke-width="2" />
+  <path class="flow-line" d="M 510 95 L 586 95" fill="none" stroke="#F59E0B" stroke-width="1.7" marker-end="url(#arrowHead)" />
+
+  <path d="M 510 95 C 550 95, 548 148, 586 148" fill="none" stroke="#334155" stroke-width="2" />
+  <path class="flow-line" d="M 510 95 C 550 95, 548 148, 586 148" fill="none" stroke="#F59E0B" stroke-width="1.7" marker-end="url(#arrowHead)" />
+
+  <!-- Animated Data Pulses -->
+  <circle r="3.2" fill="#FDE68A">
+    <animateMotion dur="2.1s" begin="0s" repeatCount="indefinite">
+      <mpath href="#pTop" />
+    </animateMotion>
+  </circle>
+  <circle r="3.2" fill="#FDE68A">
+    <animateMotion dur="2.1s" begin="0.35s" repeatCount="indefinite">
+      <mpath href="#pMid" />
+    </animateMotion>
+  </circle>
+  <circle r="3.2" fill="#FDE68A">
+    <animateMotion dur="2.1s" begin="0.7s" repeatCount="indefinite">
+      <mpath href="#pBot" />
+    </animateMotion>
+  </circle>
+
+  <!-- Target 1: Register Bytecode VM -->
+  <rect x="594" y="19" width="340" height="46" rx="9" fill="#0F172A" stroke="#334155" stroke-width="1.4" />
+  <text x="612" y="38" class="sans" font-size="13.5" font-weight="700" fill="#F8FAFC">Register Bytecode VM</text>
+  <text x="612" y="55" class="mono" font-size="11.5" fill="#94A3B8">enlng run &#183; zero C compiler needed</text>
+
+  <!-- Target 2: C99 Codegen + gcc -->
+  <rect x="594" y="72" width="340" height="46" rx="9" fill="#0F172A" stroke="#334155" stroke-width="1.4" />
+  <text x="612" y="91" class="sans" font-size="13.5" font-weight="700" fill="#F8FAFC">C99 Codegen + gcc</text>
+  <text x="612" y="108" class="mono" font-size="11.5" fill="#94A3B8">enlng build &#183; native binary + shadow GC</text>
+
+  <!-- Target 3: WebAssembly Engine -->
+  <rect x="594" y="125" width="340" height="46" rx="9" fill="#0F172A" stroke="#334155" stroke-width="1.4" />
+  <text x="612" y="144" class="sans" font-size="13.5" font-weight="700" fill="#F8FAFC">WebAssembly Engine</text>
+  <text x="612" y="161" class="mono" font-size="11.5" fill="#94A3B8">enlangg.site/playground.html &#183; client-side</text>
+</svg>

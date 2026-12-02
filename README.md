@@ -1,37 +1,51 @@
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+<div align="center">
 
-# Enlangg: Programming in Plain English
+<a href="https://enlangg.site">
+  <img src="assets/hero-banner.svg" alt="Enlangg 2026.1 — Programming in Plain English" width="100%" />
+</a>
+
+<br />
+
+[![Release](https://img.shields.io/github/v/release/Aero99op/enlang-main?label=Release&style=flat-square&color=F59E0B&labelColor=0F172A)](https://github.com/Aero99op/enlang-main/releases/tag/toolchain-v2026.1)
+[![Toolchain CI](https://github.com/Aero99op/enlang-main/actions/workflows/ci.yml/badge.svg)](https://github.com/Aero99op/enlang-main/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square&labelColor=0F172A)](LICENSE)
+[![Implementation: Pure C99](https://img.shields.io/badge/Implementation-Pure%20C99-94A3B8?style=flat-square&labelColor=0F172A)](src/)
+[![Live Playground](https://img.shields.io/badge/Playground-WASM%20Live-FBBF24?style=flat-square&labelColor=0F172A)](https://enlangg.site/playground.html)
+[![The Enlng Book](https://img.shields.io/badge/The%20Enlng%20Book-169%20Pages%20PDF-F59E0B?style=flat-square&labelColor=0F172A)](https://enlangg.site/enlangg_the_enlng.pdf)
+
+<p>
+  <a href="https://enlangg.site">Website (enlangg.site)</a> &middot;
+  <a href="https://enlangg.site/playground.html">Live WASM Playground</a> &middot;
+  <a href="https://enlangg.site/enlangg_the_enlng.pdf">The Enlng Book (169-page PDF)</a> &middot;
+  <a href="docs/SYNTAX_REFERENCE.md">Syntax Reference</a> &middot;
+  <a href="https://github.com/Aero99op/enlang-main/releases">Releases</a> &middot;
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+</div>
 
 > *"A programming language shouldn't be a barrier between your idea and a real-world solution — it should be a bridge."*
 
-<p align="center">
-  <a href="https://enlangg.vercel.app"><img src="website/logo.svg" alt="Enlangg Logo" width="100" height="100"/></a>
-</p>
-
-Enlangg is a programming language whose programs read like sentences, paired with a small suite of native C99 CLI tools. The language is called Enlng (files end in `.enlng`). Programs run directly via the built-in register bytecode VM or compile through C99 + `gcc` into standalone executables.
-
-- Website, playground and manual: <https://enlangg.vercel.app>
-- Complete syntax, C FFI & LSP reference: [docs/SYNTAX_REFERENCE.md](docs/SYNTAX_REFERENCE.md)
-- License: [MIT](LICENSE)
+Enlangg is a programming language whose programs read like sentences, paired with a suite of seven native C99 CLI tools. The core language is Enlng (`.enlng`): programs run directly through a built-in register bytecode VM (`enlng run`), compile through C99 + `gcc` into standalone native binaries (`enlng build`), or execute client-side in WebAssembly.
 
 ## Current Status & Honest Limitations
 
-- **Code signing & installers:** Prebuilt Windows (`.exe`) and macOS binaries are currently unsigned, so Windows SmartScreen or macOS Gatekeeper may show a warning on first launch. You can verify checksums on the install page or build directly from source with `make`.
+- **Code signing & installers:** Prebuilt Windows (`.exe`) and macOS binaries are currently unsigned, so Windows SmartScreen or macOS Gatekeeper may show a warning on first launch. You can verify SHA-256 checksums on the [install page](https://enlangg.site/install.html) or build directly from source with `make`.
 - **Package ecosystem:** The toolchain is young; third-party packages are installed via local folders, files, or Git URLs (`enlng add <git-url>` + `enlng_packages.txt`) rather than a central package registry.
 - **Database engine (`enlngdb` V5):** Includes WAL crash recovery, per-256-row checksums, foreign keys, and stored hash equality indexes; B-Tree range indexes are planned for a future release.
-- **Best fit today:** Great for scripts, CLI utilities, local data apps, automation, and learning — not yet hardened for mission-critical enterprise production workloads.
+- **Best fit today:** Well suited for scripts, CLI utilities, local data apps, automation, and learning — not yet hardened for mission-critical enterprise production workloads.
 
 ## Install
 
-**Windows.** Download `enlangg-setup.exe` from the website. It installs for the current user, with no administrator rights, and adds the tools to `PATH`.
+**Windows.** Download [`enlangg-setup.exe`](https://enlangg.site/install.html) from `enlangg.site` (no administrator rights required; configures per-user `PATH`).
 
 **Linux and macOS.**
 
 ```bash
-curl -fsSL https://enlangg.vercel.app/install.sh | bash
+curl -fsSL https://enlangg.site/install.sh | bash
 ```
 
-**From source.** You need a C compiler (gcc or clang) and `make`.
+**From source.** Requires a C99 compiler (`gcc` or `clang`) and `make`.
 
 ```bash
 make
@@ -40,7 +54,7 @@ make install PREFIX=$HOME/.local
 
 ## Dual-Syntax Design (Plain English & Compact Symbolic)
 
-Enlng supports both prose-style English keywords and familiar symbolic operators in the same parser. Both snippets below compile to the same bytecode VM instructions and native `gcc` C99 output (`Higher tier` / `Net pay: 63140`):
+Enlng supports both prose-style English keywords and compact symbolic operators inside the same parser. Both snippets below compile to the same bytecode VM instructions and native `gcc` C99 output (`Higher tier` / `Net pay: 63140`):
 
 <table>
 <tr>
@@ -93,11 +107,23 @@ show "Net pay:" net_pay
 </tr>
 </table>
 
+<p align="center">
+  <img src="assets/terminal-demo.svg" alt="Enlangg terminal session running VM, gcc native build, and EnlngDB query" width="100%" />
+</p>
+
 ```bash
 enlng run hello.enlng             # built-in register bytecode VM, no C compiler needed
 enlng run --native hello.enlng    # compile with gcc + shadow-root GC, then run
 enlng build hello.enlng -o hello  # compile with gcc to a standalone native executable
 ```
+
+## How It Works
+
+Every `.enlng` source file passes through one shared C99 lexer and bounded recursive-descent parser into a single AST, which targets the Register Bytecode VM, ANSI C99 codegen via `gcc`, or the browser WebAssembly runtime:
+
+<p align="center">
+  <img src="assets/architecture-pipeline.svg" alt="Enlangg architecture pipeline: Source to C99 Lexer/Parser to Register VM, C99 Codegen + gcc, and WebAssembly" width="100%" />
+</p>
 
 ## Reproducible Benchmarks
 
@@ -124,56 +150,62 @@ Measured on `Windows-11-10.0.26300-SP0 (AMD64)`, `12th Gen Intel(R) Core(TM) i5-
 - **Native C FFI (`function ... from "..."`):** Call shared C libraries directly with `check that ... is a <kind>` and `give a <kind>`, cross-platform library aliases (`"libm"`, `"libc"`), optional `as "<c_symbol>"` aliasing, `try`/`on error` handling, and `--native` support. See [examples/c_ffi_demo.enlng](examples/c_ffi_demo.enlng) and [docs/SYNTAX_REFERENCE.md](docs/SYNTAX_REFERENCE.md#16-native-c-library-calls-c-ffi).
 - **Native Codegen & Shadow-Root GC (`--native` / `build`):** Generates standalone ANSI C99 compiled with `gcc` and shadow-root GC tracking (`EnlngRootFrame`) for long-running loops.
 - **VS Code Extension `v2.0.0` (`enlng lsp`):** Install `vscode-enlang/enlang-official-2.0.0.vsix` for live diagnostics, hover docs, completions, go-to-definition, and document outline powered by `enlng lsp`. See [docs/SYNTAX_REFERENCE.md](docs/SYNTAX_REFERENCE.md#17-vs-code-extension-v200-enlng-lsp-setup-guide).
+- **Continuous Hardening:** Tested under Linux ASan + UBSan CI (`test-asan-ubsan-fuzz`), 602 adversarial parser/CLI fuzz cases, 42 `enlngdb` V5 crash/tamper fault-tolerance tests, and 277 VM-vs-native parity programs.
 
 ## Tools
 
-| Tool | Files | What it does |
+| Tool | Files | Purpose |
 |---|---|---|
-| `enlng` | `.enlng` | The language: run, build, test, debug, packages, editor server |
-| `enlngdb` | `.enlngdb` | A database written in C, with statements in English |
-| `enlngf` | `.enlngf` | Window and page layouts |
-| `enlngd` | `.enlngd` | Styles |
-| `enlngs` | `.enlngs` | Scripts |
-| `enlngm` | `.enlngm` | Mobile screens |
-| `enlangg` | any of the above | A front door that picks the right tool for a file |
+| `enlng` | `.enlng` | Core language: VM, `gcc` AOT compiler, test runner, debugger, package CLI, LSP server |
+| `enlngdb` | `.enlngdb` | Embedded V5 database written in C with plain-word statements, WAL recovery, and hash indexes |
+| `enlngf` | `.enlngf` | Markup, layout compiler, local HTTP server, and Win32 preview |
+| `enlngd` | `.enlngd` | Design token compiler generating CSS custom properties |
+| `enlngs` | `.enlngs` | Reactive script engine and JS compiler |
+| `enlngm` | `.enlngm` | Mobile screen definition tool and C exporter |
+| `enlangg` | any of the above | Unified front-door dispatcher for all six domain file types |
 
-## Packages, the debugger and editor help
+## The Enlng Book (Edition 2026.1)
+
+[The Enlng Book](https://enlangg.site/enlangg_the_enlng.pdf) ([PDF in repo](book/enlangg_the_enlng.pdf)) is a 24-chapter, 169-page manual derived directly from the C99 implementation. All 86 runnable program blocks and 66 diagnostic error blocks are executed live against `enlng 2026.1` during the book build ([`book/build_book.py`](book/build_book.py)), covering dual syntax, closures, C3 MRO classes, sockets, `run together:` threads, C FFI, all 12 standard library modules, 145 C built-ins + 22 prelude functions, and CLI/migration appendices.
+
+## Packages, Debugger & LSP
 
 ```bash
-enlng add ../shared/geometry        # install a package from a folder, a file or a git address
-enlng packages                      # list what is installed
-enlng install                       # install everything named in enlng_packages.txt
-enlng debug program.enlng           # run one statement at a time
-enlng lsp                           # editor server (Language Server Protocol)
+enlng add ../shared/geometry        # install a package from a folder, file, or git URL
+enlng packages                      # list installed packages
+enlng install                       # restore packages listed in enlng_packages.txt
+enlng debug program.enlng           # interactive statement-by-statement debugger
+enlng lsp                           # Language Server Protocol over stdio
 ```
 
-A package is used by name: `use "geometry"`.
+Import an installed package by name with `use "geometry"`.
 
-## Try it in the browser
+## Try It in the Browser
 
-The playground at <https://enlangg.vercel.app/playground.html> runs the same interpreter, built to WebAssembly from the same C sources (`tools/build_wasm.ps1`). Nothing is sent to a server.
+The browser playground at <https://enlangg.site/playground.html> runs the same C interpreter compiled to WebAssembly (`tools/build_wasm.ps1`) entirely client-side. No code is sent to a server.
 
 ## Repository
 
-```
-src/            the language: lexer, parser, bytecode VM, interpreter, C generator, LSP server
-enlng.c         the build of the enlng tool (includes src/)
-enlngdb/        the database engine
-enlngf/ enlngd/ enlngs/ enlngm/   the other tools
-lib_*.enlng     the standard library, written in Enlng
-docs/           complete syntax reference, C FFI & VS Code LSP guide
-examples/       example programs (including C FFI demo)
-book/           the source of the manual (The Enlng Book)
-website/        the website, the playground and Enlangg Studio
-desktop/        Enlangg Studio for Windows (Electron)
-installer/      the Windows installer
+```text
+assets/         official SVG banners and architecture diagrams for documentation
+src/            core C99 implementation: lexer, parser, register VM, C codegen, LSP, runtime
+enlng.c         enlng executable entrypoint
+enlngdb/        embedded V5 database engine (.edb / .edb-wal)
+enlngf/ enlngd/ enlngs/ enlngm/   companion domain tools
+lib_*.enlng     standard library modules written in Enlng
+docs/           syntax reference, pointers guide, and EnlngDB documentation
+examples/       runnable sample programs (including C FFI and Log Sentinel)
+book/           The Enlng Book (24 chapters, Edition 2026.1) and EnlngDB manual
+website/        enlangg.site static pages, WASM playground, installers, and social metadata
+desktop/        Enlangg Studio desktop app
+installer/      Windows setup compiler and POSIX installer builder
 vscode-enlang/  VS Code extension v2.0.0 (enlng lsp client + syntax highlighting)
-benchmarks/     reproducible VM, native gcc, and CPython benchmarks
+benchmarks/     reproducible VM, native gcc, and CPython benchmark suite
 tools/          WASM build script and developer utilities
-hackerrank/     HackerRank challenge solutions in Enlng
-tests/          the test, fuzz, and fault-tolerance suites
+hackerrank/     algorithmic challenge solutions in Enlng
+tests/          parity, fuzz safety, ASan/UBSan, installer, and fault-tolerance suites
 ```
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for instructions on building from source, running all test & fuzz suites, and reporting bugs.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for instructions on building from source, running all test and fuzz suites, and [reporting bugs](.github/ISSUE_TEMPLATE/bug_report.md).
