@@ -283,7 +283,7 @@ static EnlngDatabase* copy_database(const EnlngDatabase* db) {
     c->table_cap = 0;
     c->sources = NULL;
     if (!enlngdb_tables_room(c, db->table_count > 0 ? db->table_count : 1)) { free(c); return NULL; }
-    memcpy(c->tables, db->tables, sizeof(EnlngTable) * (size_t)db->table_count);
+    if (db->table_count > 0) memcpy(c->tables, db->tables, sizeof(EnlngTable) * (size_t)db->table_count);
     for (int t = 0; t < db->table_count; t++) {
         const EnlngTable* src = &db->tables[t];
         EnlngTable* dst = &c->tables[t];
@@ -379,7 +379,7 @@ void enlngdb_restore_tables(EnlngDatabase* db, EnlngTable* tables, int count) {
     if (!db || !tables) return;
     enlngdb_clear(db);
     if (!enlngdb_tables_room(db, count)) { enlngdb_free_tables(tables, count); return; }
-    memcpy(db->tables, tables, sizeof(EnlngTable) * (size_t)count);   /* the rows now belong to db */
+    if (count > 0) memcpy(db->tables, tables, sizeof(EnlngTable) * (size_t)count);   /* the rows now belong to db */
     db->table_count = count;
     free(tables);
 }
@@ -1223,16 +1223,18 @@ typedef struct {
 typedef struct { fpos_t at; size_t pos; } EnlngIOMark;
 
 static size_t eio_read(void* p, size_t size, size_t n, EnlngIO* io) {
+    if (size == 0 || n == 0) return 0;
     if (io->f) return fread(p, size, n, io->f);
-    if (!size || io->pos >= io->len) return 0;
+    if (io->pos >= io->len) return 0;
     size_t can = (io->len - io->pos) / size;
     if (can > n) can = n;
-    memcpy(p, io->buf + io->pos, can * size);
+    if (can > 0) memcpy(p, io->buf + io->pos, can * size);
     io->pos += can * size;
     return can;
 }
 
 static size_t eio_write(const void* p, size_t size, size_t n, EnlngIO* io) {
+    if (size == 0 || n == 0) return n;
     io->written += (uint64_t)size * n;
     if (io->sum_on) io->sum = crc32_up(io->sum, p, size * n);
     if (io->sum2_on) io->sum2 = crc32_up(io->sum2, p, size * n);
@@ -1830,8 +1832,8 @@ static bool save_range(const EnlngTable* t, int col, EnlngIO* f) {
         else if (k == 2) { texts[ns].s = s; texts[ns].len = len; texts[ns].row = (uint32_t)r; ns++; }
         else if (k == 3) others[no++] = (uint32_t)r;
     }
-    qsort(nums, nn, sizeof(StoredNum), stored_num_cmp);
-    qsort(texts, ns, sizeof(StoredText), stored_text_cmp);
+    if (nn > 1) qsort(nums, nn, sizeof(StoredNum), stored_num_cmp);
+    if (ns > 1) qsort(texts, ns, sizeof(StoredText), stored_text_cmp);
     eio_write(&nn, 4, 1, f);
     for (uint32_t i = 0; i < nn; i++) { eio_write(&nums[i].v, 8, 1, f); eio_write(&nums[i].row, 4, 1, f); }
     eio_write(&ns, 4, 1, f);
@@ -1919,7 +1921,7 @@ static bool save_rows_v3(const EnlngTable* t, EnlngIO* f, SavedPlace* place) {
             else spill[ns++] = (uint32_t)r;
             if (own) enlng_free_val(&v);
         }
-        qsort(e, n, sizeof(StoredEntry), stored_cmp);
+        if (n > 1) qsort(e, n, sizeof(StoredEntry), stored_cmp);
         uint32_t col = (uint32_t)cols[k];
         eio_write(&col, 4, 1, f);
         eio_write(&n, 4, 1, f);
@@ -2135,7 +2137,7 @@ static void table_sig(const EnlngTable* t, uint8_t out[32]) {
     EnlngIO m;
     memset(&m, 0, sizeof(m));
     write_table_head(t, &m, false);
-    enlngdb_sha256(m.buf, m.len, out);
+    enlngdb_sha256(m.buf ? m.buf : (unsigned char*)"", m.len, out);
     free(m.buf);
 }
 
@@ -2593,7 +2595,7 @@ static bool take_row(EnlngTable* table, EnlngVal* cells, int cell_count) {
     }
     EnlngVal* own = (EnlngVal*)malloc((cell_count ? cell_count : 1) * sizeof(EnlngVal));
     if (!own) return false;
-    memcpy(own, cells, (size_t)cell_count * sizeof(EnlngVal));
+    if (cell_count > 0) memcpy(own, cells, (size_t)cell_count * sizeof(EnlngVal));
     EnlngRow* row = &table->rowv[table->row_count];
     row->cells = own;
     row->cell_count = cell_count;

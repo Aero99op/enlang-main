@@ -4100,7 +4100,8 @@ static inline EnlngVal enlng_builtin_list_folder(EnlngVal path) {
   if (d)
     closedir(d);
 #endif
-  qsort(names, (size_t)n, sizeof(char *), enlng_cmp_cstr);
+  if (n > 1)
+    qsort(names, (size_t)n, sizeof(char *), enlng_cmp_cstr);
   EnlngList *l = enlng_list_create();
   for (int i = 0; i < n; i++) {
     enlng_list_push(l, enlng_make_string(names[i]));

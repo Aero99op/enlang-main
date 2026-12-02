@@ -22,6 +22,12 @@ passed = 0
 failed = 0
 
 
+def short_err(err):
+    if "runtime error:" in err or "Sanitizer" in err:
+        return err[:800]
+    return err[-300:]
+
+
 def check(name, cond, detail=""):
     global passed, failed
     if cond:
@@ -29,7 +35,7 @@ def check(name, cond, detail=""):
         print(f"PASS  {name}")
     else:
         failed += 1
-        print(f"FAIL  {name}: {str(detail)[:600]}")
+        print(f"FAIL  {name}: {str(detail)[:1200]}")
 
 
 def is_crash_exit(code):
@@ -211,7 +217,7 @@ def test_mid_write_hard_kill(exe):
         rc_m, out_m, err_m = run_script(exe, measure_dir, "heavy.enlngdb", heavy_script)
         full_dur = max(0.05, time.perf_counter() - t0)
         check("mid-write kill calibration: 4000-row second batch completes cleanly",
-              rc_m == 0 and not is_crash_exit(rc_m), (rc_m, out_m[-200:], err_m[-200:]))
+              rc_m == 0 and not is_crash_exit(rc_m), (rc_m, out_m[-200:], short_err(err_m)))
 
         # Sweep 10 abrupt kills across multiple timings/fractions (including ultra-early and mid-save)
         timings = [0.005, 0.015, 0.03, full_dur * 0.15, full_dur * 0.30,
@@ -238,7 +244,7 @@ def test_mid_write_hard_kill(exe):
 
             rc_v, out_v, err_v = run_script(exe, trial_dir, "verify.enlngdb", verify_script)
             if rc_v != 0 or is_crash_exit(rc_v):
-                failures.append((idx, delay, "verify_failed", rc_v, out_v[-200:], err_v[-200:]))
+                failures.append((idx, delay, "verify_failed", rc_v, out_v[-200:], short_err(err_v)))
                 continue
             vals = parse_cells(out_v)
             if len(vals) != 6:
@@ -273,7 +279,7 @@ def test_mid_write_hard_kill(exe):
             )
             rc_f, out_f, err_f = run_script(exe, trial_dir, "followup.enlngdb", followup_script)
             if rc_f != 0 or is_crash_exit(rc_f) or parse_cells(out_f) != ["after-kill"]:
-                failures.append((idx, delay, "followup_failed", rc_f, out_f[-200:], err_f[-200:]))
+                failures.append((idx, delay, "followup_failed", rc_f, out_f[-200:], short_err(err_f)))
                 continue
             observed_counts.append(cnt)
 
@@ -420,30 +426,33 @@ def test_v5_checksum_tamper(exe):
         good_wal = open(wal_path, "rb").read() if os.path.exists(wal_path) else b""
         check("V5 tamper setup: valid .edb-wal created",
               rc_w == 0 and len(good_wal) >= 68 and good_wal[:16] == b"ENLNG_EDB_WAL_V1",
-              (rc_w, len(good_wal), out_w[-200:], err_w[-200:]))
+              (rc_w, len(good_wal), out_w[-200:], short_err(err_w)))
 
-        wal_offsets = [
-            ("wal_magic", 4),
-            ("wal_file_id", 20),
-            ("wal_payload", 40),
-            ("wal_sha256", len(good_wal) - 10),
-        ]
-        for label, off in wal_offsets:
-            bad_wal = bytearray(good_wal)
-            bad_wal[off] ^= 0x20
-            open(wal_path, "wb").write(bytes(bad_wal))
-            rc, out, err = run_script(exe, tmp, f"{label}.enlngdb", point_q)
-            preserved = open(wal_path, "rb").read() == bytes(bad_wal)
-            check(f"V5 tamper (d) WAL [{label}]: non-zero error exit, zero crash, WAL untouched",
-                  rc != 0 and not is_crash_exit(rc) and preserved and "damaged" in out + err and "wal-updated" not in out,
-                  (rc, out[-200:], err[-200:]))
+        if len(good_wal) >= 68:
+            wal_offsets = [
+                ("wal_magic", 4),
+                ("wal_file_id", 20),
+                ("wal_payload", 40),
+                ("wal_sha256", len(good_wal) - 10),
+            ]
+            for label, off in wal_offsets:
+                bad_wal = bytearray(good_wal)
+                bad_wal[off] ^= 0x20
+                open(wal_path, "wb").write(bytes(bad_wal))
+                rc, out, err = run_script(exe, tmp, f"{label}.enlngdb", point_q)
+                preserved = open(wal_path, "rb").read() == bytes(bad_wal)
+                check(f"V5 tamper (d) WAL [{label}]: non-zero error exit, zero crash, WAL untouched",
+                      rc != 0 and not is_crash_exit(rc) and preserved and "damaged" in out + err and "wal-updated" not in out,
+                      (rc, out[-200:], short_err(err)))
 
-        # Truncated WAL must also fail cleanly
-        open(wal_path, "wb").write(good_wal[:32])
-        rc, out, err = run_script(exe, tmp, "wal_trunc.enlngdb", point_q)
-        check("V5 tamper (d) truncated WAL: non-zero error exit, zero crash",
-              rc != 0 and not is_crash_exit(rc) and "damaged" in out + err,
-              (rc, out[-200:], err[-200:]))
+            # Truncated WAL must also fail cleanly
+            open(wal_path, "wb").write(good_wal[:32])
+            rc, out, err = run_script(exe, tmp, "wal_trunc.enlngdb", point_q)
+            check("V5 tamper (d) truncated WAL: non-zero error exit, zero crash",
+                  rc != 0 and not is_crash_exit(rc) and "damaged" in out + err,
+                  (rc, out[-200:], short_err(err)))
+        else:
+            check("V5 tamper (d) WAL suite skipped due to setup failure", False, "good_wal missing/too short")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
