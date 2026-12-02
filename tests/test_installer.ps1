@@ -43,7 +43,7 @@ try {
 
     # --- installed tool works and finds its stdlib exe-relative
     $v = & (Join-Path $bin 'enlng.exe') --version 2>&1 | Out-String
-    Check 'enlng --version 5.7.3' ($v -match '5\.7\.3')
+    Check 'enlng --version 5.7.4' ($v -match '5\.7\.4')
     $prog = Join-Path $tmp 'hello.enlng'
     Set-Content $prog -Encoding ascii -Value @("type enlng", "", "show `"hello from installed enlangg`"")
     $out = & (Join-Path $bin 'enlangg.exe') run $prog 2>&1 | Out-String

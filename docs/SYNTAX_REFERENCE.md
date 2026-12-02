@@ -662,7 +662,7 @@ The official VS Code extension (`vscode-enlang/enlang-official-2.0.0.vsix`) conn
 
 ### Prerequisites
 
-- Install the **Enlangg** toolchain (`enlng` 5.6.0 or newer; current 5.7.3) so `enlng lsp` is available.
+- Install the **Enlangg** toolchain (`enlng` 5.6.0 or newer; current 5.7.4) so `enlng lsp` is available.
 
 ### Installing `v2.0.0` from `.vsix`
 

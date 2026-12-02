@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   
-  <link rel="stylesheet" href="style.css?v=5.7.3" />
+  <link rel="stylesheet" href="style.css?v=5.7.4" />
 </head>
 <body>
 
@@ -94,6 +94,25 @@
     
     <div style="display: flex; flex-direction: column; gap: 36px;">
       
+      <!-- Release notes 5.7.4 -->
+      <article style="padding: 32px; background: var(--bg-card); border: 1px solid var(--border-card); border-radius: var(--radius-lg);">
+        <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 14px; font-size: 0.8rem; color: var(--text-muted); flex-wrap: wrap;">
+          <span style="color: var(--accent-emerald); font-weight: 700; background: rgba(16, 185, 129, 0.1); padding: 3px 8px; border-radius: 4px;">Release</span>
+          <span>Toolchain 5.7.4</span>
+        </div>
+        <h2 style="font-size: 1.55rem; font-weight: 700; margin-bottom: 14px; color: var(--text-primary); line-height: 1.3;">
+          100-program evaluation gauntlet &amp; 6 compiler, VM, and runtime fixes
+        </h2>
+        <p style="font-size: 0.94rem; color: var(--text-secondary); line-height: 1.7; margin-bottom: 16px;">
+          Release 5.7.4 validates Enlng across a new 100-program evaluation gauntlet (<code>tests/gauntlet100/</code>) covering classic algorithms, multi-level OOP and closures, concurrent tasks, and C FFI across 4 execution modes (bytecode VM, <code>--native</code> C99, and <code>ENLNG_GC_STRESS=1</code> for both) with 6 compiler, VM, and runtime fixes:
+        </p>
+        <ul style="font-size: 0.94rem; color: var(--text-secondary); line-height: 1.7; margin-bottom: 16px; padding-left: 20px;">
+          <li><strong>Full-precision decimal literals:</strong> Preserves full IEEE-754 decimal literal precision across lexer, AST, bytecode VM, and C99 codegen.</li>
+          <li><strong>Interpolated <code>fail</code> &amp; parenthesized checks:</strong> Supports f-string error messages in <code>fail</code>, multi-word <code>is not a Class</code> type checks, and parenthesized <code>check that (...)</code> assertions.</li>
+          <li><strong>VM &amp; concurrency correctness:</strong> Fixes VM register clobbering during indexed <code>+=</code>/<code>swap</code> mutations, eliminates overlapping <code>snprintf</code> UB on error rethrow in <code>enlng_throw</code> (fixing static Linux glibc binaries), and preserves nested <code>try</code> stacks inside <code>run together:</code>.</li>
+        </ul>
+      </article>
+
       <!-- Release notes 5.7.3 -->
       <article style="padding: 32px; background: var(--bg-card); border: 1px solid var(--border-card); border-radius: var(--radius-lg);">
         <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 14px; font-size: 0.8rem; color: var(--text-muted); flex-wrap: wrap;">
