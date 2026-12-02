@@ -13,10 +13,19 @@ void parser_init(Parser *parser, Token *tokens, int count) {
   parser->tokens = tokens;
   parser->token_count = count;
   parser->cursor = 0;
+  parser->c_depth = 0;
+  parser->ast_depth = 0;
+  parser->stmt_depth = 0;
   parser->has_error = false;
   parser->error_msg[0] = '\0';
   parser->error_line = 0;
 }
+
+#define ENLNG_MAX_PARSE_C_DEPTH 180
+#define ENLNG_MAX_AST_DEPTH     400
+#define ENLNG_MAX_BLOCK_DEPTH   120
+#define ENLNG_MAX_STMT_DEPTH    150
+#define ENLNG_MAX_IMPORT_DEPTH  32
 
 #define peek parser_peek
 #define advance parser_advance
@@ -971,7 +980,7 @@ static void parse_param_list(Parser *p, ParamList *pl, bool paren, int line) {
       pl->min_count = pl->count + 1;
     }
     pl->count++;
-  } while (match(p, ENLNG_TOKEN_COMMA));
+  } while (!p->has_error && match(p, ENLNG_TOKEN_COMMA));
 }
 
 /* Gives the function the inputs, and at the top of its body puts
@@ -1147,7 +1156,7 @@ static ASTNode *parse_atom(Parser *p, bool allow_with) {
         if (argc < 3)
           args[argc] = a;
         argc++;
-      } while (match(p, ENLNG_TOKEN_COMMA));
+      } while (!p->has_error && match(p, ENLNG_TOKEN_COMMA));
     }
     if (!match(p, ENLNG_TOKEN_RPAREN))
       set_error(p, "Expected ')' after the inputs of slc", t->line);
@@ -1246,7 +1255,7 @@ static ASTNode *parse_atom(Parser *p, bool allow_with) {
         }
         elems[count++] = parse_expression(p);
         skip_ignorable(p);
-      } while (match(p, ENLNG_TOKEN_COMMA));
+      } while (!p->has_error && match(p, ENLNG_TOKEN_COMMA));
     }
 
     skip_ignorable(p);
@@ -1285,6 +1294,8 @@ static ASTNode *parse_atom(Parser *p, bool allow_with) {
         skip_ignorable(p);
         if (!match(p, ENLNG_TOKEN_COLON)) {
           set_error(p, "Expected ':' after map key", kt->line);
+          free(k);
+          break;
         }
         skip_ignorable(p);
 
@@ -1298,7 +1309,7 @@ static ASTNode *parse_atom(Parser *p, bool allow_with) {
         values[count] = val;
         count++;
         skip_ignorable(p);
-      } while (match(p, ENLNG_TOKEN_COMMA));
+      } while (!p->has_error && match(p, ENLNG_TOKEN_COMMA));
     }
 
     skip_ignorable(p);
@@ -1543,7 +1554,17 @@ static ASTNode *parse_atom(Parser *p, bool allow_with) {
 
     /* Field access via 'of': field of object (e.g. resource of request, left of pair, name of user) */
     if (match(p, ENLNG_TOKEN_OF)) {
+      if (p->c_depth >= ENLNG_MAX_PARSE_C_DEPTH ||
+          p->ast_depth >= ENLNG_MAX_AST_DEPTH) {
+        free(name);
+        set_error(p, "Expression is nested too deeply", t->line);
+        return ast_new(AST_EXPR_LITERAL_NULL, t->line);
+      }
+      p->c_depth++;
+      p->ast_depth++;
       ASTNode *tgt = parse_primary_internal(p, allow_with);
+      p->ast_depth--;
+      p->c_depth--;
       ASTNode *n = ast_new(AST_EXPR_FIELD, t->line);
       n->as.field_expr.target = tgt;
       n->as.field_expr.obj_name =
@@ -1610,9 +1631,10 @@ static ASTNode *parse_atom(Parser *p, bool allow_with) {
           names[count] = NULL;
         args[count] = parse_call_arg(p, &names, count, cap, false);
         count++;
-      } while (match(p, ENLNG_TOKEN_COMMA) ||
-               (check(p, ENLNG_TOKEN_AND) && peek(p, 1)->type == ENLNG_TOKEN_IDENTIFIER &&
-                peek(p, 2)->type == ENLNG_TOKEN_AS && match(p, ENLNG_TOKEN_AND)));
+      } while (!p->has_error &&
+               (match(p, ENLNG_TOKEN_COMMA) ||
+                (check(p, ENLNG_TOKEN_AND) && peek(p, 1)->type == ENLNG_TOKEN_IDENTIFIER &&
+                 peek(p, 2)->type == ENLNG_TOKEN_AS && match(p, ENLNG_TOKEN_AND))));
 
       n->as.call_expr.args = args;
       n->as.call_expr.arg_count = count;
@@ -1641,7 +1663,7 @@ static ASTNode *parse_atom(Parser *p, bool allow_with) {
             names[count] = NULL;
           args[count] = parse_call_arg(p, &names, count, cap, true);
           count++;
-        } while (match(p, ENLNG_TOKEN_COMMA));
+        } while (!p->has_error && match(p, ENLNG_TOKEN_COMMA));
       }
 
       if (!match(p, ENLNG_TOKEN_RPAREN)) {
@@ -1665,12 +1687,27 @@ static ASTNode *parse_atom(Parser *p, bool allow_with) {
 }
 
 static ASTNode *parse_primary_internal(Parser *p, bool allow_with) {
+  if (p->has_error)
+    return ast_new(AST_EXPR_LITERAL_NULL, peek(p, 0)->line);
   ASTNode *node = parse_atom(p, allow_with);
   if (!node || p->has_error)
     return node;
 
+  int chain_added = 0;
   /* Universal Postfix Chaining: node[index], node.field, node at index, node at_first/at_last */
   while (!p->has_error) {
+    if (check(p, ENLNG_TOKEN_LBRACKET) || check(p, ENLNG_TOKEN_DOT) ||
+        check(p, ENLNG_TOKEN_AT) ||
+        (check(p, ENLNG_TOKEN_IDENTIFIER) &&
+         (strcmp(peek(p, 0)->text, "at_last") == 0 ||
+          strcmp(peek(p, 0)->text, "at_first") == 0))) {
+      if (p->ast_depth >= ENLNG_MAX_AST_DEPTH) {
+        set_error(p, "Expression has too many chained operations", node->line);
+        break;
+      }
+      p->ast_depth++;
+      chain_added++;
+    }
     if (match(p, ENLNG_TOKEN_LBRACKET)) {
       node = parse_index_or_slice(
           p, node,
@@ -1720,15 +1757,27 @@ static ASTNode *parse_primary_internal(Parser *p, bool allow_with) {
     }
   }
 
+  p->ast_depth -= chain_added;
   return node;
 }
 
 static ASTNode *parse_unary(Parser *p) {
+  if (p->has_error)
+    return ast_new(AST_EXPR_LITERAL_NULL, peek(p, 0)->line);
   if (check(p, ENLNG_TOKEN_NOT) || check(p, ENLNG_TOKEN_SUB)) {
+    if (p->c_depth >= ENLNG_MAX_PARSE_C_DEPTH ||
+        p->ast_depth >= ENLNG_MAX_AST_DEPTH) {
+      set_error(p, "Expression is nested too deeply", peek(p, 0)->line);
+      return ast_new(AST_EXPR_LITERAL_NULL, peek(p, 0)->line);
+    }
+    p->c_depth++;
+    p->ast_depth++;
     Token *op = advance(p);
     ASTNode *n = ast_new(AST_EXPR_UNARY, op->line);
     n->as.unary_expr.op = op->type;
     n->as.unary_expr.operand = parse_unary(p);
+    p->ast_depth--;
+    p->c_depth--;
     return n;
   }
   return parse_primary(p);
@@ -1737,26 +1786,49 @@ static ASTNode *parse_unary(Parser *p) {
 /* 2 to the power of 10, 5 squared */
 static ASTNode *parse_power(Parser *p) {
   ASTNode *base = parse_unary(p);
-  for (;;) {
+  int chain_added = 0;
+  while (!p->has_error) {
     if (check(p, ENLNG_TOKEN_TO) && tok_is(peek(p, 1), "power") &&
         peek(p, 2)->type == ENLNG_TOKEN_OF) {
+      if (p->ast_depth >= ENLNG_MAX_AST_DEPTH) {
+        set_error(p, "Expression has too many chained operations", peek(p, 0)->line);
+        break;
+      }
+      p->ast_depth++;
+      chain_added++;
       int line = advance(p)->line;
       advance(p);
       advance(p);
       base = call2("power", base, parse_unary(p), line);
     } else if (tok_is(peek(p, 0), "squared")) {
+      if (p->ast_depth >= ENLNG_MAX_AST_DEPTH) {
+        set_error(p, "Expression has too many chained operations", peek(p, 0)->line);
+        break;
+      }
+      p->ast_depth++;
+      chain_added++;
       int line = advance(p)->line;
       base = call2("power", base, int_node(2, line), line);
     } else {
-      return base;
+      break;
     }
   }
+  p->ast_depth -= chain_added;
+  return base;
 }
 
 static ASTNode *parse_multiplicative(Parser *p) {
   ASTNode *left = parse_power(p);
-  while (check(p, ENLNG_TOKEN_MUL) || check(p, ENLNG_TOKEN_DIV) ||
-         check(p, ENLNG_TOKEN_MOD)) {
+  int chain_added = 0;
+  while (!p->has_error &&
+         (check(p, ENLNG_TOKEN_MUL) || check(p, ENLNG_TOKEN_DIV) ||
+          check(p, ENLNG_TOKEN_MOD))) {
+    if (p->ast_depth >= ENLNG_MAX_AST_DEPTH) {
+      set_error(p, "Expression has too many chained operations", peek(p, 0)->line);
+      break;
+    }
+    p->ast_depth++;
+    chain_added++;
     Token *op = advance(p);
     ASTNode *right = parse_power(p);
     ASTNode *n = ast_new(AST_EXPR_BINARY, op->line);
@@ -1765,12 +1837,21 @@ static ASTNode *parse_multiplicative(Parser *p) {
     n->as.binary_expr.right = right;
     left = n;
   }
+  p->ast_depth -= chain_added;
   return left;
 }
 
 static ASTNode *parse_additive(Parser *p) {
   ASTNode *left = parse_multiplicative(p);
-  while (check(p, ENLNG_TOKEN_ADD) || check(p, ENLNG_TOKEN_SUB)) {
+  int chain_added = 0;
+  while (!p->has_error &&
+         (check(p, ENLNG_TOKEN_ADD) || check(p, ENLNG_TOKEN_SUB))) {
+    if (p->ast_depth >= ENLNG_MAX_AST_DEPTH) {
+      set_error(p, "Expression has too many chained operations", peek(p, 0)->line);
+      break;
+    }
+    p->ast_depth++;
+    chain_added++;
     Token *op = advance(p);
     ASTNode *right = parse_multiplicative(p);
     ASTNode *n = ast_new(AST_EXPR_BINARY, op->line);
@@ -1779,15 +1860,24 @@ static ASTNode *parse_additive(Parser *p) {
     n->as.binary_expr.right = right;
     left = n;
   }
+  p->ast_depth -= chain_added;
   return left;
 }
 
 static ASTNode *parse_comparison(Parser *p) {
   ASTNode *left = parse_additive(p);
-  while (check(p, ENLNG_TOKEN_EQ) || check(p, ENLNG_TOKEN_NEQ) ||
-         check(p, ENLNG_TOKEN_GT) || check(p, ENLNG_TOKEN_LT) ||
-         check(p, ENLNG_TOKEN_GTE) || check(p, ENLNG_TOKEN_LTE) ||
-         (check(p, ENLNG_TOKEN_IDENTIFIER) && strcmp(peek(p, 0)->text, "contains") == 0)) {
+  int chain_added = 0;
+  while (!p->has_error &&
+         (check(p, ENLNG_TOKEN_EQ) || check(p, ENLNG_TOKEN_NEQ) ||
+          check(p, ENLNG_TOKEN_GT) || check(p, ENLNG_TOKEN_LT) ||
+          check(p, ENLNG_TOKEN_GTE) || check(p, ENLNG_TOKEN_LTE) ||
+          (check(p, ENLNG_TOKEN_IDENTIFIER) && strcmp(peek(p, 0)->text, "contains") == 0))) {
+    if (p->ast_depth >= ENLNG_MAX_AST_DEPTH) {
+      set_error(p, "Expression has too many chained operations", peek(p, 0)->line);
+      break;
+    }
+    p->ast_depth++;
+    chain_added++;
     if (check(p, ENLNG_TOKEN_IDENTIFIER) && strcmp(peek(p, 0)->text, "contains") == 0) {
       Token *op = advance(p);
       ASTNode *right = parse_additive(p);
@@ -1862,12 +1952,20 @@ static ASTNode *parse_comparison(Parser *p) {
     n->as.binary_expr.right = right;
     left = n;
   }
+  p->ast_depth -= chain_added;
   return left;
 }
 
 static ASTNode *parse_logical_and(Parser *p) {
   ASTNode *left = parse_comparison(p);
-  while (check(p, ENLNG_TOKEN_AND)) {
+  int chain_added = 0;
+  while (!p->has_error && check(p, ENLNG_TOKEN_AND)) {
+    if (p->ast_depth >= ENLNG_MAX_AST_DEPTH) {
+      set_error(p, "Expression has too many chained operations", peek(p, 0)->line);
+      break;
+    }
+    p->ast_depth++;
+    chain_added++;
     Token *op = advance(p);
     ASTNode *right = parse_comparison(p);
     ASTNode *n = ast_new(AST_EXPR_BINARY, op->line);
@@ -1876,12 +1974,20 @@ static ASTNode *parse_logical_and(Parser *p) {
     n->as.binary_expr.right = right;
     left = n;
   }
+  p->ast_depth -= chain_added;
   return left;
 }
 
 static ASTNode *parse_or_expr(Parser *p) {
   ASTNode *left = parse_logical_and(p);
-  while (check(p, ENLNG_TOKEN_OR)) {
+  int chain_added = 0;
+  while (!p->has_error && check(p, ENLNG_TOKEN_OR)) {
+    if (p->ast_depth >= ENLNG_MAX_AST_DEPTH) {
+      set_error(p, "Expression has too many chained operations", peek(p, 0)->line);
+      break;
+    }
+    p->ast_depth++;
+    chain_added++;
     Token *op = advance(p);
     ASTNode *right = parse_logical_and(p);
     ASTNode *n = ast_new(AST_EXPR_BINARY, op->line);
@@ -1890,6 +1996,7 @@ static ASTNode *parse_or_expr(Parser *p) {
     n->as.binary_expr.right = right;
     left = n;
   }
+  p->ast_depth -= chain_added;
   return left;
 }
 
@@ -1908,9 +2015,19 @@ static ASTNode *parse_list_source(Parser *p, const char *var, int line) {
 }
 
 static ASTNode *parse_expression(Parser *p) {
+  if (p->has_error)
+    return ast_new(AST_EXPR_LITERAL_NULL, peek(p, 0)->line);
+  if (p->c_depth >= ENLNG_MAX_PARSE_C_DEPTH ||
+      p->ast_depth >= ENLNG_MAX_AST_DEPTH) {
+    set_error(p, "Expression is nested too deeply", peek(p, 0)->line);
+    return ast_new(AST_EXPR_LITERAL_NULL, peek(p, 0)->line);
+  }
+  p->c_depth++;
+  p->ast_depth++;
   ASTNode *left = parse_or_expr(p);
   /* n times 2 for every n in numbers [where n > 0] */
-  if (check(p, ENLNG_TOKEN_FOR) && peek(p, 1)->type == ENLNG_TOKEN_EACH &&
+  if (!p->has_error && check(p, ENLNG_TOKEN_FOR) &&
+      peek(p, 1)->type == ENLNG_TOKEN_EACH &&
       peek(p, 2)->type == ENLNG_TOKEN_IDENTIFIER &&
       peek(p, 3)->type == ENLNG_TOKEN_IN) {
     int line = advance(p)->line;
@@ -1920,7 +2037,8 @@ static ASTNode *parse_expression(Parser *p) {
     left = call2("_map_each", src, lambda1(var, left, line), line);
   }
   /* "adult" if age >= 18 otherwise "child" */
-  if (check(p, ENLNG_TOKEN_WHEN) && has_token_on_line(p, ENLNG_TOKEN_OTHERWISE)) {
+  if (!p->has_error && check(p, ENLNG_TOKEN_WHEN) &&
+      has_token_on_line(p, ENLNG_TOKEN_OTHERWISE)) {
     int line = advance(p)->line;
     ASTNode *n = ast_new(AST_EXPR_TERNARY, line);
     n->as.ternary.cond = parse_or_expr(p);
@@ -1931,6 +2049,8 @@ static ASTNode *parse_expression(Parser *p) {
     n->as.ternary.no = parse_expression(p);
     left = n;
   }
+  p->ast_depth--;
+  p->c_depth--;
   return left;
 }
 
@@ -2016,7 +2136,8 @@ static void parse_block_inner(Parser *p, ASTNode ***out_stmts, int *out_count) {
   match(p, ENLNG_TOKEN_INDENT);
   skip_newlines(p);
 
-  while (!check(p, ENLNG_TOKEN_DEDENT) && !check(p, ENLNG_TOKEN_EOF)) {
+  while (!p->has_error && !check(p, ENLNG_TOKEN_DEDENT) &&
+         !check(p, ENLNG_TOKEN_EOF)) {
     skip_newlines(p);
     if (check(p, ENLNG_TOKEN_DEDENT) || check(p, ENLNG_TOKEN_EOF))
       break;
@@ -2039,6 +2160,18 @@ static void parse_block_inner(Parser *p, ASTNode ***out_stmts, int *out_count) {
 }
 
 static void parse_block(Parser *p, ASTNode ***out_stmts, int *out_count) {
+  if (p->has_error) {
+    *out_stmts = NULL;
+    *out_count = 0;
+    return;
+  }
+  if (g_block_depth >= ENLNG_MAX_BLOCK_DEPTH) {
+    set_error(p, "Blocks are nested too deeply (max depth 120)",
+              peek(p, 0)->line);
+    *out_stmts = NULL;
+    *out_count = 0;
+    return;
+  }
   g_block_depth++;
   parse_block_inner(p, out_stmts, out_count);
   g_block_depth--;
@@ -2093,7 +2226,7 @@ static void oop_parse_args(Parser *p, ASTNode ***out, int *count) {
         args = (ASTNode **)realloc(args, sizeof(ASTNode *) * cap);
       }
       args[n++] = parse_additive(p);
-    } while (match(p, ENLNG_TOKEN_COMMA));
+    } while (!p->has_error && match(p, ENLNG_TOKEN_COMMA));
   }
   *out = args;
   *count = n;
@@ -2214,7 +2347,7 @@ static ASTNode *parse_oop_new(Parser *p) {
 
   if (match(p, ENLNG_TOKEN_WITH)) {
     bool more = true;
-    while (more) {
+    while (more && !p->has_error) {
       Token *ft = peek(p, 0);
       if (!match(p, ENLNG_TOKEN_IDENTIFIER)) {
         set_error(p, "Expected a field name after 'with'", line);
@@ -2634,7 +2767,7 @@ static ASTNode *parse_choose_by_value(Parser *p) {
     do {
       ASTNode *eq = binary_node(ENLNG_TOKEN_EQ, var_node(tmp, ct->line), parse_additive(p), ct->line);
       cond = cond ? binary_node(ENLNG_TOKEN_OR, cond, eq, ct->line) : eq;
-    } while (match(p, ENLNG_TOKEN_OR) || match(p, ENLNG_TOKEN_COMMA));
+    } while (!p->has_error && (match(p, ENLNG_TOKEN_OR) || match(p, ENLNG_TOKEN_COMMA)));
     ASTNode *w = ast_new(AST_WHEN, ct->line);
     w->as.when_stmt.condition = cond;
     parse_block(p, &w->as.when_stmt.then_body, &w->as.when_stmt.then_count);
@@ -2962,7 +3095,7 @@ static ASTNode *parse_ffi_function(Parser *p, char *name, ParamList *pl,
   return n;
 }
 
-static ASTNode *parse_statement(Parser *p) {
+static ASTNode *parse_statement_inner(Parser *p) {
   skip_newlines(p);
   Token *t = peek(p, 0);
 
@@ -3139,6 +3272,8 @@ static ASTNode *parse_statement(Parser *p) {
     ASTNode **body = NULL;
     int count = 0;
     parse_block(p, &body, &count);
+    if (p->has_error)
+      return n;
     body = (ASTNode **)realloc(body, sizeof(ASTNode *) * (size_t)(count + 1));
     body[count++] = expr_stmt_node(
         call3("test_result", str_node(name, t->line), bool_node(true, t->line),
@@ -3416,9 +3551,11 @@ static ASTNode *parse_statement(Parser *p) {
     if (match(p, ENLNG_TOKEN_OTHERWISE)) {
       if (check(p, ENLNG_TOKEN_WHEN)) {
         ASTNode *nested_when = parse_statement(p);
-        n->as.when_stmt.else_body = (ASTNode **)malloc(sizeof(ASTNode *));
-        n->as.when_stmt.else_body[0] = nested_when;
-        n->as.when_stmt.else_count = 1;
+        if (nested_when) {
+          n->as.when_stmt.else_body = (ASTNode **)malloc(sizeof(ASTNode *));
+          n->as.when_stmt.else_body[0] = nested_when;
+          n->as.when_stmt.else_count = 1;
+        }
       } else {
         parse_block(p, &n->as.when_stmt.else_body, &n->as.when_stmt.else_count);
       }
@@ -3728,7 +3865,7 @@ static ASTNode *parse_statement(Parser *p) {
           elems = (ASTNode **)realloc(elems, sizeof(ASTNode *) * cap);
         }
         elems[count++] = parse_expression(p);
-      } while (match(p, ENLNG_TOKEN_COMMA));
+      } while (!p->has_error && match(p, ENLNG_TOKEN_COMMA));
       list_node->as.list_literal.elements = elems;
       list_node->as.list_literal.count = count;
       indices_expr = list_node;
@@ -3748,8 +3885,8 @@ static ASTNode *parse_statement(Parser *p) {
     int count = 0;
     ASTNode **items = (ASTNode **)malloc(sizeof(ASTNode *) * cap);
 
-    while (!check(p, ENLNG_TOKEN_NEWLINE) && !check(p, ENLNG_TOKEN_DEDENT) &&
-           !check(p, ENLNG_TOKEN_EOF)) {
+    while (!p->has_error && !check(p, ENLNG_TOKEN_NEWLINE) &&
+           !check(p, ENLNG_TOKEN_DEDENT) && !check(p, ENLNG_TOKEN_EOF)) {
       if (count >= cap) {
         cap *= 2;
         items = (ASTNode **)realloc(items, sizeof(ASTNode *) * cap);
@@ -4051,6 +4188,19 @@ static ASTNode *parse_statement(Parser *p) {
   ASTNode *n = ast_new(AST_EXPR_STMT, t->line);
   n->as.expr_stmt.expr = expr;
   return n;
+}
+
+static ASTNode *parse_statement(Parser *p) {
+  if (p->has_error)
+    return NULL;
+  if (p->stmt_depth >= ENLNG_MAX_STMT_DEPTH) {
+    set_error(p, "Statements are nested too deeply", peek(p, 0)->line);
+    return NULL;
+  }
+  p->stmt_depth++;
+  ASTNode *res = parse_statement_inner(p);
+  p->stmt_depth--;
+  return res;
 }
 
 /* ---------------------------------------------------------------------
@@ -5026,9 +5176,15 @@ static void check_kinds(Parser *p, ASTNode *prog) {
 }
 
 ASTNode *parser_parse_program(Parser *p) {
+  if (g_parse_depth >= ENLNG_MAX_IMPORT_DEPTH) {
+    set_error(p, "Too many nested 'use' imports (possible circular import)", 1);
+    return NULL;
+  }
   bool outer = (g_parse_depth == 0);
-  if (outer)
+  if (outer) {
     oop_reset();
+    g_block_depth = 0;
+  }
   g_parse_depth++;
   ASTNode *prog = parser_parse_program_inner(p);
   g_parse_depth--;

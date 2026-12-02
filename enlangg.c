@@ -47,8 +47,8 @@
 
 void print_help() {
     printf("=====================================================================\n");
-    printf("  Enlangg Sovereign Toolchain CLI v%s\n", VERSION);
-    printf("  Pure C Zero-Python 7-in-1 Sovereign Ecosystem\n");
+    printf("  Enlangg Toolchain CLI v%s\n", VERSION);
+    printf("  Native C99 Compiler, Register VM & 7-Tool Suite\n");
     printf("=====================================================================\n\n");
     printf("Unified CLI Commands:\n");
     printf("  enlangg run <file.ext>                      Run any file (.enlng, .enlngdb, .enlngs, .enlngf, .enlngd, .enlngm)\n");
@@ -69,19 +69,19 @@ void print_help() {
     printf("  enlangg m build <app.enlngm> --target apk   Build mobile production package (HAL ARM64)\n");
     printf("  enlangg build <app.enlngm> --target apk     Direct shortcut to mobile production compiler\n\n");
     printf("Developer Experience & Tooling (Pure C):\n");
-    printf("  enlangg fmt <file> [-w|--write] [-c|--check] Format Enlang files with Sovereign C Formatter\n");
+    printf("  enlangg fmt <file> [-w|--write] [-c|--check] Format Enlang files with C Formatter\n");
     printf("  enlangg pkg init [name]                     Initialize a new enlang.json project manifest\n");
     printf("  enlangg pkg add <package>                   Add stdlib dependency & link modules\n");
     printf("  enlangg pkg install                         Install dependencies declared in enlang.json\n");
     printf("  enlangg pkg list                            List declared dependencies in enlang.json\n\n");
     printf("Dedicated Standalone Executables in PATH:\n");
     printf("  enlangg   Universal master toolchain dispatcher\n");
-    printf("  enlng     Core general-purpose computing with arena memory (.exe)\n");
+    printf("  enlng     Core general-purpose language (Native C99 Compiler & Register VM)\n");
     printf("  enlngdb   Pure C conversational zero-SQL database engine (.edb format)\n");
-    printf("  enlngs    Pure C sovereign in-memory script VM & interpreter\n");
-    printf("  enlngf    Pure C sovereign desktop window GUI & WinSock2 web studio\n");
-    printf("  enlngd    Pure C sovereign design tokens & style resolver\n");
-    printf("  enlngm    Pure C sovereign desktop preview window (390x844)\n\n");
+    printf("  enlngs    Pure C in-memory script VM & interpreter\n");
+    printf("  enlngf    Pure C desktop window GUI & WinSock2 web studio\n");
+    printf("  enlngd    Pure C design tokens & style resolver\n");
+    printf("  enlngm    Pure C desktop preview window (390x844)\n\n");
     printf("Documentation & Live Playground: https://enlangg.vercel.app\n");
 }
 
@@ -927,8 +927,8 @@ int main(int argc, char* argv[]) {
         printf("==============================================================\n");
         printf(" >> Source: %s\n", in_file);
         printf(" >> Target Binary: %s\n", out_file);
-        printf(" >> Memory Architecture: Sovereign Scoped Bump Arena (enlng_mem.h)\n");
-        printf(" >> Automatic Memory Reclamation: ENABLED (0 leaks, 1-cycle reset)\n");
+        printf(" >> Memory Architecture: Scoped Bump Arena (enlng/c/enlng_mem.h)\n");
+        printf(" >> Scope Reclamation: Watermark reset on loop and function exit\n");
         printf(" >> Generating ISO C99 source representation...\n");
 
         if (enlng_compile_file_to_exe(in_file, out_file)) {

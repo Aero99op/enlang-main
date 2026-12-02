@@ -55,8 +55,8 @@ static void get_temp_directory(char* buf, size_t buf_size) {
 }
 
 static void print_banner(void) {
-    printf("Enlang Sovereign Programming Language Compiler v%s\n", ENLNG_VERSION);
-    printf("Bare-Metal Native C99 Execution Engine (Zero Python, Zero Node.js)\n\n");
+    printf("Enlang Programming Language Compiler v%s\n", ENLNG_VERSION);
+    printf("Native C99 Compiler & Register VM\n\n");
 }
 
 static void print_help(void) {
@@ -428,7 +428,7 @@ static void print_human_error_c(const char* filepath, const char* source, int ta
         fprintf(stderr, "  * Give the function a value of the kind it checks for.\n");
         fprintf(stderr, "  * Text that holds a number can be changed with to_number(...).\n");
     } else if (strstr(raw_msg, "type enlng") != NULL) {
-        fprintf(stderr, "Why:  Sovereign native Enlang compilation units must declare domain type on line 1.\n\n");
+        fprintf(stderr, "Why:  Enlang compilation units must declare domain type on line 1.\n\n");
         fprintf(stderr, "Suggestions:\n");
         fprintf(stderr, "  * Add 'type enlng' at the very top of your file.\n");
     } else {

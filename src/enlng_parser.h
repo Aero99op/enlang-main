@@ -16,6 +16,10 @@ typedef struct {
     int token_count;
     int cursor;
 
+    int c_depth;
+    int ast_depth;
+    int stmt_depth;
+
     bool has_error;
     char error_msg[512];
     int error_line;
