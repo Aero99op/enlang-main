@@ -1,0 +1,10 @@
+type enlng
+
+# Benchmark 4: Tight integer arithmetic loop (2,000,000 iterations)
+remember s as 42
+remember acc as 0
+for i from 1 to 2000000:
+    s = (s times 1664525 plus 1013904223) mod 2147483647
+    acc = (acc plus s) mod 1000000007
+
+show f"state={s} acc={acc}"

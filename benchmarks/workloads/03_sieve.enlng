@@ -1,0 +1,31 @@
+type enlng
+
+# Benchmark 3: Prime Sieve of Eratosthenes up to 100,000
+function sieve_primes with limit:
+    remember flags as []
+    for i from 0 to limit:
+        append(flags, true)
+    flags[0] = false
+    flags[1] = false
+
+    remember p as 2
+    while p times p <= limit:
+        when flags[p]:
+            remember mult as p times p
+            while mult <= limit:
+                flags[mult] = false
+                mult increases by p
+        p increases by 1
+
+    remember count as 0
+    remember total as 0
+    remember last_p as 0
+    for i from 2 to limit:
+        when flags[i]:
+            count increases by 1
+            total increases by i
+            last_p = i
+    give [count, total, last_p]
+
+remember res as sieve_primes(100000)
+show f"count={res[0]} sum={res[1]} last={res[2]}"

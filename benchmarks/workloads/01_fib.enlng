@@ -1,0 +1,9 @@
+type enlng
+
+# Benchmark 1: Recursive Fibonacci — fib(30)
+function fib with n:
+    when n <= 1:
+        give n
+    give fib(n minus 1) plus fib(n minus 2)
+
+show fib(30)

@@ -1,0 +1,41 @@
+type enlng
+
+# Benchmark 2: 8-Queens solver (92 solutions per solve, 25 iterations)
+function solve_nqueens with n:
+    remember cols as []
+    remember diag1 as []
+    remember diag2 as []
+    for i from 0 to n minus 1:
+        append(cols, false)
+    for i from 0 to 2 times n:
+        append(diag1, false)
+        append(diag2, false)
+    remember total as [0]
+
+    function backtrack with row:
+        when row is n:
+            total[0] = total[0] plus 1
+            give 0
+        for col from 0 to n minus 1:
+            remember d1 as row minus col plus n
+            remember d2 as row plus col
+            when not cols[col] and not diag1[d1] and not diag2[d2]:
+                cols[col] = true
+                diag1[d1] = true
+                diag2[d2] = true
+                backtrack(row plus 1)
+                cols[col] = false
+                diag1[d1] = false
+                diag2[d2] = false
+        give 0
+
+    backtrack(0)
+    give total[0]
+
+remember last_sols as 0
+remember checksum as 0
+for rep from 1 to 25:
+    last_sols = solve_nqueens(8)
+    checksum increases by last_sols
+
+show f"solutions={last_sols} runs=25 checksum={checksum}"

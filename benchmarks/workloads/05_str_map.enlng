@@ -1,0 +1,17 @@
+type enlng
+
+# Benchmark 5: String + map allocation stress (30,000 ops)
+remember table as {}
+remember checksum as 0
+remember hits as 0
+for i from 0 to 29999:
+    remember slot as i mod 4096
+    remember key as "k_" + to_text(slot)
+    remember val as "v_" + to_text(i) + "_" + to_text((i times 7) mod 997)
+    when has_key(table, key):
+        hits increases by 1
+        checksum = (checksum plus len(table[key])) mod 1000000007
+    table[key] = val
+    checksum = (checksum plus len(val)) mod 1000000007
+
+show f"entries={len(table)} hits={hits} checksum={checksum}"
