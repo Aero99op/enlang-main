@@ -1347,7 +1347,7 @@ CHAPTERS_DATA = [
  './stdlib/ or current directory',
  'Project isolation',
  '2. Core System stdlib',
- 'd:/enlangg/enlang-core/stdlib/',
+ './lib_*.enlng / ~/.enlangg/lib/',
  'Verified system signatures',
  '3. Global Cache',
  '~/.gemini/antigravity-ide/enlng/',

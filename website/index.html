@@ -145,7 +145,7 @@
               </div>
             </div>
             <div style="margin-top: 8px; font-size: 0.76rem; color: var(--text-muted); text-align: center;">
-              Looking for terminal toolchain? <a href="enlangg-setup.exe" download="enlangg-setup.exe" style="color: var(--accent-emerald); text-decoration: underline;">Download CLI Suite</a> Â· <a href="https://enlangg.vercel.app/enlangg-studio-setup.exe" target="_blank" rel="noopener" style="color: var(--accent-emerald); text-decoration: underline;">GitHub Mirror</a> Â· <a href="install.html" style="color: var(--accent-emerald); text-decoration: underline;">All Platforms</a>
+              Looking for terminal toolchain? <a href="enlangg-setup.exe" download="enlangg-setup.exe" style="color: var(--accent-emerald); text-decoration: underline;">Download CLI Suite</a> Â· <a href="https://github.com/Aero99op/enlang-main/releases" target="_blank" rel="noopener" style="color: var(--accent-emerald); text-decoration: underline;">GitHub Mirror</a> Â· <a href="install.html" style="color: var(--accent-emerald); text-decoration: underline;">All Platforms</a>
             </div>
           </div>
 
@@ -211,7 +211,7 @@
           <div class="stat-divider"></div>
           <div class="stat-pill">
             <span class="stat-num">6</span>
-            <span class="stat-label">Sovereign Domains</span>
+            <span class="stat-label">Isolated Domains</span>
           </div>
         </div>
       </div>
@@ -279,7 +279,7 @@
               </div>
               <div class="editor-body-wrap">
                 <div class="editor-line-numbers" id="editorLineNumbers"></div>
-                <textarea id="codeEditor" spellcheck="false" placeholder="Write sovereign enlng or enlngdb code here..."></textarea>
+                <textarea id="codeEditor" spellcheck="false" placeholder="Write enlng or enlngdb code here..."></textarea>
               </div>
             </div>
 
@@ -326,7 +326,7 @@
         <div class="section-heading">
           <div class="section-kicker">Grammar Security</div>
           <h2 class="section-title">Strict Domain Isolation</h2>
-          <p class="section-desc">Six sovereign domains with zero cross-grammar pollution. Each file extension enforces compile-time boundary invariants.</p>
+          <p class="section-desc">Six isolated domains with zero cross-grammar pollution. Each file extension enforces its own grammar.</p>
         </div>
 
         <div class="domains-tabs-wrap">
@@ -366,7 +366,7 @@
           <div class="domain-content-card">
             <div class="domain-details">
               <div class="domain-tag-wrap">
-                <span class="domain-tier-tag" id="domainTierTag">Tier 1 Â· Sovereign Architecture</span>
+                <span class="domain-tier-tag" id="domainTierTag">Tier 1 Â· Core Architecture</span>
               </div>
               <h3 id="domainTitle" class="domain-title">Core Backend (.enlng)</h3>
               <p id="domainDesc" class="domain-desc">General-purpose algorithms, collections, math, OOP, exceptions, and native standard I/O.</p>
@@ -595,15 +595,15 @@ otherwise:
                   <span class="page-ch" id="pageCh">CHAPTER 1</span>
                   <span class="page-num" id="pageNum">pp. 1-28 / 202</span>
                 </div>
-                <h4 class="page-title" id="pageTitle">The Sovereign Philosophy</h4>
+                <h4 class="page-title" id="pageTitle">Plain-English Grammar</h4>
                 <div class="page-highlight-badge" id="pageHighlightBadge">Core Architectural Point</div>
                 <p class="page-excerpt" id="pageExcerpt">
                   Natural English syntax eliminates arbitrary symbol friction, running through a built-in interpreter or translating to C.
                 </p>
                 <div class="page-code-snippet" id="pageCodeSnippet">
                   <span class="code-kw">type</span> <span class="code-val">enlng</span><br>
-                  <span class="code-kw">create</span> <span class="code-id">greeting</span> <span class="code-kw">of</span> <span class="code-val">"Hello Sovereign World"</span><br>
-                  <span class="code-kw">display</span> <span class="code-id">greeting</span>
+                  <span class="code-kw">remember</span> <span class="code-id">greeting</span> <span class="code-kw">as</span> <span class="code-val">"Hello, World!"</span><br>
+                  <span class="code-kw">show</span> <span class="code-id">greeting</span>
                 </div>
                 <div class="page-seal">
                   <span class="seal-text" id="pageSeal">Universal Syntax Specification</span>
@@ -636,7 +636,7 @@ otherwise:
                   <div class="inside-ornament">
                     <div class="inside-emblem-seal">âœ¦</div>
                     <h5 class="inside-edition-title" id="insideEditionTitle">ENLANGG FOUNDATION</h5>
-                    <p class="inside-edition-subtitle" id="insideEditionSubtitle">Sovereign Computing Architecture</p>
+                    <p class="inside-edition-subtitle" id="insideEditionSubtitle">Plain-English Computing Architecture</p>
                     <div class="inside-divider-line"></div>
                     <div class="inside-spec-tag" id="insideSpecTag">SPEC-2026-NATIVE</div>
                   </div>
@@ -778,25 +778,25 @@ otherwise:
           <div class="cli-card">
             <div class="cli-card-header">
               <div class="cli-card-tag cli-tag-db">ENLNGDB CLI</div>
-              <button type="button" class="copy-code-btn terminal-btn" data-copy="enlngdb run database.enlngdb">Copy</button>
+              <button type="button" class="copy-code-btn terminal-btn" data-copy="enlngdb database.enlngdb">Copy</button>
             </div>
             <h4 class="cli-card-title">Execute EnlngDB Script (.enlngdb)</h4>
             <p class="cli-card-desc">Runs database statements written in English and saves the data to a file.</p>
             <div class="cli-code-block">
-              <code>enlngdb run database.enlngdb</code>
+              <code>enlngdb database.enlngdb</code>
             </div>
           </div>
 
-          <!-- Card 4: EnlngDB Interactive REPL -->
+          <!-- Card 4: EnlngDB Inline Query -->
           <div class="cli-card">
             <div class="cli-card-header">
-              <div class="cli-card-tag cli-tag-db">DATABASE REPL</div>
-              <button type="button" class="copy-code-btn terminal-btn" data-copy="enlngdb">Copy</button>
+              <div class="cli-card-tag cli-tag-db">DATABASE CLI</div>
+              <button type="button" class="copy-code-btn terminal-btn" data-copy='enlngdb -e "use database shop; show tables"'>Copy</button>
             </div>
-            <h4 class="cli-card-title">Launch Interactive Zero-SQL Console</h4>
-            <p class="cli-card-desc">Interactive conversational terminal prompt for live table creation, inspection, and updates.</p>
+            <h4 class="cli-card-title">Run Inline EnlngDB Statements</h4>
+            <p class="cli-card-desc">Run one or more English database statements directly from the command line.</p>
             <div class="cli-code-block">
-              <code>enlngdb</code>
+              <code>enlngdb -e "use database shop; show tables"</code>
             </div>
           </div>
 
@@ -817,12 +817,12 @@ otherwise:
           <div class="cli-card">
             <div class="cli-card-header">
               <div class="cli-card-tag cli-tag-c">PURE C BUILD</div>
-              <button type="button" class="copy-code-btn terminal-btn" data-copy="gcc -O3 enlngdb.c enlngdb_parser.c -o enlngdb.exe">Copy</button>
+              <button type="button" class="copy-code-btn terminal-btn" data-copy="gcc -O3 -Ienlngdb/c -Isrc enlngdb/c/main.c enlngdb/c/enlngdb.c enlngdb/c/enlngdb_parser.c -o enlngdb.exe">Copy</button>
             </div>
             <h4 class="cli-card-title">Build the Database Engine from Source</h4>
             <p class="cli-card-desc">Build the database engine from source with gcc. The released enlngdb.exe is about 106 KB.</p>
             <div class="cli-code-block">
-              <code>gcc -O3 enlngdb.c enlngdb_parser.c -o enlngdb.exe</code>
+              <code>gcc -O3 -Ienlngdb/c -Isrc enlngdb/c/main.c enlngdb/c/enlngdb.c enlngdb/c/enlngdb_parser.c -o enlngdb.exe</code>
             </div>
           </div>
         </div>
@@ -936,7 +936,7 @@ otherwise:
           <h4 class="footer-col-title">Organization</h4>
           <ul class="footer-links-list">
             <li><a href="https://github.com/Aero99op/enlang-main" target="_blank" rel="noopener">GitHub Repository (enlang-main)</a></li>
-            <li><a href="community.html">Sovereign Roadmap</a></li>
+            <li><a href="community.html">Project Roadmap</a></li>
             <li><a href="community.html#contribute">Contributing Guidelines</a></li>
             <li><a href="about.html">Foundation Charter</a></li>
             <li><a href="brand.html">Brand & Logo Kit</a></li>

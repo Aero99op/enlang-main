@@ -10,7 +10,6 @@ Drop your NotebookLM generated `.mp4` video files here to power the video player
 5. `05_loops_iteration.mp4` - Topic 05: Loops: While, Until & Bounded Iteration
 6. `06_procedures.mp4` - Topic 06: Procedures, Scopes & Return Values
 7. `07_data_structures.mp4` - Topic 07: Structured Data: Lists & Hash Maps
-8. `08_python_god_call.mp4` - Topic 08: Python God Call & C-ABI Foreign Interop
 
 ### Alternatively:
 If you prefer YouTube, Vimeo, Google Drive, or Loom video embeds, simply replace the `<video>` element with an `<iframe>` inside `learn.html`.

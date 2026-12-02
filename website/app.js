@@ -23,7 +23,7 @@ const INSTALL_COMMANDS = {
   check: 'enlangg --version',
   run: 'enlangg run hello.enlng',
   source: 'git clone https://github.com/Aero99op/enlang-main.git && cd enlang-main && make && sudo make install',
-  enlngdb: 'enlngdb run my_store.enlngdb --interactive'
+  enlngdb: 'enlngdb my_store.enlngdb'
 };
 
 function initInstallerTabs() {
@@ -2865,7 +2865,7 @@ function escapeHtml(str) {
 // --- 3. Domain Showcase Tabs ---
 const DOMAINS_DATA = {
   enlng: {
-    tier: 'Tier 1 · Sovereign Architecture',
+    tier: 'Tier 1 · Core Architecture',
     title: 'Core Backend (.enlng)',
     filename: 'core_algorithm.enlng',
     desc: 'General-purpose programs: variables, lists, maps, loops, functions, math and file I/O, written as English sentences.',
@@ -2887,7 +2887,7 @@ repeat while i < (count of word):
 when word is reversed:
     show "The word '" word "' is a palindrome!"
 otherwise:
-    show "The word '" word "' is not a palindrome`
+    show "The word '" word "' is not a palindrome"`
   },
   enlngf: {
     tier: 'Tier 2 · Client Representation',
@@ -2971,7 +2971,7 @@ screen Dashboard:
         navigate back or prompt exit confirmation`
   },
   enlngdb: {
-    tier: 'Tier 6 · Sovereign Data',
+    tier: 'Tier 6 · Database Engine',
     title: 'Pure C Native Database (.enlngdb)',
     filename: 'schema_registry.enlngdb',
     desc: 'A database engine written in C, with statements written in English. No SQL and no separate database server.',
@@ -2991,7 +2991,7 @@ insert into scholars with id 2, name "meera", cgpa 9.4, status "honors";
 
 # Natural In-Table Mutation (0.03 ms in Pure C)
 in scholars change cgpa to 9.8 where name is "aryan";
-in scholars update status to "dean_list" where cgpa is greater than 9.0;
+in scholars update status to "dean_list" where cgpa is greater than 9.5;
 
 find all records from scholars;`
   }
@@ -3048,7 +3048,7 @@ const BOOK_VOLUMES = {
     ],
     backIsbn: 'SPEC-ENLNG-2026',
     insideTitle: 'ENLANGG FOUNDATION',
-    insideSubtitle: 'Sovereign Computing Architecture',
+    insideSubtitle: 'Plain-English Computing Architecture',
     insideSpec: 'SPEC-2026',
     infoKicker: 'Canonical Volume · 1st Edition',
     infoHeading: 'The Definitive Language Manual: Enlangg Architecture',
@@ -3066,9 +3066,9 @@ const BOOK_VOLUMES = {
         chapter: 'CHAPTER 1',
         pages: 'pp. 1-28 / 202',
         badge: 'Core Architectural Philosophy',
-        title: 'The Sovereign Grammar',
+        title: 'Plain-English Grammar',
         excerpt: 'Natural English syntax removes symbol friction. Programs run through a built-in interpreter or translate to C.',
-        snippet: '<span class="code-kw">type</span> <span class="code-val">enlng</span>\n<span class="code-kw">create</span> <span class="code-id">greeting</span> <span class="code-kw">of</span> <span class="code-val">"Hello Sovereign World"</span>\n<span class="code-kw">display</span> <span class="code-id">greeting</span>',
+        snippet: '<span class="code-kw">type</span> <span class="code-val">enlng</span>\n<span class="code-kw">remember</span> <span class="code-id">greeting</span> <span class="code-kw">as</span> <span class="code-val">"Hello, World!"</span>\n<span class="code-kw">show</span> <span class="code-id">greeting</span>',
         seal: 'Universal Syntax Specification'
       },
       {
@@ -3077,7 +3077,7 @@ const BOOK_VOLUMES = {
         badge: 'Native Arithmetic Engine',
         title: 'Inferred Types & Natural Math',
         excerpt: 'Automatic compile-time type inference with zero runtime boxing overhead and spoken English arithmetic operators.',
-        snippet: '<span class="code-kw">create</span> <span class="code-id">price</span> <span class="code-kw">of</span> <span class="code-num">250</span>\n<span class="code-kw">create</span> <span class="code-id">tax</span> <span class="code-kw">of</span> <span class="code-id">price</span> <span class="code-op">multiplied by</span> <span class="code-num">0.18</span>\n<span class="code-kw">display</span> <span class="code-val">"Total: "</span> <span class="code-op">+</span> (<span class="code-id">price</span> <span class="code-op">plus</span> <span class="code-id">tax</span>)',
+        snippet: '<span class="code-kw">type</span> <span class="code-val">enlng</span>\n<span class="code-kw">remember</span> <span class="code-id">price</span> <span class="code-kw">as</span> <span class="code-num">250</span>\n<span class="code-kw">remember</span> <span class="code-id">tax</span> <span class="code-kw">as</span> <span class="code-id">price</span> <span class="code-op">times</span> <span class="code-num">0.18</span>\n<span class="code-kw">show</span> <span class="code-val">"Total:"</span> (<span class="code-id">price</span> <span class="code-op">plus</span> <span class="code-id">tax</span>)',
         seal: 'High-Throughput Math Runtime'
       },
       {
@@ -3086,13 +3086,13 @@ const BOOK_VOLUMES = {
         badge: 'Flow Control & Logic',
         title: 'Natural Branching & Loops',
         excerpt: 'Express complex decision logic and collection sweeps cleanly in human sentence structures without nested bracket noise.',
-        snippet: '<span class="code-kw">while</span> <span class="code-id">count</span> <span class="code-op">is less than</span> <span class="code-id">target</span>:\n  <span class="code-kw">set</span> <span class="code-id">count</span> <span class="code-kw">to</span> <span class="code-id">count</span> <span class="code-op">plus</span> <span class="code-num">1</span>\n  <span class="code-kw">display</span> <span class="code-val">"Step "</span> <span class="code-op">+</span> <span class="code-id">count</span>',
+        snippet: '<span class="code-kw">type</span> <span class="code-val">enlng</span>\n<span class="code-kw">remember</span> <span class="code-id">count</span> <span class="code-kw">as</span> <span class="code-num">0</span>\n<span class="code-kw">repeat while</span> <span class="code-id">count</span> <span class="code-op">is less than</span> <span class="code-num">3</span>:\n  <span class="code-id">count</span> <span class="code-kw">increases by</span> <span class="code-num">1</span>\n  <span class="code-kw">show</span> <span class="code-val">"Step"</span> <span class="code-id">count</span>',
         seal: 'Deterministic Control Flow'
       },
       {
         chapter: 'CHAPTER 4',
         pages: 'pp. 103-146 / 202',
-        badge: '6 Sovereign Domains',
+        badge: '6 Isolated Domains',
         title: 'Cross-Domain Tier Isolation',
         excerpt: 'Compile-time isolation guarantees across .enlng, .enlngf, .enlngs, .enlngd, .enlngm, and .enlngdb tiers.',
         snippet: '<span class="code-kw">type</span> <span class="code-val">enlngs</span>\n<span class="code-kw">create</span> <span class="code-id">route</span> <span class="code-kw">of</span> <span class="code-val">"/api/v1/health"</span>\n<span class="code-kw">respond with json</span> {<span class="code-val">"status"</span>: <span class="code-val">"healthy"</span>}',
@@ -3104,7 +3104,7 @@ const BOOK_VOLUMES = {
         badge: 'Memory & Runtime',
         title: 'Deterministic Memory Model',
         excerpt: 'How values, lists and maps are held in memory, and how the interpreter and the C backend share one runtime.',
-        snippet: '<span class="code-kw">type</span> <span class="code-val">enlng</span>\n<span class="code-kw">function</span> <span class="code-id">process_buffer</span> <span class="code-kw">with</span> <span class="code-id">buf</span>:\n  <span class="code-kw">display</span> <span class="code-val">"Active registers: "</span> <span class="code-op">+</span> <span class="code-kw">length of</span> <span class="code-id">buf</span>',
+        snippet: '<span class="code-kw">type</span> <span class="code-val">enlng</span>\n<span class="code-kw">function</span> <span class="code-id">process_buffer</span> <span class="code-kw">with</span> <span class="code-id">buf</span>:\n  <span class="code-kw">show</span> <span class="code-val">"Items:"</span> (<span class="code-kw">count of</span> <span class="code-id">buf</span>)\n<span class="code-id">process_buffer</span>([<span class="code-num">10</span>, <span class="code-num">20</span>, <span class="code-num">30</span>])',
         seal: 'One Shared Runtime'
       },
       {
@@ -3112,8 +3112,8 @@ const BOOK_VOLUMES = {
         pages: 'pp. 173-202 / 202',
         badge: 'Standard Universal Library',
         title: 'Full Universal Standard Library',
-        excerpt: 'Complete built-in standard library for advanced data structures, math, cryptography, file I/O, and sockets.',
-        snippet: '<span class="code-kw">type</span> <span class="code-val">enlngdb</span>\n<span class="code-kw">connect to</span> <span class="code-val">"production.db"</span>\n<span class="code-kw">find all</span> <span class="code-id">users</span> <span class="code-kw">where</span> <span class="code-id">active</span> <span class="code-op">is</span> <span class="code-val">true</span>',
+        excerpt: 'Built-in primitives and standard library modules for collections, math, strings, file I/O, and networking.',
+        snippet: '<span class="code-kw">type</span> <span class="code-val">enlng</span>\n<span class="code-kw">remember</span> <span class="code-id">scores</span> <span class="code-kw">as</span> [<span class="code-num">88</span>, <span class="code-num">94</span>, <span class="code-num">79</span>]\n<span class="code-kw">show</span> <span class="code-val">"Total:"</span> (<span class="code-kw">sum of</span> <span class="code-id">scores</span>)\n<span class="code-kw">show</span> <span class="code-val">"Top:"</span> (<span class="code-kw">highest of</span> <span class="code-id">scores</span>)',
         seal: 'Universal Standard Parity'
       }
     ]
@@ -3154,9 +3154,9 @@ const BOOK_VOLUMES = {
         chapter: 'SECTION 1',
         pages: 'Section 1 / 10',
         badge: 'Pure C Storage Engine',
-        title: 'Sovereign Zero-SQL Architecture',
+        title: 'Zero-SQL Embedded Architecture',
         excerpt: 'Embedded pure C99 engine with zero external drivers, zero background daemons, and lookups by value answered from an index the engine builds by itself.',
-        snippet: '<span class="code-kw">type</span> <span class="code-val">enlngdb</span>;\n<span class="code-kw">use</span> <span class="code-id">production</span>;\n<span class="code-kw">show tables</span>;\n<span class="code-kw">count records from</span> <span class="code-id">scholars</span>;',
+        snippet: '<span class="code-kw">type</span> <span class="code-val">enlngdb</span>;\n<span class="code-kw">use</span> <span class="code-id">production</span>;\n<span class="code-kw">create table</span> <span class="code-id">scholars</span> <span class="code-kw">with</span> <span class="code-id">id</span>, <span class="code-id">name</span>;\n<span class="code-kw">insert into</span> <span class="code-id">scholars</span> <span class="code-kw">with</span> <span class="code-id">id</span> <span class="code-num">1</span>, <span class="code-id">name</span> <span class="code-val">"aryan"</span>;\n<span class="code-kw">count records from</span> <span class="code-id">scholars</span>;',
         seal: 'Pure C99 Embedded Engine'
       },
       {
@@ -3192,7 +3192,7 @@ const BOOK_VOLUMES = {
         badge: 'Query Operators',
         title: 'Natural Query Engine & Filters',
         excerpt: 'Express inquiries using natural English operators: is equal to, is greater than, is at least, is less than, like, and count.',
-        snippet: '<span class="code-kw">find all records from</span> <span class="code-id">scholars</span>;\n<span class="code-kw">find records from</span> <span class="code-id">scholars</span> <span class="code-kw">where</span> <span class="code-id">cgpa</span> <span class="code-op">is greater than</span> <span class="code-num">9.0</span>;\n<span class="code-kw">count records from</span> <span class="code-id">scholars</span> <span class="code-kw">where</span> <span class="code-id">status</span> <span class="code-op">is</span> <span class="code-val">"honors"</span>;',
+        snippet: '<span class="code-kw">type</span> <span class="code-val">enlngdb</span>;\n<span class="code-kw">insert into</span> <span class="code-id">scholars</span> <span class="code-kw">with</span> <span class="code-id">id</span> <span class="code-num">1</span>, <span class="code-id">name</span> <span class="code-val">"aryan"</span>, <span class="code-id">cgpa</span> <span class="code-num">9.8</span>, <span class="code-id">status</span> <span class="code-val">"honors"</span>;\n<span class="code-kw">insert into</span> <span class="code-id">scholars</span> <span class="code-kw">with</span> <span class="code-id">id</span> <span class="code-num">2</span>, <span class="code-id">name</span> <span class="code-val">"meera"</span>, <span class="code-id">cgpa</span> <span class="code-num">8.7</span>, <span class="code-id">status</span> <span class="code-val">"active"</span>;\n<span class="code-kw">find records from</span> <span class="code-id">scholars</span> <span class="code-kw">where</span> <span class="code-id">cgpa</span> <span class="code-op">is greater than</span> <span class="code-num">9.0</span>;\n<span class="code-kw">count records from</span> <span class="code-id">scholars</span> <span class="code-kw">where</span> <span class="code-id">status</span> <span class="code-op">is</span> <span class="code-val">"honors"</span>;',
         seal: 'Zero-SQL Predicate Pushdown'
       },
       {
@@ -3201,7 +3201,7 @@ const BOOK_VOLUMES = {
         badge: 'Safe Mutations',
         title: 'Safe Record Updates & Rewrites',
         excerpt: 'Conversational row updates with in-place slot modifications and atomic multi-field mutations.',
-        snippet: '<span class="code-kw">in</span> <span class="code-id">scholars</span> <span class="code-kw">change</span> <span class="code-id">cgpa</span> <span class="code-kw">to</span> <span class="code-num">9.9</span> <span class="code-kw">where</span> <span class="code-id">name</span> <span class="code-op">is</span> <span class="code-val">"aryan"</span>;\n<span class="code-kw">in</span> <span class="code-id">scholars</span> <span class="code-kw">update</span> <span class="code-id">status</span> <span class="code-kw">to</span> <span class="code-val">"dean_list"</span> <span class="code-kw">where</span> <span class="code-id">cgpa</span> <span class="code-op">is at least</span> <span class="code-num">9.5</span>;\n<span class="code-kw">in</span> <span class="code-id">scholars</span> <span class="code-kw">set</span> <span class="code-id">cgpa</span> <span class="code-kw">to</span> <span class="code-num">9.95</span>, <span class="code-id">status</span> <span class="code-kw">to</span> <span class="code-val">"gold_medalist"</span> <span class="code-kw">where</span> <span class="code-id">name</span> <span class="code-op">is</span> <span class="code-val">"aryan"</span>;',
+        snippet: '<span class="code-kw">type</span> <span class="code-val">enlngdb</span>;\n<span class="code-kw">insert into</span> <span class="code-id">scholars</span> <span class="code-kw">with</span> <span class="code-id">id</span> <span class="code-num">1</span>, <span class="code-id">name</span> <span class="code-val">"aryan"</span>, <span class="code-id">cgpa</span> <span class="code-num">9.8</span>, <span class="code-id">status</span> <span class="code-val">"honors"</span>;\n<span class="code-kw">insert into</span> <span class="code-id">scholars</span> <span class="code-kw">with</span> <span class="code-id">id</span> <span class="code-num">2</span>, <span class="code-id">name</span> <span class="code-val">"meera"</span>, <span class="code-id">cgpa</span> <span class="code-num">8.7</span>, <span class="code-id">status</span> <span class="code-val">"active"</span>;\n<span class="code-kw">in</span> <span class="code-id">scholars</span> <span class="code-kw">change</span> <span class="code-id">cgpa</span> <span class="code-kw">to</span> <span class="code-num">9.9</span> <span class="code-kw">where</span> <span class="code-id">name</span> <span class="code-op">is</span> <span class="code-val">"aryan"</span>;\n<span class="code-kw">in</span> <span class="code-id">scholars</span> <span class="code-kw">update</span> <span class="code-id">status</span> <span class="code-kw">to</span> <span class="code-val">"dean_list"</span> <span class="code-kw">where</span> <span class="code-id">cgpa</span> <span class="code-op">is at least</span> <span class="code-num">9.5</span>;\n<span class="code-kw">in</span> <span class="code-id">scholars</span> <span class="code-kw">set</span> <span class="code-id">cgpa</span> <span class="code-kw">to</span> <span class="code-num">9.95</span>, <span class="code-id">status</span> <span class="code-kw">to</span> <span class="code-val">"gold_medalist"</span> <span class="code-kw">where</span> <span class="code-id">name</span> <span class="code-op">is</span> <span class="code-val">"aryan"</span>;',
         seal: 'Failed statements change nothing'
       },
       {
@@ -3210,7 +3210,7 @@ const BOOK_VOLUMES = {
         badge: 'File Format',
         title: 'The File on Disk',
         excerpt: 'One binary file per database. A script that fails saves nothing, so a half-finished run never leaves a half-finished file. There is no write-ahead log.',
-        snippet: '<span class="code-kw"># Binary layout:</span> <span class="code-val">"university_db.edb"</span>\n<span class="code-kw"># Saved when the script ends without an error</span>\n<span class="code-kw">find all records from</span> <span class="code-id">scholars</span>;',
+        snippet: '<span class="code-kw">type</span> <span class="code-val">enlngdb</span>;\n<span class="code-kw">use database</span> <span class="code-id">university_db</span>;\n<span class="code-kw">insert into</span> <span class="code-id">scholars</span> <span class="code-kw">with</span> <span class="code-id">id</span> <span class="code-num">1</span>, <span class="code-id">name</span> <span class="code-val">"aryan"</span>;\n<span class="code-kw">find all records from</span> <span class="code-id">scholars</span>;',
         seal: 'Nothing saved on error'
       },
       {
@@ -3237,7 +3237,7 @@ const BOOK_VOLUMES = {
         badge: 'Universal Reference',
         title: 'Universal Grammar & CLI Matrix',
         excerpt: 'Exhaustive cheat sheet of all DDL, DML, DQL keywords, comparison operators, CLI utility commands, and safe drop table syntax.',
-        snippet: '<span class="code-kw">$</span> <span class="code-id">enlngdb</span> <span class="code-val">run</span> <span class="code-id">database.enlngdb</span>\n<span class="code-kw">$</span> <span class="code-id">enlngdb</span>  <span class="code-kw"># Interactive REPL</span>\n<span class="code-kw">create table</span> | <span class="code-kw">insert into</span> | <span class="code-kw">find all records from</span>\n<span class="code-kw">in tbl change</span> | <span class="code-kw">count records from</span> | <span class="code-kw">drop table tbl confirmed</span>;',
+        snippet: '<span class="code-kw">$</span> <span class="code-id">enlngdb</span> <span class="code-id">database.enlngdb</span>\n<span class="code-kw">$</span> <span class="code-id">enlngdb</span> <span class="code-val">-e</span> <span class="code-val">"show tables"</span>\n<span class="code-kw">create table</span> | <span class="code-kw">insert into</span> | <span class="code-kw">find all records from</span>\n<span class="code-kw">in tbl change</span> | <span class="code-kw">count records from</span> | <span class="code-kw">drop table tbl confirmed</span>;',
         seal: '100% Grammar Coverage'
       }
     ]
