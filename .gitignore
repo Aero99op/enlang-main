@@ -26,7 +26,9 @@ venv/
 *.swo
 
 # Temporary runtime files & scratchpads
+.agent/
 .agents/
+.claude/
 .gemini/
 *.log
 scratch/
@@ -67,8 +69,6 @@ website/*.exe
 !website/enlngs.exe
 !website/enlngm.exe
 desktop/bin/*.exe
-enlang-core/*.exe
-nexora/*.exe
 
 
 # Release staging output (built only by CI, never committed)

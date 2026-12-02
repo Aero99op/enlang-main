@@ -115,6 +115,8 @@ website/        the website, the playground and Enlangg Studio
 desktop/        Enlangg Studio for Windows (Electron)
 installer/      the Windows installer
 vscode-enlang/  VS Code extension v2.0.0 (enlng lsp client + syntax highlighting)
+tools/          WASM build script and developer utilities
+hackerrank/     HackerRank challenge solutions in Enlng
 tests/          the test suites
 ```
 
