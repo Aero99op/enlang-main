@@ -63,8 +63,10 @@ def main():
     print(f"{checked} compared, {same} identical, {len(bad)} different, {skipped} skipped")
     for name, a, b in bad:
         print(f"\nDIFF {name}")
-        print(f"  interp: exit {a[0]}  stdout {a[1][:200]!r}  stderr {a[2][:200]!r}")
-        print(f"  native: exit {b[0]}  stdout {b[1][:200]!r}  stderr {b[2][:200]!r}")
+        sa = a[2] if len(a[2]) <= 600 else "...\n" + a[2][-600:]
+        sb = b[2] if len(b[2]) <= 600 else "...\n" + b[2][-600:]
+        print(f"  interp: exit {a[0]}  stdout {a[1][:200]!r}  stderr {sa!r}")
+        print(f"  native: exit {b[0]}  stdout {b[1][:200]!r}  stderr {sb!r}")
     sys.exit(1 if bad else 0)
 
 

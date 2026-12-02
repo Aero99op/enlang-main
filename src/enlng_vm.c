@@ -4254,14 +4254,18 @@ static EnlngVal vm_thread_call_hook(EnlngVal f, char *err, size_t errsz, int *fa
   vm_live_add(t);
 
   int saved_eg = enlng_try_stack.eg_depth;
-  enlng_try_stack.eg_depth = 1;
   EnlngVal r = enlng_make_null();
-  if (setjmp(enlng_try_stack.eg_jb[0]) == 0) {
-    r = vm_call_value(t, f.as.fn, NULL, 0, t->cur_line);
+  if (saved_eg >= ENLNG_MAX_TRY) {
+    vm_set_err(t, t->cur_line, "Too many 'try' blocks inside each other.");
   } else {
-    vm_set_err(t, t->cur_line, "%s", enlng_try_stack.eg_msg);
+    enlng_try_stack.eg_depth = saved_eg + 1;
+    if (setjmp(enlng_try_stack.eg_jb[saved_eg]) == 0) {
+      r = vm_call_value(t, f.as.fn, NULL, 0, t->cur_line);
+    } else {
+      vm_set_err(t, t->cur_line, "%s", enlng_try_stack.eg_msg);
+    }
+    enlng_try_stack.eg_depth = saved_eg;
   }
-  enlng_try_stack.eg_depth = saved_eg;
 
   if (t->failed) {
     *failed = 1;

@@ -496,7 +496,10 @@ static inline void enlng_throw(const char *msg) {
   if (!msg)
     msg = "error";
   if (enlng_try_stack.eg_depth > 0) {
-    snprintf(enlng_try_stack.eg_msg, sizeof(enlng_try_stack.eg_msg), "%s", msg);
+    if (msg < enlng_try_stack.eg_msg ||
+        msg >= enlng_try_stack.eg_msg + sizeof(enlng_try_stack.eg_msg)) {
+      snprintf(enlng_try_stack.eg_msg, sizeof(enlng_try_stack.eg_msg), "%s", msg);
+    }
     longjmp(enlng_try_stack.eg_jb[enlng_try_stack.eg_depth - 1], 1);
   }
   fflush(stdout);
@@ -6088,14 +6091,21 @@ static void enlng_together_run(EnlngTogetherJob *j) {
     r = enlng_thread_call_hook(j->fn, j->err, sizeof(j->err), &j->failed);
   } else {
     int saved = enlng_try_stack.eg_depth;
-    enlng_try_stack.eg_depth = 1;
-    if (setjmp(enlng_try_stack.eg_jb[0]) == 0) {
-      r = enlng_call_hook(j->fn, 0, NULL);
-    } else {
+    EnlngRootFrame *saved_roots = enlng_native_roots;
+    if (saved >= ENLNG_MAX_TRY) {
       j->failed = 1;
-      snprintf(j->err, sizeof(j->err), "%s", enlng_try_stack.eg_msg);
+      snprintf(j->err, sizeof(j->err), "Too many 'try' blocks inside each other.");
+    } else {
+      enlng_try_stack.eg_depth = saved + 1;
+      if (setjmp(enlng_try_stack.eg_jb[saved]) == 0) {
+        r = enlng_call_hook(j->fn, 0, NULL);
+      } else {
+        j->failed = 1;
+        snprintf(j->err, sizeof(j->err), "%s", enlng_try_stack.eg_msg);
+      }
+      enlng_try_stack.eg_depth = saved;
+      enlng_native_roots = saved_roots;
     }
-    enlng_try_stack.eg_depth = saved;
   }
   j->out->items[j->i] = r;
 }
