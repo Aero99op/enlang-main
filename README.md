@@ -2,15 +2,24 @@
 
 # Enlangg: Programming in Plain English
 
+> *"A programming language shouldn't be a barrier between your idea and a real-world solution — it should be a bridge."*
+
 <p align="center">
   <a href="https://enlangg.vercel.app"><img src="website/logo.svg" alt="Enlangg Logo" width="100" height="100"/></a>
 </p>
 
-Enlangg is a programming language whose programs read like sentences, and the set of small native tools around it. The language is called Enlng (files end in `.enlng`). The tools are written in C and need nothing else installed to run a program.
+Enlangg is a programming language whose programs read like sentences, paired with a small suite of native C99 CLI tools. The language is called Enlng (files end in `.enlng`). Programs run directly via the built-in register bytecode VM or compile through C99 + `gcc` into standalone executables.
 
 - Website, playground and manual: <https://enlangg.vercel.app>
 - Complete syntax, C FFI & LSP reference: [docs/SYNTAX_REFERENCE.md](docs/SYNTAX_REFERENCE.md)
 - License: [MIT](LICENSE)
+
+## Current Status & Honest Limitations
+
+- **Code signing & installers:** Prebuilt Windows (`.exe`) and macOS binaries are currently unsigned, so Windows SmartScreen or macOS Gatekeeper may show a warning on first launch. You can verify checksums on the install page or build directly from source with `make`.
+- **Package ecosystem:** The toolchain is young; third-party packages are installed via local folders, files, or Git URLs (`enlng add <git-url>` + `enlng_packages.txt`) rather than a central package registry.
+- **Database engine (`enlngdb` V5):** Includes WAL crash recovery, per-256-row checksums, foreign keys, and stored hash equality indexes; B-Tree range indexes are planned for a future release.
+- **Best fit today:** Great for scripts, CLI utilities, local data apps, automation, and learning — not yet hardened for mission-critical enterprise production workloads.
 
 ## Install
 
@@ -29,7 +38,17 @@ make
 make install PREFIX=$HOME/.local
 ```
 
-## A first program
+## Dual-Syntax Design (Plain English & Compact Symbolic)
+
+Enlng supports both prose-style English keywords and familiar symbolic operators in the same parser. Both snippets below compile to the same bytecode VM instructions and native `gcc` C99 output (`Higher tier` / `Net pay: 63140`):
+
+<table>
+<tr>
+<th>Plain English Style</th>
+<th>Compact Symbolic Style</th>
+</tr>
+<tr>
+<td>
 
 ```enlng
 type enlng
@@ -41,7 +60,7 @@ freeze TAX_RATE as 0.18
 remember gross_pay as base_salary plus bonus
 remember net_pay as gross_pay minus gross_pay times TAX_RATE
 
-when net_pay > 50000:
+when net_pay is greater than 50000:
     show "Higher tier"
 otherwise:
     show "Standard tier"
@@ -49,24 +68,56 @@ otherwise:
 show "Net pay:" net_pay
 ```
 
+</td>
+<td>
+
+```enlng
+type enlng
+
+base_salary = 65000
+bonus = 12000
+freeze TAX_RATE = 0.18
+
+gross_pay = base_salary + bonus
+net_pay = gross_pay - gross_pay * TAX_RATE
+
+if net_pay > 50000:
+    show "Higher tier"
+else:
+    show "Standard tier"
+
+show "Net pay:" net_pay
+```
+
+</td>
+</tr>
+</table>
+
 ```bash
 enlng run hello.enlng             # built-in register bytecode VM, no C compiler needed
 enlng run --native hello.enlng    # compile with gcc + shadow-root GC, then run
 enlng build hello.enlng -o hello  # compile with gcc to a standalone native executable
 ```
 
-## Performance & Key Capabilities
+## Reproducible Benchmarks
 
-- **6/6 Benchmarks Faster Than Python 3.13.5:** Powered by a pure-C99 register bytecode VM (`src/enlng_vm.c`), Copy-on-Write (CoW) capacity-header strings, and open-addressed Small-String-Optimized (SSO) flat maps (`src/enlng_runtime.h`). Measured on Windows with `enlng version 5.7.3` (`gcc -O3`) vs `Python 3.13.5` (best of 3; median of 10 for startup):
+Run the zero-dependency benchmark suite locally to reproduce numbers on your own hardware:
 
-  | Workload | Enlng (`enlng run`) | Python 3.13.5 | Speedup |
-  |---|---:|---:|---:|
-  | `fib(30)` recursive | 123.59 ms | 260.70 ms | **2.11x** |
-  | 2M integer additions | 42.68 ms | 329.58 ms | **7.72x** |
-  | 50k map inserts + lookups | 47.18 ms | 148.70 ms | **3.15x** |
-  | 50k-number `sort` | 28.72 ms | 130.74 ms | **4.55x** |
-  | 70k string concatenations | 16.74 ms | 240.15 ms | **14.34x** |
-  | Hello-world startup | 15.38 ms | 114.03 ms | **7.41x** |
+```bash
+python benchmarks/bench_enlng.py
+```
+
+Measured on `Windows-11-10.0.26300-SP0 (AMD64)`, `12th Gen Intel(R) Core(TM) i5-12450H` (12 logical cores), `enlng version 5.7.4 (Native C99)`, `gcc.exe (MinGW.org GCC-6.3.0-1) 6.3.0`, and `CPython 3.13.5` (1 warmup + median of 3 runs; 100% identical stdout across all 3 engines):
+
+| Workload | `enlng run` (VM) | `enlng build` (Native) | `enlng build` Compile | Python (CPython) | VM vs Python | Native vs Python |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Recursive Fibonacci (`fib(30)`) | 77.0 ms | 672.9 ms | 2013.2 ms | 135.3 ms | 1.76x | 0.20x |
+| 8-Queens Solver (`92 solutions x 25`) | 45.1 ms | 30.5 ms | 2172.4 ms | 83.7 ms | 1.85x | 2.74x |
+| Prime Sieve (`limit = 100,000`) | 16.0 ms | 45.9 ms | 2112.6 ms | 64.5 ms | 4.03x | 1.41x |
+| Tight Integer Loop (`2,000,000 iters`) | 101.8 ms | 1118.1 ms | 2048.7 ms | 304.8 ms | 2.99x | 0.27x |
+| String + Map Stress (`30,000 ops`) | 266.0 ms | 296.2 ms | 2109.6 ms | 70.9 ms | 0.27x | 0.24x |
+
+## Key Capabilities
 
 - **Native C FFI (`function ... from "..."`):** Call shared C libraries directly with `check that ... is a <kind>` and `give a <kind>`, cross-platform library aliases (`"libm"`, `"libc"`), optional `as "<c_symbol>"` aliasing, `try`/`on error` handling, and `--native` support. See [examples/c_ffi_demo.enlng](examples/c_ffi_demo.enlng) and [docs/SYNTAX_REFERENCE.md](docs/SYNTAX_REFERENCE.md#16-native-c-library-calls-c-ffi).
 - **Native Codegen & Shadow-Root GC (`--native` / `build`):** Generates standalone ANSI C99 compiled with `gcc` (`gcc` kept intact across all native builds and installers) with shadow-root GC tracking (`EnlngRootFrame`) for long-running loops.
@@ -115,11 +166,12 @@ website/        the website, the playground and Enlangg Studio
 desktop/        Enlangg Studio for Windows (Electron)
 installer/      the Windows installer
 vscode-enlang/  VS Code extension v2.0.0 (enlng lsp client + syntax highlighting)
+benchmarks/     reproducible VM, native gcc, and CPython benchmarks
 tools/          WASM build script and developer utilities
 hackerrank/     HackerRank challenge solutions in Enlng
-tests/          the test suites
+tests/          the test, fuzz, and fault-tolerance suites
 ```
 
 ## Contributing
 
-Fork the repository, make a branch, build with `make`, and open a pull request. The test programs are in `tests/`.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for instructions on building from source, running all test & fuzz suites, and reporting bugs.
