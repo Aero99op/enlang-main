@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   
-  <link rel="stylesheet" href="style.css?v=5.7.5" />
+  <link rel="stylesheet" href="style.css?v=2026.1" />
 </head>
 <body>
 
@@ -94,6 +94,25 @@
     
     <div style="display: flex; flex-direction: column; gap: 36px;">
       
+      <!-- Release notes 2026.1 -->
+      <article style="padding: 32px; background: var(--bg-card); border: 1px solid var(--border-card); border-radius: var(--radius-lg);">
+        <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 14px; font-size: 0.8rem; color: var(--text-muted); flex-wrap: wrap;">
+          <span style="color: var(--accent-emerald); font-weight: 700; background: rgba(16, 185, 129, 0.1); padding: 3px 8px; border-radius: 4px;">Release</span>
+          <span>Toolchain 2026.1 &middot; First Public Release</span>
+        </div>
+        <h2 style="font-size: 1.55rem; font-weight: 700; margin-bottom: 14px; color: var(--text-primary); line-height: 1.3;">
+          2026.1 &mdash; First Public Release: Calendar Versioning &amp; C-Verified Manual
+        </h2>
+        <p style="font-size: 0.94rem; color: var(--text-secondary); line-height: 1.7; margin-bottom: 16px;">
+          Following the internal <code>5.x</code> hardening iterations, Enlangg adopts Calendar Versioning (<code>2026.1</code>) for its first public release. Toolchain <code>2026.1</code> delivers the pure-C99 7-in-1 suite (<code>gcc</code> AOT native backend intact), continuous Linux ASan/UBSan CI, EnlngDB V5/WAL fault tolerance, WebAssembly playground parity, and the rebuilt <em>The Enlng Book (Edition 2026.1)</em>:
+        </p>
+        <ul style="font-size: 0.94rem; color: var(--text-secondary); line-height: 1.7; margin-bottom: 16px; padding-left: 20px;">
+          <li><strong>Calendar Versioning (<code>2026.1</code>):</strong> Unified version across all 7 native tools (<code>enlangg</code>, <code>enlng</code>, <code>enlngdb</code>, <code>enlngf</code>, <code>enlngd</code>, <code>enlngs</code>, <code>enlngm</code>), Windows/POSIX installers, and WASM runtime.</li>
+          <li><strong>The Enlng Book (Edition 2026.1):</strong> 24 K&amp;R-grade chapters authored directly from C99 sources, with every runnable snippet live-verified against <code>enlng 2026.1</code> and authoritative grammar, 145 C + 22 prelude built-in, and CLI appendices.</li>
+          <li><strong>Hardened &amp; verified end-to-end:</strong> 602-case fuzz safety, 42-case EnlngDB V5 WAL/checksum tamper resistance, 100-program multi-mode gauntlet under ASan+UBSan, and 32/32 native-to-WASM parity.</li>
+        </ul>
+      </article>
+
       <!-- Release notes 5.7.5 -->
       <article style="padding: 32px; background: var(--bg-card); border: 1px solid var(--border-card); border-radius: var(--radius-lg);">
         <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 14px; font-size: 0.8rem; color: var(--text-muted); flex-wrap: wrap;">

@@ -1,6 +1,6 @@
 # Appendix B: Built-in Function Reference
 
-This appendix lists every built-in function available in `v5.7.5` without a `use` import: all **145 C built-ins** defined in `src/enlng_runtime.h` (`ENLNG_BUILTINS`), plus the **22 public prelude functions** compiled implicitly from `src/prelude.enlng`.
+This appendix lists every built-in function available in `v2026.1` without a `use` import: all **145 C built-ins** defined in `src/enlng_runtime.h` (`ENLNG_BUILTINS`), plus the **22 public prelude functions** compiled implicitly from `src/prelude.enlng`.
 
 In Enlangg's type names (`type_of`), whole numbers and big integers report `"number"`, IEEE 64-bit floats report `"decimal"`, strings report `"text"`, booleans report `"true/false"`, and `null` reports `"null"`.
 
@@ -195,7 +195,7 @@ remember nums as range(1, 6)
 remember sq as map(nums, function with x: x squared)
 show "sq=" sq "sum=" sum(sq)
 show "sha=" slc(sha256("enlng"), 0, 12)
-show "b64=" base64_decode(base64_encode("v5.7.5"))
+show "b64=" base64_decode(base64_encode("v2026.1"))
 show "gcd=" gcd(48, 18) "lcm=" lcm(12, 18)
 show "trim=" trim("  hi  ") "up=" upper("ok")
 :::

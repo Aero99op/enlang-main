@@ -1,6 +1,6 @@
 # Appendix C: CLI Reference and Language Migration
 
-This appendix documents the verified `v5.7.5` command-line interfaces from `src/enlng_main.c`, `enlangg.c`, and live `--help` outputs, followed by a side-by-side migration guide for Python, C, and JavaScript programmers.
+This appendix documents the verified `v2026.1` command-line interfaces from `src/enlng_main.c`, `enlangg.c`, and live `--help` outputs, followed by a side-by-side migration guide for Python, C, and JavaScript programmers.
 
 ## `enlng` CLI (`src/enlng_main.c`)
 
@@ -22,7 +22,7 @@ Running `enlng` with no arguments starts the interactive REPL.
 | `enlng lsp` | Run JSON-RPC Language Server on stdin/stdout |
 | `enlng repl` | Start interactive REPL |
 | `enlng help` / `--help` / `-h` | Print CLI help |
-| `enlng --version` / `-v` | Print `enlng version 5.7.5 (Native C99)` |
+| `enlng --version` / `-v` | Print `enlng version 2026.1 (Native C99)` |
 
 Inside `enlng debug`, supported commands (`src/enlng_interp.c`) are `step` (`s`), `next` (`n`), `out` (`o`), `continue` (`c`), `break <line|fn>` (`b`), `breaks`, `delete <line>` (`d`), `print <expr>` (`p`), `vars`, `where` (`w`), `list` (`l`), `quit` (`q`), and `help` (`h`).
 
@@ -45,7 +45,7 @@ Inside `enlng debug`, supported commands (`src/enlng_interp.c`) are `step` (`s`)
 
 Note: `enlangg bridge` and `enlangg lsp` report unavailable in the standalone pure-C CLI; invoke `enlng lsp` directly for editor integration.
 
-## Sibling Domain Tools (`v5.7.5`)
+## Sibling Domain Tools (`v2026.1`)
 
 | Tool | Primary Commands |
 |---|---|
@@ -57,7 +57,7 @@ Note: `enlangg bridge` and `enlangg lsp` report unavailable in the standalone pu
 
 ## Python / C / JavaScript -> Enlngg Cheat Sheet
 
-| Concept | Python / JS / C | Enlngg (`v5.7.5`) |
+| Concept | Python / JS / C | Enlngg (`v2026.1`) |
 |---|---|---|
 | File header | (none) / `#include` | `type enlng` on line 1 |
 | Variable | `x = 10` / `let x = 10;` | `remember x as 10` or `x = 10` |

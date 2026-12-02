@@ -3050,7 +3050,7 @@ const BOOK_VOLUMES = {
     insideTitle: 'ENLANGG FOUNDATION',
     insideSubtitle: 'Plain-English Computing Architecture',
     insideSpec: 'SPEC-2026',
-    infoKicker: 'Canonical Volume · Edition 5.7.5',
+    infoKicker: 'Canonical Volume · Edition 2026.1',
     infoHeading: 'The Definitive Language Manual: Enlangg Architecture',
     infoDesc: 'The complete 169-page architectural treatise covering natural English grammar semantics, the six domains, the toolchain, and standard library references.',
     primaryDlHref: 'enlangg_the_enlng.pdf',
@@ -3103,7 +3103,7 @@ const BOOK_VOLUMES = {
         pages: 'pp. 143-148 / 169',
         badge: 'Benchmarks & Safety',
         title: 'Benchmarks, Fuzz & Bounds',
-        excerpt: 'Live v5.7.5 benchmarks against CPython, ASan/UBSan + 602-case fuzz guarantees, and exact C99 runtime limits.',
+        excerpt: 'Live v2026.1 benchmarks against CPython, ASan/UBSan + 602-case fuzz guarantees, and exact C99 runtime limits.',
         snippet: '<span class="code-kw">type</span> <span class="code-val">enlng</span>\n<span class="code-kw">remember</span> <span class="code-id">scores</span> <span class="code-kw">as</span> [<span class="code-num">88</span>, <span class="code-num">94</span>, <span class="code-num">79</span>]\n<span class="code-kw">show</span> <span class="code-val">"Total:"</span> (<span class="code-kw">sum of</span> <span class="code-id">scores</span>)\n<span class="code-kw">show</span> <span class="code-val">"Top:"</span> (<span class="code-kw">highest of</span> <span class="code-id">scores</span>)',
         seal: 'Verified Safety Guarantees'
       },

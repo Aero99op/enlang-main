@@ -291,7 +291,7 @@ show top plus 1
 
 ### Pitfall 3: Dividing by zero in binary search or ratio math
 
-In `v5.7.5`, integer or decimal division by zero raises a `RuntimeError` instead of silently returning `0`. Guard `when n is 0:` before dividing.
+In `v2026.1`, integer or decimal division by zero raises a `RuntimeError` instead of silently returning `0`. Guard `when n is 0:` before dividing.
 
 ::: err
 type enlng

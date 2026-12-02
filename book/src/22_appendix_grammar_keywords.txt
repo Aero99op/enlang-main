@@ -1,6 +1,6 @@
 # Appendix A: Grammar, Keywords, and Operators
 
-This appendix is extracted directly from `src/enlng_lexer.c` and `src/enlng_parser.c` for toolchain `v5.7.5`.
+This appendix is extracted directly from `src/enlng_lexer.c` and `src/enlng_parser.c` for toolchain `v2026.1`.
 
 ## Domain Header and Literals
 
