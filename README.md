@@ -117,10 +117,12 @@ Measured on `Windows-11-10.0.26300-SP0 (AMD64)`, `12th Gen Intel(R) Core(TM) i5-
 | Tight Integer Loop (`2,000,000 iters`) | 101.8 ms | 1118.1 ms | 2048.7 ms | 304.8 ms | 2.99x | 0.27x |
 | String + Map Stress (`30,000 ops`) | 266.0 ms | 296.2 ms | 2109.6 ms | 70.9 ms | 0.27x | 0.24x |
 
+> **Why `enlng run` (VM) beats `enlng build` (Native) on `fib(30)` and tight integer loops:** The register bytecode VM executes unboxed integer fast paths in flat registers, whereas generated C99 currently boxes values (`EnlngVal`) and maintains shadow-root GC frames on each call. `enlng build` produces standalone zero-runtime executables and excels on array/FFI-heavy workloads like 8-Queens (2.74x vs CPython), while unboxed C codegen and map/string allocation overhead are active optimization targets.
+
 ## Key Capabilities
 
 - **Native C FFI (`function ... from "..."`):** Call shared C libraries directly with `check that ... is a <kind>` and `give a <kind>`, cross-platform library aliases (`"libm"`, `"libc"`), optional `as "<c_symbol>"` aliasing, `try`/`on error` handling, and `--native` support. See [examples/c_ffi_demo.enlng](examples/c_ffi_demo.enlng) and [docs/SYNTAX_REFERENCE.md](docs/SYNTAX_REFERENCE.md#16-native-c-library-calls-c-ffi).
-- **Native Codegen & Shadow-Root GC (`--native` / `build`):** Generates standalone ANSI C99 compiled with `gcc` (`gcc` kept intact across all native builds and installers) with shadow-root GC tracking (`EnlngRootFrame`) for long-running loops.
+- **Native Codegen & Shadow-Root GC (`--native` / `build`):** Generates standalone ANSI C99 compiled with `gcc` and shadow-root GC tracking (`EnlngRootFrame`) for long-running loops.
 - **VS Code Extension `v2.0.0` (`enlng lsp`):** Install `vscode-enlang/enlang-official-2.0.0.vsix` for live diagnostics, hover docs, completions, go-to-definition, and document outline powered by `enlng lsp`. See [docs/SYNTAX_REFERENCE.md](docs/SYNTAX_REFERENCE.md#17-vs-code-extension-v200-enlng-lsp-setup-guide).
 
 ## Tools
