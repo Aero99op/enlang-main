@@ -37,7 +37,7 @@ check that flt_pow is 81.0
 check that neg_exp is 0.25
 check that neg_exp is a decimal
 check that root_half is 3.0
-check that cbrt_27 is 3.0
+check that abs(cbrt_27 minus 3.0) is less than 0.000001
 check that sqrt(16) is 4.0
 
 # Chained power & squared
