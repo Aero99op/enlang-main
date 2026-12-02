@@ -478,21 +478,23 @@ static QExpr* qe_new(QKind kind) {
 static void q_free_set_cache(struct QSetS* s);
 
 static void q_free_expr(QExpr* e) {
-    if (!e) return;
-    enlng_free_val(&e->val);
-    q_free_expr(e->a);
-    q_free_expr(e->b);
-    q_free_expr(e->c);
-    for (int i = 0; i < e->nargs; i++) q_free_expr(e->args[i]);
-    for (int i = 0; i < e->npart; i++) q_free_expr(e->part[i]);
-    for (int i = 0; i < e->nord; i++) q_free_expr(e->ord[i]);
-    if (e->sub) q_free_query(e->sub);
-    if (e->cache) q_free_set_cache(e->cache);
-    if (e->wval) {
-        for (size_t i = 0; i < e->wn; i++) enlng_free_val(&e->wval[i]);
-        free(e->wval);
+    while (e) {
+        QExpr* next = e->a;
+        enlng_free_val(&e->val);
+        q_free_expr(e->b);
+        q_free_expr(e->c);
+        for (int i = 0; i < e->nargs; i++) q_free_expr(e->args[i]);
+        for (int i = 0; i < e->npart; i++) q_free_expr(e->part[i]);
+        for (int i = 0; i < e->nord; i++) q_free_expr(e->ord[i]);
+        if (e->sub) q_free_query(e->sub);
+        if (e->cache) q_free_set_cache(e->cache);
+        if (e->wval) {
+            for (size_t i = 0; i < e->wn; i++) enlng_free_val(&e->wval[i]);
+            free(e->wval);
+        }
+        free(e);
+        e = next;
     }
-    free(e);
 }
 
 static void q_free_query(QQuery* q) {
@@ -514,6 +516,8 @@ static void q_free_query(QQuery* q) {
     }
 }
 
+#define Q_MAX_EXPR_DEPTH 128
+
 /* parse state */
 typedef struct {
     QLex* L;
@@ -522,6 +526,7 @@ typedef struct {
     bool cond;                  /* a bare value in a condition is an error: "expected a comparison" */
     bool no_bool;               /* a select item: 'and' separates items */
     bool no_minus_star;         /* in "on ...", '-' and '*' are join marks */
+    int depth;                  /* expression / subquery nesting depth */
 } QP;
 
 static QExpr* qp_or(QP* P);
@@ -587,12 +592,14 @@ static bool q_is_number_word(const char* s) {
 /* ( query ) is a subquery when a query word follows the bracket */
 static QExpr* qp_subquery_expr(QP* P, QKind kind) {
     QLex* L = P->L;
+    if (P->depth >= Q_MAX_EXPR_DEPTH) return qp_fail(P, "query or expression is too deeply nested%s", "");
     QExpr* e = qe_new(kind);
     QP inner = *P;
     inner.in_rhs = false;
     inner.cond = false;
     inner.no_bool = false;
     inner.no_minus_star = false;
+    inner.depth = P->depth + 1;
     e->sub = qp_query(&inner);
     if (!e->sub) { q_free_expr(e); return NULL; }
     if (!q_take(L, ")")) {
@@ -669,13 +676,16 @@ static QExpr* qp_primary(QP* P) {
         return e;
     }
     if (t->kind == QT_SYM && t->text[0] == '(' && t->text[1] == '\0') {
+        if (P->depth >= Q_MAX_EXPR_DEPTH) return qp_fail(P, "expression is too deeply nested (at most %s levels)", "128");
         L->pos++;
         if (q_query_start(L, 0)) return qp_subquery_expr(P, EK_SCALAR);
         bool save_bool = P->no_bool, save_cond = P->cond, save_ms = P->no_minus_star;
         P->no_bool = false;
         P->cond = false;
         P->no_minus_star = false;
+        P->depth++;
         QExpr* e = qp_or(P);
+        P->depth--;
         P->no_bool = save_bool;
         P->cond = save_cond;
         P->no_minus_star = save_ms;
@@ -688,20 +698,27 @@ static QExpr* qp_primary(QP* P) {
         return NULL;
     }
     if (q_is(L, 0, "case")) {
+        if (P->depth >= Q_MAX_EXPR_DEPTH) return qp_fail(P, "expression is too deeply nested (at most %s levels)", "128");
         L->pos++;
-        return qp_case(P);
+        P->depth++;
+        QExpr* e = qp_case(P);
+        P->depth--;
+        return e;
     }
     if (q_is(L, 0, "exists") && q_is(L, 1, "(")) {
         L->pos += 2;
         return qp_subquery_expr(P, EK_EXISTS);
     }
     if (q_is(L, 0, "cast") && q_is(L, 1, "(")) {
+        if (P->depth >= Q_MAX_EXPR_DEPTH) return qp_fail(P, "expression is too deeply nested (at most %s levels)", "128");
         L->pos += 2;
         QExpr* e = qe_new(EK_FUNC);
         strcpy(e->text, "cast");
         bool save_bool = P->no_bool;
         P->no_bool = false;
+        P->depth++;
         e->args[0] = qp_or(P);
+        P->depth--;
         P->no_bool = save_bool;
         e->nargs = e->args[0] ? 1 : 0;
         if (!e->args[0]) { q_free_expr(e); return NULL; }
@@ -712,6 +729,7 @@ static QExpr* qp_primary(QP* P) {
         return e;
     }
     if (q_is(L, 1, "(") && !q_is(L, 0, "in") && !q_is(L, 0, "from")) {
+        if (P->depth >= Q_MAX_EXPR_DEPTH) return qp_fail(P, "expression is too deeply nested (at most %s levels)", "128");
         /* a function, an aggregate, or a window function */
         char fname[64];
         snprintf(fname, sizeof(fname), "%s", t->text);
@@ -724,19 +742,21 @@ static QExpr* qp_primary(QP* P) {
         P->no_bool = false;
         P->cond = false;
         P->no_minus_star = false;
+        P->depth++;
         if (q_take(L, "distinct")) e->distinct = true;
         if (q_is(L, 0, "*") && q_is(L, 1, ")")) {
             e->star = true;
             L->pos++;
         } else if (!q_is(L, 0, ")")) {
             for (;;) {
-                if (e->nargs >= Q_MAX_ARGS) { q_free_expr(e); return qp_fail(P, "too many arguments to %s", fname); }
+                if (e->nargs >= Q_MAX_ARGS) { P->depth--; P->no_bool = save_bool; P->cond = save_cond; P->no_minus_star = save_ms; q_free_expr(e); return qp_fail(P, "too many arguments to %s", fname); }
                 QExpr* x = qp_or(P);
-                if (!x) { q_free_expr(e); return NULL; }
+                if (!x) { P->depth--; P->no_bool = save_bool; P->cond = save_cond; P->no_minus_star = save_ms; q_free_expr(e); return NULL; }
                 e->args[e->nargs++] = x;
                 if (!q_take(L, ",")) break;
             }
         }
+        P->depth--;
         P->no_bool = save_bool;
         P->cond = save_cond;
         P->no_minus_star = save_ms;
@@ -797,16 +817,23 @@ static QExpr* qp_primary(QP* P) {
 static QExpr* qp_unary(QP* P) {
     QLex* L = P->L;
     if (q_is(L, 0, "-")) {
+        if (P->depth >= Q_MAX_EXPR_DEPTH) return qp_fail(P, "expression is too deeply nested (at most %s levels)", "128");
         L->pos++;
+        P->depth++;
         QExpr* x = qp_unary(P);
+        P->depth--;
         if (!x) return NULL;
         QExpr* e = qe_new(EK_NEG);
         e->a = x;
         return e;
     }
     if (q_is(L, 0, "+")) {
+        if (P->depth >= Q_MAX_EXPR_DEPTH) return qp_fail(P, "expression is too deeply nested (at most %s levels)", "128");
         L->pos++;
-        return qp_unary(P);
+        P->depth++;
+        QExpr* x = qp_unary(P);
+        P->depth--;
+        return x;
     }
     return qp_primary(P);
 }
@@ -998,8 +1025,11 @@ static QExpr* qp_pred(QP* P) {
 static QExpr* qp_not(QP* P) {
     QLex* L = P->L;
     if (q_is(L, 0, "not") && !q_is(L, 1, "between") && !q_is(L, 1, "like")) {
+        if (P->depth >= Q_MAX_EXPR_DEPTH) return qp_fail(P, "expression is too deeply nested (at most %s levels)", "128");
         L->pos++;
+        P->depth++;
         QExpr* x = qp_not(P);
+        P->depth--;
         if (!x) return NULL;
         QExpr* e = qe_new(EK_NOT);
         e->a = x;
@@ -1146,6 +1176,7 @@ static bool qp_source(QP* P, QSrc* s) {
         L->pos++;
         QP inner = *P;
         inner.in_rhs = inner.cond = inner.no_bool = inner.no_minus_star = false;
+        inner.depth = P->depth + 1;
         s->sub = qp_query(&inner);
         if (!s->sub) return false;
         if (!q_take(L, ")")) { snprintf(L->err, sizeof(L->err), "a '(' before a subquery has no ')'"); return false; }
@@ -1399,6 +1430,10 @@ fail:
 /* [with name as (query), ...] query [union|intersect|except query ...] [order by ...] [limit ...] */
 static QQuery* qp_query(QP* P) {
     QLex* L = P->L;
+    if (P->depth >= Q_MAX_EXPR_DEPTH) {
+        snprintf(L->err, sizeof(L->err), "query or expression is too deeply nested");
+        return NULL;
+    }
     QQuery* head = NULL;
     QQuery* ctes[Q_MAX_WITH] = {0};
     char names[Q_MAX_WITH][64];
@@ -1418,6 +1453,7 @@ static QQuery* qp_query(QP* P) {
             if (!q_take(L, "as") || !q_take(L, "(")) { snprintf(L->err, sizeof(L->err), "'with %s' needs: as (find ...)", names[nctes]); goto fail; }
             QP inner = *P;
             inner.in_rhs = inner.cond = inner.no_bool = inner.no_minus_star = false;
+            inner.depth = P->depth + 1;
             ctes[nctes] = qp_query(&inner);
             if (!ctes[nctes]) goto fail;
             nctes++;
@@ -5052,7 +5088,7 @@ static bool q_exec(QRun* R, QQuery* q, const QEnv* outer, QSet* out) {
 static bool q_exec_text(QRun* R, const char* sql, const QEnv* outer, QSet* out) {
     QLex* L = (QLex*)malloc(sizeof(QLex));
     q_lex(L, sql);
-    QP P = {L, NM_SOFT_LIT, false, false, false, false};
+    QP P = {L, NM_SOFT_LIT, false, false, false, false, 0};
     QQuery* q = qp_query(&P);
     bool ok = false;
     if (!q) {
@@ -5130,7 +5166,7 @@ static bool run_query(EnlngDatabase* db, const char* stmt, bool print_output, bo
     clock_t t0 = clock();
     QLex* L = (QLex*)malloc(sizeof(QLex));
     q_lex(L, stmt);
-    QP P = {L, NM_SOFT_LIT, false, false, false, false};
+    QP P = {L, NM_SOFT_LIT, false, false, false, false, 0};
     QQuery* q = qp_query(&P);
     bool ok = false;
     QRun R;
@@ -5352,7 +5388,7 @@ static void q_row_env_set(const EnlngTable* t, QSet* S) {
 static bool q_check_holds(QRun* R, const EnlngTable* t, const char* text, EnlngVal* cells, char* err, size_t en) {
     QLex* L = (QLex*)malloc(sizeof(QLex));
     q_lex(L, text);
-    QP P = {L, NM_SOFT_LIT, false, false, false, false};
+    QP P = {L, NM_SOFT_LIT, false, false, false, false, 0};
     QExpr* e = qp_condition(&P, NM_SOFT_LIT, false);
     bool holds = true;
     if (!e || q_peek(L, 0)->kind != QT_END) {
@@ -6806,7 +6842,7 @@ static bool q_insert_with(EnlngDatabase* db, const char* stmt, bool print_output
 static bool q_insert_values(EnlngDatabase* db, const char* stmt, bool print_output) {
     QLex* L = (QLex*)malloc(sizeof(QLex));
     q_lex(L, stmt);
-    QP P = {L, NM_SOFT_LIT, false, false, false, false};
+    QP P = {L, NM_SOFT_LIT, false, false, false, false, 0};
     QRun R;
     memset(&R, 0, sizeof(R));
     R.db = db;
@@ -6954,7 +6990,7 @@ typedef struct {
 static bool q_update(EnlngDatabase* db, const char* stmt, bool print_output) {
     QLex* L = (QLex*)malloc(sizeof(QLex));
     q_lex(L, stmt);
-    QP P = {L, NM_SOFT_LIT, false, false, false, false};
+    QP P = {L, NM_SOFT_LIT, false, false, false, false, 0};
     QRun R;
     memset(&R, 0, sizeof(R));
     R.db = db;
@@ -7254,7 +7290,7 @@ static bool q_cascade(EnlngDatabase* db, QDel* D, int start, struct QNull** null
 static bool q_delete(EnlngDatabase* db, const char* stmt, bool print_output) {
     QLex* L = (QLex*)malloc(sizeof(QLex));
     q_lex(L, stmt);
-    QP P = {L, NM_SOFT_LIT, false, false, false, false};
+    QP P = {L, NM_SOFT_LIT, false, false, false, false, 0};
     QRun R;
     memset(&R, 0, sizeof(R));
     R.db = db;
@@ -7571,7 +7607,7 @@ static bool q_resolve_reference(EnlngDatabase* db, EnlngTable* self, EnlngColumn
 static bool q_validate_check(EnlngTable* t, const char* text, char* err, size_t en) {
     QLex* L = (QLex*)malloc(sizeof(QLex));
     q_lex(L, text);
-    QP P = {L, NM_SOFT_LIT, false, false, false, false};
+    QP P = {L, NM_SOFT_LIT, false, false, false, false, 0};
     QExpr* e = qp_condition(&P, NM_SOFT_LIT, false);
     bool ok = e && q_peek(L, 0)->kind == QT_END;
     if (!ok) snprintf(err, en, "the check '%s' cannot be read: %s", text, L->err[0] ? L->err : "something is left over");
@@ -7631,7 +7667,7 @@ static bool q_create_table(EnlngDatabase* db, const char* stmt, bool print_outpu
     }
 
     if (q_take(L, "as")) {
-        sel = qp_query(&(QP){L, NM_SOFT_LIT, false, false, false, false});
+        sel = qp_query(&(QP){L, NM_SOFT_LIT, false, false, false, false, 0});
         if (!sel) { snprintf(err, sizeof(err), "%s", L->err); goto done; }
         if (q_peek(L, 0)->kind != QT_END) { snprintf(err, sizeof(err), "I don't understand '%s' here", q_peek(L, 0)->text); goto done; }
         res = qs_new();

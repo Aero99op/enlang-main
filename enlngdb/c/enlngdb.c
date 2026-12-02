@@ -1298,6 +1298,7 @@ static void put_heap(EnlngIO* f, const char* s) {
 static char* get_heap(EnlngIO* f) {
     uint32_t len = 0;
     if (eio_read(&len, sizeof(uint32_t), 1, f) != 1 || len > 16u * 1024u * 1024u) return NULL;
+    if (!f->f && (size_t)len > f->len - f->pos) return NULL;
     char* s = (char*)malloc((size_t)len + 1);
     if (!s) return NULL;
     if (len > 0 && eio_read(s, 1, len, f) != len) { free(s); return NULL; }
@@ -1312,8 +1313,10 @@ static void put_text(EnlngIO* f, const char* s) {
 }
 
 static bool get_text(EnlngIO* f, char* out, size_t cap) {
+    if (!out || cap == 0) return false;
     uint32_t len = 0;
     if (eio_read(&len, sizeof(uint32_t), 1, f) != 1) return false;
+    if (len > 16u * 1024u * 1024u || (!f->f && (size_t)len > f->len - f->pos)) return false;
     size_t keep = len < cap - 1 ? len : cap - 1;
     if (len > 0) {
         char* tmp = (char*)malloc(len);
@@ -1358,7 +1361,9 @@ static bool get_val(EnlngIO* f, EnlngVal* v) {
     } else if (v->type == ENLNG_VAL_STRING) {
         uint32_t len = 0;
         if (eio_read(&len, sizeof(uint32_t), 1, f) != 1) return false;
+        if (len > 256u * 1024u * 1024u || (!f->f && (size_t)len > f->len - f->pos)) { v->type = ENLNG_VAL_NULL; return false; }
         char* s = (char*)malloc((size_t)len + 1);
+        if (!s) { v->type = ENLNG_VAL_NULL; return false; }
         if (len > 0 && eio_read(s, 1, len, f) != len) { free(s); v->type = ENLNG_VAL_NULL; return false; }
         s[len] = '\0';
         v->str_val = s;
@@ -1563,16 +1568,6 @@ static const unsigned char* mem_skip(const unsigned char* p) {
     if (type == ENLNG_VAL_BOOL) return p + 1;
     if (type == ENLNG_VAL_STRING) { uint32_t n; memcpy(&n, p, 4); return p + 4 + n; }
     return p;
-}
-
-/* how many bytes a row takes in the file */
-static size_t mem_row_len(const unsigned char* p) {
-    const unsigned char* s = p;
-    int n;
-    memcpy(&n, p, 4);
-    p += 4;
-    for (int c = 0; c < n; c++) p = mem_skip(p);
-    return (size_t)(p - s);
 }
 
 /* A row of the file is read only when it is whole: its count of cells is one a table can have, each cell is of a
@@ -1788,7 +1783,7 @@ const char* enlngdb_base_text(const EnlngTable* t, size_t b, int col, size_t* le
     int n;
     memcpy(&n, p, 4);
     p += 4;
-    if (col >= n) return NULL;
+    if (col < 0 || col >= n) return NULL;
     for (int k = 0; k < col; k++) p = mem_skip(p);
     if (*p != ENLNG_VAL_STRING) return NULL;
     uint32_t l;
@@ -2415,6 +2410,7 @@ static bool apply_wal(EnlngDatabase* db, const char* path) {
         NEED(8);
         memcpy(&ndel, p, 8);
         p += 8;
+        if (ndel > (size_t)(end - p) / 4) { enlngdb_load_error = 3; return false; }
         NEED(ndel * 4);
         const unsigned char* del = p;
         p += ndel * 4;
@@ -2430,10 +2426,11 @@ static bool apply_wal(EnlngDatabase* db, const char* path) {
             memcpy(&idx, p, 4);
             p += 4;
             if (idx >= tb->row_count || tb->rowv[idx].cell_count >= 0) { enlngdb_load_error = 3; return false; }
+            size_t rlen = row_check(p, end);
+            if (!rlen) { enlngdb_load_error = 3; return false; }
             decode_row(tb, p, &tb->rowv[idx]);
             tb->rowv[idx].origin = (int)idx;
-            p += mem_row_len(p);
-            if (p > end) { enlngdb_load_error = 3; return false; }
+            p += rlen;
             setv[k] = idx;
         }
         if (ndel) {
@@ -2455,13 +2452,14 @@ static bool apply_wal(EnlngDatabase* db, const char* path) {
         NEED(8);
         memcpy(&napp, p, 8);
         p += 8;
+        if (napp > (size_t)(end - p) / 4) { enlngdb_load_error = 3; return false; }
         tb->wal_app_from = tb->row_count;
         for (uint64_t k = 0; k < napp; k++) {
-            NEED(4);
+            size_t rlen = row_check(p, end);
+            if (!rlen) { enlngdb_load_error = 3; return false; }
             EnlngRow nr;
             decode_row(tb, p, &nr);
-            p += mem_row_len(p);
-            if (p > end) { enlngdb_load_error = 3; return false; }
+            p += rlen;
             if (tb->row_count >= tb->row_capacity) {
                 size_t nc = tb->row_capacity ? tb->row_capacity * 2 : 16;
                 EnlngRow* g = (EnlngRow*)realloc(tb->rowv, nc * sizeof(EnlngRow));
@@ -2686,7 +2684,7 @@ static bool load_rows_v3(EnlngTable* t, EnlngIO* f, bool v5, EnlngSource* src, u
         if (eio_read(&col, 4, 1, f) != 1 || eio_read(&n, 4, 1, f) != 1 || eio_read(&ns, 4, 1, f) != 1) return false;
         uint64_t bytes = (uint64_t)n * 12 + (uint64_t)ns * 4;
         bool kept = false;
-        if (!f->f && t->lazy && (int)col < t->col_count && t->nstored < ENLNGDB_STORED_MAX && n + (uint64_t)ns == rc && bytes <= f->len - f->pos) {
+        if (!f->f && t->lazy && col < (uint32_t)t->col_count && t->nstored < ENLNGDB_STORED_MAX && n + (uint64_t)ns == rc && bytes <= f->len - f->pos) {
             t->stored[t->nstored].col = (int)col;
             t->stored[t->nstored].n = n;
             t->stored[t->nstored].nspill = ns;
@@ -2860,14 +2858,17 @@ static bool load_file(EnlngDatabase* db, const char* filepath) {
         eio_close(f);
         return false;
     }
+    if (v5 && (magic[14] != '\0' || magic[15] != '\0')) { eio_close(f); return false; }
+    if (v4 && f->f) { eio_close(f); return false; }
 
     if (eio_read(db->name, 1, ENLNGDB_MAX_NAME, f) != ENLNGDB_MAX_NAME) { eio_close(f); return false; }
+    db->name[ENLNGDB_MAX_NAME - 1] = '\0';
     uint8_t file_id[16] = {0};
     if (v4 && eio_read(file_id, 1, 16, f) != 16) { eio_close(f); return false; }
     /* a version 4 file ends with its end mark: one that was cut anywhere, also between its parts, is not opened */
     if (v4 && !f->f && (f->len < 16 || memcmp(f->buf + f->len - 16, ENLNGDB_END_MARK, 16) != 0)) { eio_close(f); return false; }
     int table_cnt = 0;
-    if (eio_read(&table_cnt, sizeof(int), 1, f) != 1) { eio_close(f); return false; }
+    if (eio_read(&table_cnt, sizeof(int), 1, f) != 1 || table_cnt < 0 || table_cnt > ENLNGDB_MAX_TABLES) { eio_close(f); return false; }
 
     int tables_read = 0;
     for (int t = 0; t < table_cnt; t++, tables_read++) {
@@ -2923,7 +2924,7 @@ static bool load_file(EnlngDatabase* db, const char* filepath) {
 
         if (v2) {
             int ix_cnt = 0;
-            if (eio_read(&ix_cnt, sizeof(int), 1, f) != 1) break;
+            if (eio_read(&ix_cnt, sizeof(int), 1, f) != 1 || ix_cnt < 0 || ix_cnt > 10000) break;
             for (int i = 0; i < ix_cnt; i++) {
                 EnlngIndex ix;
                 memset(&ix, 0, sizeof(ix));
@@ -2979,7 +2980,9 @@ static bool load_file(EnlngDatabase* db, const char* filepath) {
         if (row_cnt > tbl->row_capacity) {
             /* the row list is made once at its size (it is not grown row by row) */
             EnlngRow* nr = (EnlngRow*)realloc(tbl->rowv, row_cnt * sizeof(EnlngRow));
-            if (nr) { tbl->rowv = nr; tbl->row_capacity = row_cnt; }
+            if (!nr) break;
+            tbl->rowv = nr;
+            tbl->row_capacity = row_cnt;
         }
         for (size_t r = 0; r < row_cnt; r++) {
             int cell_cnt = 0;
@@ -3037,7 +3040,9 @@ static bool load_file(EnlngDatabase* db, const char* filepath) {
                 tg.body = get_heap(f);
                 if (!tg.body) { free(tg.when); break; }
                 if (tg.when && !tg.when[0]) { free(tg.when); tg.when = NULL; }
-                db->triggers = (EnlngTrigger*)realloc(db->triggers, sizeof(EnlngTrigger) * (size_t)(db->trigger_count + 1));
+                EnlngTrigger* nt = (EnlngTrigger*)realloc(db->triggers, sizeof(EnlngTrigger) * (size_t)(db->trigger_count + 1));
+                if (!nt) { free(tg.when); free(tg.body); break; }
+                db->triggers = nt;
                 db->triggers[db->trigger_count++] = tg;
             }
             int np = 0;
@@ -3049,7 +3054,9 @@ static bool load_file(EnlngDatabase* db, const char* filepath) {
                     pr.params = get_heap(f);
                     pr.body = get_heap(f);
                     if (!pr.params || !pr.body) { free(pr.params); free(pr.body); break; }
-                    db->procs = (EnlngProc*)realloc(db->procs, sizeof(EnlngProc) * (size_t)(db->proc_count + 1));
+                    EnlngProc* npr = (EnlngProc*)realloc(db->procs, sizeof(EnlngProc) * (size_t)(db->proc_count + 1));
+                    if (!npr) { free(pr.params); free(pr.body); break; }
+                    db->procs = npr;
                     db->procs[db->proc_count++] = pr;
                 }
             }
@@ -3067,7 +3074,9 @@ static bool load_file(EnlngDatabase* db, const char* filepath) {
                     tg.body = get_heap(f);
                     if (!tg.body || tg.event < 11 || tg.event > 13) { free(tg.when); free(tg.body); break; }
                     if (tg.when && !tg.when[0]) { free(tg.when); tg.when = NULL; }
-                    db->triggers = (EnlngTrigger*)realloc(db->triggers, sizeof(EnlngTrigger) * (size_t)(db->trigger_count + 1));
+                    EnlngTrigger* nt = (EnlngTrigger*)realloc(db->triggers, sizeof(EnlngTrigger) * (size_t)(db->trigger_count + 1));
+                    if (!nt) { free(tg.when); free(tg.body); break; }
+                    db->triggers = nt;
                     db->triggers[db->trigger_count++] = tg;
                 }
                 have_part = eio_read(ext2, 1, 16, f) == 16;
@@ -3082,7 +3091,9 @@ static bool load_file(EnlngDatabase* db, const char* filepath) {
                         eio_read(&u.rounds, sizeof(int), 1, f) != 1 || eio_read(&admin, sizeof(int), 1, f) != 1) break;
                     u.name[ENLNGDB_MAX_NAME - 1] = '\0';
                     u.admin = admin != 0;
-                    db->users = (EnlngUser*)realloc(db->users, sizeof(EnlngUser) * (size_t)(db->user_count + 1));
+                    EnlngUser* nus = (EnlngUser*)realloc(db->users, sizeof(EnlngUser) * (size_t)(db->user_count + 1));
+                    if (!nus) break;
+                    db->users = nus;
                     db->users[db->user_count++] = u;
                 }
                 int ng = 0;
@@ -3093,7 +3104,9 @@ static bool load_file(EnlngDatabase* db, const char* filepath) {
                         if (eio_read(g.user, 1, ENLNGDB_MAX_NAME, f) != ENLNGDB_MAX_NAME || eio_read(g.object, 1, ENLNGDB_MAX_NAME, f) != ENLNGDB_MAX_NAME ||
                             eio_read(&g.is_proc, sizeof(int), 1, f) != 1 || eio_read(&g.rights, sizeof(unsigned int), 1, f) != 1) break;
                         g.user[ENLNGDB_MAX_NAME - 1] = g.object[ENLNGDB_MAX_NAME - 1] = '\0';
-                        db->grants = (EnlngGrant*)realloc(db->grants, sizeof(EnlngGrant) * (size_t)(db->grant_count + 1));
+                        EnlngGrant* ngr = (EnlngGrant*)realloc(db->grants, sizeof(EnlngGrant) * (size_t)(db->grant_count + 1));
+                        if (!ngr) break;
+                        db->grants = ngr;
                         db->grants[db->grant_count++] = g;
                     }
                 }
@@ -3110,7 +3123,9 @@ static bool load_file(EnlngDatabase* db, const char* filepath) {
                     tg.body = get_heap(f);
                     if (!tg.body || tg.event < 21 || tg.event > 23) { free(tg.when); free(tg.body); break; }
                     if (tg.when && !tg.when[0]) { free(tg.when); tg.when = NULL; }
-                    db->triggers = (EnlngTrigger*)realloc(db->triggers, sizeof(EnlngTrigger) * (size_t)(db->trigger_count + 1));
+                    EnlngTrigger* nt = (EnlngTrigger*)realloc(db->triggers, sizeof(EnlngTrigger) * (size_t)(db->trigger_count + 1));
+                    if (!nt) { free(tg.when); free(tg.body); break; }
+                    db->triggers = nt;
                     db->triggers[db->trigger_count++] = tg;
                 }
             }
