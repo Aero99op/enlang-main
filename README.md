@@ -107,17 +107,17 @@ Run the zero-dependency benchmark suite locally to reproduce numbers on your own
 python benchmarks/bench_enlng.py
 ```
 
-Measured on `Windows-11-10.0.26300-SP0 (AMD64)`, `12th Gen Intel(R) Core(TM) i5-12450H` (12 logical cores), `enlng version 5.7.4 (Native C99)`, `gcc.exe (MinGW.org GCC-6.3.0-1) 6.3.0`, and `CPython 3.13.5` (1 warmup + median of 3 runs; 100% identical stdout across all 3 engines):
+Measured on `Windows-11-10.0.26300-SP0 (AMD64)`, `12th Gen Intel(R) Core(TM) i5-12450H` (12 logical cores), `enlng version 5.7.5 (Native C99)`, `gcc.exe (MinGW.org GCC-6.3.0-1) 6.3.0`, and `CPython 3.13.5` (1 warmup + median of 3 runs; 100% identical stdout across all 3 engines):
 
 | Workload | `enlng run` (VM) | `enlng build` (Native) | `enlng build` Compile | Python (CPython) | VM vs Python | Native vs Python |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Recursive Fibonacci (`fib(30)`) | 77.0 ms | 672.9 ms | 2013.2 ms | 135.3 ms | 1.76x | 0.20x |
-| 8-Queens Solver (`92 solutions x 25`) | 45.1 ms | 30.5 ms | 2172.4 ms | 83.7 ms | 1.85x | 2.74x |
-| Prime Sieve (`limit = 100,000`) | 16.0 ms | 45.9 ms | 2112.6 ms | 64.5 ms | 4.03x | 1.41x |
-| Tight Integer Loop (`2,000,000 iters`) | 101.8 ms | 1118.1 ms | 2048.7 ms | 304.8 ms | 2.99x | 0.27x |
-| String + Map Stress (`30,000 ops`) | 266.0 ms | 296.2 ms | 2109.6 ms | 70.9 ms | 0.27x | 0.24x |
+| Recursive Fibonacci (`fib(30)`) | 92.7 ms | 879.5 ms | 3478.5 ms | 238.9 ms | 2.58x | 0.27x |
+| 8-Queens Solver (`92 solutions x 25`) | 54.0 ms | 34.5 ms | 3633.1 ms | 108.6 ms | 2.01x | 3.15x |
+| Prime Sieve (`limit = 100,000`) | 20.6 ms | 65.5 ms | 3621.2 ms | 111.2 ms | 5.40x | 1.70x |
+| Tight Integer Loop (`2,000,000 iters`) | 142.8 ms | 1582.6 ms | 3427.6 ms | 505.0 ms | 3.54x | 0.32x |
+| String + Map Stress (`30,000 ops`) | 501.2 ms | 485.6 ms | 3413.6 ms | 120.9 ms | 0.24x | 0.25x |
 
-> **Why `enlng run` (VM) beats `enlng build` (Native) on `fib(30)` and tight integer loops:** The register bytecode VM executes unboxed integer fast paths in flat registers, whereas generated C99 currently boxes values (`EnlngVal`) and maintains shadow-root GC frames on each call. `enlng build` produces standalone zero-runtime executables and excels on array/FFI-heavy workloads like 8-Queens (2.74x vs CPython), while unboxed C codegen and map/string allocation overhead are active optimization targets.
+> **Why `enlng run` (VM) beats `enlng build` (Native) on `fib(30)` and tight integer loops:** The register bytecode VM executes unboxed integer fast paths in flat registers, whereas generated C99 currently boxes values (`EnlngVal`) and maintains shadow-root GC frames on each call. `enlng build` produces standalone zero-runtime executables and excels on array/FFI-heavy workloads like 8-Queens (3.15x vs CPython), while unboxed C codegen and map/string allocation overhead are active optimization targets.
 
 ## Key Capabilities
 

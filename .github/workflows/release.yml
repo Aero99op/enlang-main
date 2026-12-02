@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  TOOLCHAIN_VERSION: "5.7.4"     # must be ENLANGG_VERSION of src/enlangg_version.h (ci.yml checks it)
+  TOOLCHAIN_VERSION: "5.7.5"     # must be ENLANGG_VERSION of src/enlangg_version.h (ci.yml checks it)
 
 jobs:
   build-windows:
