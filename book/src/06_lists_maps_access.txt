@@ -1,0 +1,187 @@
+# Lists, Maps, and Access Forms
+
+This chapter documents Enlng's ordered lists and string-keyed hash maps, all four interchangeable access notations (`of`, `at`, `.`, `[]`), nested assignments, slicing, ordering mutations (`sort`, `reverse`, `arrange`, `swap`), and prefix `of` aggregate expressions.
+
+## Lists
+
+A list (`[v1, v2, ...]`) is a mutable ordered sequence that can mix value kinds. Indices start at `0`; negative indices count from the end (`-1` is last). Reading an out-of-range index returns `null`; assigning past the end extends the list with `null` padding. Assigning a list to another variable shares the same list reference; use `copy(xs)` or `xs[:]` for a shallow independent copy.
+
+| Built-in | Effect |
+|---|---|
+| `append(xs, v)` | Appends `v` in place and returns `xs` |
+| `pop(xs)` | Removes and returns last item (`null` if empty) |
+| `insert_at(xs, i, v)` | Inserts `v` at position `i` in place |
+| `remove_at(xs, i)` | Removes and returns item at position `i` |
+| `copy(xs)` | Returns a new shallow copy of `xs` |
+| `unique(xs)` | Returns a new list keeping first occurrences |
+| `contains(xs, v)` | Returns `true` if `v` equals any item in `xs` |
+
+::: code
+type enlng
+
+remember xs as [10, 20, 30]
+append(xs, 40)
+insert_at(xs, 1, 15)
+show xs xs[-1] xs[99]
+show remove_at(xs, 0) pop(xs)
+show unique([1, 2, 1, 3, 2])
+:::
+
+## Maps
+
+A map (`{"k": v, bare_k: v}`) stores string keys in an open-addressed hash table. Keys in literals may be quoted strings or bare identifiers, and iteration/print order follows hash buckets rather than insertion order. Reading a missing key returns `null`. Use `has_key(m, k)`, `keys(m)`, `values(m)`, and `remove_key(m, k)` to inspect or delete entries.
+
+::: code
+type enlng
+
+remember user as {name: "Asha", "role": "Lead", level: 2}
+user["active"] = true
+show has_key(user, "name") has_key(user, "age")
+show remove_key(user, "level")
+show keys(user)
+:::
+
+## All four access forms
+
+Enlng supports four interchangeable access forms for reading and writing (including `=`, `+=`, `-=`, `increases by`, `decreases by`, and `change ... to`):
+
+| Form | Read Syntax | Write Syntax | Containers |
+|---|---|---|---|
+| Brackets | `xs[0]`, `m["k"]` | `xs[0] = v`, `m["k"] += 1` | Lists, maps, text (read) |
+| Dot | `m.k`, `pair.left` | `m.k = v`, `m.k += 1` | Maps (identifier keys) |
+| `at` | `xs at 0`, `m at "k"` | `xs at 0 = v`, `change m at "k" to v` | Lists, maps, text (read) |
+| `of` | `k of m`, `"k" of m` | `k of m = v`, `k of m increases by 1` | Maps |
+
+Additionally, `first of xs` (`xs at_first`) and `last of xs` (`xs at_last`) read the first and last items of a list or text (`null` when empty).
+
+::: code
+type enlng
+
+remember acct as {"owner": "Ravi", "bal": 100}
+show acct["owner"] acct.bal acct at "owner" bal of acct
+bal of acct increases by 50
+acct.bal -= 20
+acct at "owner" = "Ravi K"
+show acct["owner"] acct["bal"]
+remember nums as [7, 8, 9]
+show first of nums last of nums nums at_first nums at_last
+:::
+
+## Nested assignments
+
+Bracket indexing chains arbitrarily for both reads and writes (`grid[1][2] = 99`, `grid[1][2] += 1`, `cfg["db"]["port"] = 5432`):
+
+::: code
+type enlng
+
+remember grid as [[1, 2, 3], [4, 5, 6]]
+grid[1][2] = 99
+grid[0][1] += 10
+show grid
+
+remember cfg as {"db": {"port": 5432}}
+cfg["db"]["port"] = 5433
+show cfg["db"]["port"]
+:::
+
+Note: chained dot assignment (`cfg.db.port = 5433`) is not parsed as a nested write; use `cfg["db"]["port"] = 5433` or `cfg.db["port"]` via a variable.
+
+## Slicing (`[a:b]` and `slc`)
+
+`xs[a:b]`, `xs[a:]`, `xs[:b]`, `xs[:]` — and the built-in `slc(xs, a)` / `slc(xs, a, b)` — return a **new copy** from index `a` up to (not including) `b` for lists and UTF-8 strings. Negative bounds count from the end, and out-of-range bounds clamp safely to `[0, len]`:
+
+::: code
+type enlng
+
+remember letters as ["a", "b", "c", "d", "e"]
+show letters[1:4]
+show letters[:2]
+show letters[-2:]
+show slc("café", 1, 4)
+:::
+
+## `sort`, `reverse`, `arrange`, and `swap`
+
+- `sort xs [ascending|descending]`: **in-place** stable merge sort; mutates the underlying list seen by all aliases.
+- `swap a and b` / `swap xs[i] and xs[j]`: exchanges two variables or two list slots **in place**.
+- `reverse xs` (statement) vs `reverse xs` (expression): the expression returns a reversed copy (list or UTF-8 string); the statement rebinds the variable `xs` to that reversed copy without mutating aliases.
+- `arrange xs by [i0, i1, ...]` (or `arrange xs with i0, i1, ...`): rebinds `xs` to a new list or string formed by selecting indices in the given order.
+
+::: code
+type enlng
+
+remember xs as [3, 1, 2]
+remember alias as xs
+sort xs descending
+show alias
+reverse xs
+show xs alias
+arrange xs by 2, 0
+show xs
+swap xs[0] and xs[1]
+show xs
+:::
+
+## Prefix `of` built-ins
+
+Enlng provides built-in prefix aggregates with `of` (`src/enlng_parser.c`):
+
+| Expression | Behavior | Empty List |
+|---|---|---|
+| `count of x` / `length of x` | Length of list, map, or UTF-8 text (`len(x)`) | `0` |
+| `sum of xs` | Exact sum of numeric items | `0` |
+| `average of xs` / `avg of xs` | Decimal mean of items | `0` |
+| `highest of xs` / `max of xs` | Maximum value | `null` |
+| `lowest of xs` / `min of xs` | Minimum value | `null` |
+| `first of x` / `last of x` | First or last element/character | `null` |
+
+::: code
+type enlng
+
+remember scores as [70, 90, 80]
+show count of scores sum of scores average of scores
+show highest of scores lowest of scores
+:::
+
+## Real pitfalls
+
+Assigning to a slice is rejected at parse time because slices always produce copies:
+
+::: err
+type enlng
+
+remember xs as [1, 2, 3]
+xs[0:2] = [9, 8]
+:::
+
+Chained dot assignment (`m.a.b = 2`) is not supported; use bracket chains (`m["a"]["b"] = 2`):
+
+::: err
+type enlng
+
+remember m as {"a": {"b": 1}}
+m.a.b = 2
+:::
+
+Using a non-string/non-identifier key in a map literal (such as `{1: "one"}`) fails at parse time:
+
+::: err
+type enlng
+
+remember m as {1: "one"}
+:::
+
+Calling `remove_at` with an out-of-bounds index throws a runtime error (unlike `xs[99]`, which returns `null`):
+
+::: err
+type enlng
+
+remember xs as [10, 20]
+show remove_at(xs, 5)
+:::
+
+## Practice exercises
+
+- **Exercise 1:** Create a 3x3 list of lists filled with `0`, set the diagonal `grid[i][i] = 1` in a `for` loop, and print each row.
+- **Exercise 2:** Build a map `prices = {"tea": 15, "coffee": 30, "juice": 25}`, increase `"tea"` by `5` using `of`, update `"juice"` using `.`, and print `sum of values(prices)`.
+- **Exercise 3:** Verify that `sort xs` mutates an alias `ys = xs`, whereas `reverse xs` leaves `ys` in its original order.

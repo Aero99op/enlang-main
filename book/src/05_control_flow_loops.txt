@@ -1,0 +1,176 @@
+# Control Flow, Loops, and Comprehensions
+
+This chapter documents every branching and looping construct in Enlng: `when` conditionals, `when x is:` value matching, range loops, `for each` loops, `while`/`until`/`repeat` loops, `stop`/`skip`, `pair` loops, and list comprehensions with `where`.
+
+## Conditionals: `when`, `otherwise when`, `otherwise`
+
+Enlng uses `when` (or `if`), `otherwise when` (or `else if`), and `otherwise` (or `else`). Every branch header ends with `:` and takes either a single-line statement or an indented block:
+
+| Plain English | Compact Symbolic | Meaning |
+|---|---|---|
+| `when cond:` | `if cond:` | Run if `cond` is truthy |
+| `otherwise when cond2:` | `else if cond2:` | Run if earlier branches were falsy and `cond2` is truthy |
+| `otherwise:` | `else:` | Run if no earlier branch matched |
+
+::: code
+type enlng
+
+remember score as 78
+when score is at least 90:
+    show "Grade A"
+otherwise when score is at least 75:
+    show "Grade B"
+otherwise:
+    show "Grade C"
+:::
+
+## Value matching: `when x is:`
+
+When testing one expression against specific values, `when <expr> is:` evaluates `<expr>` once and checks each indented arm in order. Multiple patterns on one arm may be separated with `or` or `,`, and an optional final `otherwise:` handles any remaining case:
+
+::: code
+type enlng
+
+remember status as 404
+when status is:
+    200: show "OK"
+    301 or 302: show "Redirect"
+    404, 410:
+        show "Not available"
+    otherwise:
+        show "Other status"
+:::
+
+## Range loops: `for ... from ... to ... by ...`
+
+`for i from start to end [by step]:` (also `for i in start to end [by step]:`) iterates **inclusively** through `end`. If `by` (or `step`) is omitted, the step defaults to `1`. A negative step counts down; a step of `0` raises a runtime error.
+
+::: code
+type enlng
+
+for i from 1 to 5:
+    show i
+for k from 10 to 0 by -5:
+    show k
+:::
+
+## Collection loops: `for each`
+
+`for each item in coll:` (also `for every item in coll:` or `for item in coll:`) walks:
+
+- **Lists:** element by element in order.
+- **Text:** one UTF-8 character at a time.
+- **Maps:** each key in hash order. Use `for each k and v in my_map:` (or `k, v`) to destructure each `[key, value]` pair directly, or destructure a list of sublists the same way.
+
+::: code
+type enlng
+
+for each letter in "hi!":
+    show letter
+
+remember stock as {"tea": 12, "coffee": 5}
+for each item and qty in stock:
+    show item "=" qty
+:::
+
+## `while`, `until`, `repeat`, `stop`, and `skip`
+
+- `while cond:` and `repeat while cond:` run while `cond` is truthy.
+- `until cond:` and `repeat until cond:` run until `cond` becomes truthy.
+- `repeat N times:` runs the body `N` times (`N` converted to whole number).
+- `stop` (`break`) exits the innermost loop; `skip` (`continue`) jumps to the next iteration.
+
+::: code
+type enlng
+
+remember n as 1
+while n < 16:
+    n = n times 2
+show "power of 2:" n
+
+repeat 3 times:
+    show "ping"
+
+for i from 1 to 6:
+    when i mod 2 is 0:
+        skip
+    when i is 5:
+        stop
+    show i
+:::
+
+## `pair` loops and `repeat until sorted:`
+
+`for each pair in list:` walks overlapping adjacent pairs (`0` with `1`, `1` with `2`, up to `len - 2`). Inside the body, `pair.left` (`left of pair`) and `pair.right` (`right of pair`) read the two neighbors, and `swap pair` exchanges them in place. Wrapping a `pair` loop in `repeat until sorted:` repeats passes until a full pass completes with zero swaps:
+
+::: code
+type enlng
+
+remember nums as [5, 1, 4, 2, 8]
+repeat until sorted:
+    for each pair in nums:
+        when pair.left > pair.right:
+            swap pair
+show nums
+:::
+
+## List comprehensions with `where`
+
+Enlng provides two inline comprehension expressions (`src/enlng_parser.c`):
+
+- **Filter:** `every x in xs where cond` keeps items where `cond` is truthy.
+- **Transform (with optional filter):** `expr for each x in xs [where cond]` (or `for every x in xs [where cond]`).
+
+::: code
+type enlng
+
+remember nums as [1, 2, 3, 4, 5, 6]
+show every n in nums where n > 3
+show n * n for each n in nums where n mod 2 == 0
+:::
+
+## Real pitfalls
+
+Using `step` `0` in a `for` range loop throws a runtime error because the loop would never terminate:
+
+::: err
+type enlng
+
+for i from 1 to 5 by 0:
+    show i
+:::
+
+Calling `swap pair` outside a `for each pair in list:` loop fails at runtime:
+
+::: err
+type enlng
+
+remember xs as [1, 2]
+swap pair
+:::
+
+Placing `otherwise:` before value arms in `when ... is:` is rejected at parse time:
+
+::: err
+type enlng
+
+remember x as 1
+when x is:
+    otherwise: show "default"
+    1: show "one"
+:::
+
+Omitting `each` or `every` in a transform comprehension (`x * 2 for x in xs`) is a syntax error:
+
+::: err
+type enlng
+
+remember xs as [1, 2, 3]
+show x * 2 for x in xs
+:::
+
+## Practice exercises
+
+- **Exercise 1:** Print FizzBuzz for `1` to `20` using `for i from 1 to 20:` and `when` / `otherwise when` / `otherwise`.
+- **Exercise 2:** Use `for each pair in list:` inside `repeat until sorted:` to sort `["pear", "fig", "apple"]` alphabetically, then verify with `show`.
+- **Exercise 3:** Given `words = ["hi", "hello", "go", "world"]`, build a list of uppercase words longer than 2 characters using a single comprehension (`uppercase of w for each w in words where len(w) > 2`).

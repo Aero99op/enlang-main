@@ -1,0 +1,208 @@
+# Appendix B: Built-in Function Reference
+
+This appendix lists every built-in function available in `v5.7.5` without a `use` import: all **145 C built-ins** defined in `src/enlng_runtime.h` (`ENLNG_BUILTINS`), plus the **22 public prelude functions** compiled implicitly from `src/prelude.enlng`.
+
+In Enlangg's type names (`type_of`), whole numbers and big integers report `"number"`, IEEE 64-bit floats report `"decimal"`, strings report `"text"`, booleans report `"true/false"`, and `null` reports `"null"`.
+
+## C Built-ins (Alphabetical, A--M)
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `abs` | `(v)` | `number` or `decimal` | Exact on integers and BigInts |
+| `acos` | `(x)` | `decimal` | Arc cosine (radians) |
+| `append` | `(list, item)` | `list` | Appends `item` in place; refuses frozen lists |
+| `append_file` | `(path, content)` | `true/false` | Appends text to file |
+| `arguments` | `()` | `list` | CLI arguments passed after file name |
+| `asin` | `(x)` | `decimal` | Arc sine (radians) |
+| `atan` | `(x)` | `decimal` | Arc tangent (radians) |
+| `atan2` | `(y, x)` | `decimal` | Two-argument arc tangent |
+| `base64_decode` | `(text)` | `text` or `null` | Decodes Base64; `null` on invalid input |
+| `base64_encode` | `(text)` | `text` | Encodes text as Base64 |
+| `bit_and` | `(a, b)` | `number` | 64-bit bitwise AND (`a & b`) |
+| `bit_not` | `(a)` | `number` | 64-bit bitwise NOT (`~a`) |
+| `bit_or` | `(a, b)` | `number` | 64-bit bitwise OR (`a \| b`) |
+| `bit_xor` | `(a, b)` | `number` | 64-bit bitwise XOR (`a ^ b`) |
+| `cbrt` | `(x)` | `decimal` | Cube root |
+| `ceil` | `(v)` | `number` | Ceiling as whole number (pass-through on int) |
+| `char_code` | `(v)` | `number` | Unicode code point of first character |
+| `char_of` | `(v)` | `text` | UTF-8 character for code point `1..0x10FFFF` |
+| `check` | `(cond, message)` | `true/false` | Returns `true` or throws `"Check failed: ..."` |
+| `clamp` | `(v, lo, hi)` | `number` or `decimal` | Clamps `v` to `[lo, hi]` |
+| `contains` | `(coll, item)` | `true/false` | Works on text, list, or map (key) |
+| `copy` | `(v)` | `value` | Shallow copy of list or map |
+| `cos` | `(x)` | `decimal` | Cosine (radians) |
+| `cosh` | `(x)` | `decimal` | Hyperbolic cosine |
+| `current_folder` | `()` | `text` | Current working directory |
+| `date_parts` | `(secs)` | `map` | `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`, `day_of_year` |
+| `deep_copy` | `(v)` | `value` | Recursive copy of nested lists/maps |
+| `degrees` | `(x)` | `decimal` | Radians to degrees |
+| `delete_file` | `(path)` | `true/false` | Deletes file or empty folder |
+| `ends_with` | `(t, p)` | `true/false` | True if text `t` ends with `p` |
+| `env` | `(name)` | `text` or `null` | Environment variable or `null` |
+| `exp` | `(x)` | `decimal` | `e^x` |
+| `file_exists` | `(path)` | `true/false` | True if readable file exists |
+| `file_size` | `(p)` | `number` | Byte size, or `-1` if missing |
+| `floor` | `(v)` | `number` | Floor as whole number |
+| `format_time` | `(secs, pattern)` | `text` | Formats local time with `strftime` |
+| `from_json` | `(text)` | `value` | Parses JSON; throws with offset on error |
+| `gcd` | `(a, b)` | `number` | Greatest common divisor (non-negative) |
+| `get` | `(c, key, fallback)` | `value` | Safe map key or list index lookup |
+| `has_key` | `(map, key)` | `true/false` | True if `key` exists in `map` |
+| `hex_encode` | `(text)` | `text` | Lowercase hex encoding of bytes |
+| `http_get` | `(url)` | `map` | `{"status": int, "body": text}` via `curl` |
+| `http_post` | `(url, body)` | `map` | POST via `curl` (maps/lists sent as JSON) |
+| `hypot` | `(a, b)` | `decimal` | `sqrt(a^2 + b^2)` |
+| `index_of` | `(hay, piece)` | `number` | First char/element index, or `-1` |
+| `insert_at` | `(list, pos, item)` | `list` | Inserts before `pos` (supports negative) |
+| `is_digit` | `(t)` | `true/false` | All chars ASCII digits (non-empty) |
+| `is_folder` | `(path)` | `true/false` | True if `path` is a directory |
+| `is_kind` | `(v, kind)` | `true/false` | Checks `"whole number"`, `"small number"`, `"number"`, `"decimal"`, `"text"`, `"list"`, `"map"`, `"function"`, `"pointer"` |
+| `is_letter` | `(t)` | `true/false` | All chars ASCII letters (non-empty) |
+| `is_nan` | `(v)` | `true/false` | True for IEEE NaN |
+| `is_space` | `(t)` | `true/false` | All chars ASCII whitespace (non-empty) |
+| `join` | `(list, sep)` | `text` | Joins items converted via `to_text` |
+| `keys` | `(map)` | `list` | List of string keys in `map` |
+| `lcm` | `(a, b)` | `number` | Least common multiple |
+| `len` | `(v)` | `number` | Unicode chars (text), items (list), entries (map) |
+| `list_folder` | `(path)` | `list` | Sorted filenames inside `path` |
+| `log` | `(x)` | `decimal` | Natural logarithm |
+| `log10` | `(x)` | `decimal` | Base-10 logarithm |
+| `log2` | `(x)` | `decimal` | Base-2 logarithm |
+| `lower` | `(t)` | `text` | ASCII `A-Z` lowercased |
+| `make_folder` | `(path)` | `true/false` | Creates folder and missing parents |
+| `make_time` | `(parts)` | `number` | Local epoch seconds from date map |
+| `max` | `(a, b)` | `value` | Larger of `a` and `b` |
+| `min` | `(a, b)` | `value` | Smaller of `a` and `b` |
+
+## C Built-ins (Alphabetical, N--Z)
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `net_accept` | `(server)` | `number` | Accepts TCP connection handle |
+| `net_close` | `(conn)` | `null` | Closes socket handle |
+| `net_connect` | `(host, port)` | `number` | Connects TCP socket to `host:port` |
+| `net_listen` | `(port)` | `number` | Listens on TCP port `1..65535` |
+| `net_receive` | `(conn)` | `text` | Reads up to 65,535 bytes (`""` on EOF) |
+| `net_send` | `(text, conn)` | `null` | Sends text over socket |
+| `os_name` | `()` | `text` | `"windows"`, `"macos"`, or `"linux"` |
+| `pad_left` | `(t, w, f)` | `text` | Pads `t` on left to char width `w` with `f` |
+| `pad_right` | `(t, w, f)` | `text` | Pads `t` on right to char width `w` with `f` |
+| `pairs_of` | `(v)` | `list` | `[key, val]` pairs (map) or `[idx, val]` (list) |
+| `parse_csv` | `(text)` | `list` | List of row lists (RFC 4180 quotes) |
+| `path_basename` | `(p)` | `text` | Final path component |
+| `path_dirname` | `(p)` | `text` | Parent directory component |
+| `path_extension` | `(p)` | `text` | Extension with dot (e.g. `".txt"`) or `""` |
+| `path_join` | `(a, b)` | `text` | Joins two path components |
+| `pop` | `(list)` | `value` | Removes & returns last item, or `null` |
+| `pow` | `(base, exp)` | `decimal` | Floating-point `pow(base, exp)` |
+| `power` | `(a, b)` | `number` or `decimal` | Exact `int`/`BigInt` on whole `b >= 0` |
+| `radians` | `(x)` | `decimal` | Degrees to radians |
+| `random_float` | `()` | `decimal` | Uniform float in `[0.0, 1.0)` |
+| `random_number` | `(low, high)` | `number` | Random integer in `[low, high]` |
+| `random_seed` | `(n)` | `null` | Seeds PRNG |
+| `read_all_input` | `()` | `text` | Reads all remaining stdin |
+| `read_bytes` | `(path)` | `list` | List of ints `0..255` from binary file |
+| `read_file` | `(path)` | `text` | File contents, or `""` if unreadable |
+| `read_line` | `()` | `text` or `null` | One stdin line (no `\n`), or `null` at EOF |
+| `regex_find` | `(pat, text)` | `text` or `null` | First match or `null` |
+| `regex_find_all` | `(pat, text)` | `list` | All non-overlapping matches |
+| `regex_groups` | `(pat, text)` | `list` or `null` | `[whole, g1, g2, ...]` or `null` |
+| `regex_match` | `(pat, text)` | `true/false` | True if `pat` matches anywhere in `text` |
+| `regex_replace` | `(pat, text, with)` | `text` | Replaces matches (`$0`, `$1..$9`, `$$`) |
+| `regex_split` | `(pat, text)` | `list` | Splits `text` on regex matches |
+| `remove_at` | `(list, pos)` | `value` | Removes and returns item at `pos` |
+| `remove_key` | `(map, key)` | `true/false` | Removes `key`; true if present |
+| `rename_file` | `(from, to)` | `true/false` | Renames/moves file or directory |
+| `replace` | `(t, o, w)` | `text` | Replaces every substring `o` with `w` |
+| `round` | `(v)` | `number` | Rounds to nearest whole number |
+| `round_to` | `(v, digits)` | `decimal` | Rounds to `0..15` decimal places |
+| `run_command` | `(command)` | `map` | `{"code": int, "output": text}` |
+| `run_together` | `(fns)` | `list` | Runs zero-arg functions concurrently |
+| `serve` | `(fn, port)` | `null` | HTTP/1.1 server calling `fn(req)` |
+| `sha256` | `(text)` | `text` | 64-char lowercase SHA-256 hex digest |
+| `shift_left` | `(a, n)` | `number` | `a << n` (`n` in `0..62`, overflow-checked) |
+| `shift_right` | `(a, n)` | `number` | `a >> n` (`n` in `0..62`) |
+| `sign` | `(v)` | `number` | `-1`, `0`, or `1` |
+| `sin` | `(x)` | `decimal` | Sine (radians) |
+| `sinh` | `(x)` | `decimal` | Hyperbolic sine |
+| `slc` | `(v, from, to)` | `text` or `list` | Slice `[from:to]` (`null` for open end) |
+| `sleep` | `(sec)` | `null` | Sleeps `sec` seconds (supports decimals) |
+| `sorted` | `(v)` | `list` | Returns sorted shallow copy of list `v` |
+| `split` | `(str, sep)` | `list` | Splits by whole `sep` (keeps empty pieces) |
+| `sqrt` | `(v)` | `decimal` | Square root (`v >= 0`) |
+| `starts_with` | `(t, p)` | `true/false` | True if `t` starts with `p` |
+| `stop_program` | `()` | `never` | Exits cleanly (`exit(0)`) |
+| `string_add` | `(arg1, arg2, pos)` | `text` | Inserts piece into text at `pos` |
+| `string_insert` | `(arg1, arg2, pos)` | `text` | Alias of `string_add` |
+| `string_remove` | `(str, pos)` | `text` | Alias of `string_remove_at` |
+| `string_remove_at` | `(str, pos)` | `text` | Removes character at `pos` |
+| `string_replace` | `(arg1, arg2, pos)` | `text` | Replaces character at `pos` |
+| `string_set_at` | `(str, pos, new_char)` | `text` | Returns text with char at `pos` replaced |
+| `take_part` | `(v, index, key)` | `value` | Destructuring helper (list index or map key) |
+| `tan` | `(x)` | `decimal` | Tangent (radians) |
+| `tanh` | `(x)` | `decimal` | Hyperbolic tangent |
+| `test_result` | `(name, ok, msg)` | `null` | Prints test line & updates exit summary |
+| `time_ms` | `()` | `number` | Wall/monotonic clock in milliseconds |
+| `time_now` | `()` | `number` | Epoch seconds (`double` / `int`) |
+| `to_csv` | `(rows)` | `text` | Formats list of row lists as CSV |
+| `to_json` | `(v)` | `text` | Compact JSON serialization |
+| `to_json_pretty` | `(v)` | `text` | Indented JSON serialization |
+| `to_number` | `(v)` | `number` or `decimal` | Parses integer/BigInt/float text or converts |
+| `to_text` | `(v)` | `text` | Human-readable text representation |
+| `trim` | `(v)` | `text` | Strips leading & trailing ASCII whitespace |
+| `trunc` | `(v)` | `number` | Truncates decimal toward zero |
+| `type_of` | `(v)` | `text` | Returns kind string (see top of chapter) |
+| `unique` | `(v)` | `list` | Deduplicates list preserving first order |
+| `upper` | `(t)` | `text` | ASCII `a-z` uppercased |
+| `uuid` | `()` | `text` | Random UUID v4 string |
+| `values` | `(map)` | `list` | List of values in `map` |
+| `write_data` | `(data, path)` | `null` | Writes byte list (`0..255`) or text to file |
+| `write_file` | `(path, content)` | `true/false` | Creates/overwrites file with text |
+
+## Prelude Higher-Order Functions (`src/prelude.enlng`)
+
+These 22 user-facing functions are always in scope (defined in `src/prelude.enlng`, along with three internal comprehension helpers `_keep_where`, `_map_each`, and `_keep_all`):
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `all` | `(xs, f as null)` | `true/false` | True if all items pass `f` (or truthy) |
+| `any` | `(xs, f as null)` | `true/false` | True if any item passes `f` (or truthy) |
+| `chunk` | `(xs, size)` | `list` | Splits `xs` into slices of length `size` |
+| `count_if` | `(xs, f)` | `number` | Count of items where `f(item)` is true |
+| `drop` | `(xs, n)` | `list` | Slice after first `n` items |
+| `enumerate` | `(xs, first_index as 0)` | `list` | List of `[index, item]` pairs |
+| `filter` | `(xs, f)` | `list` | New list of items matching `f` |
+| `find_if` | `(xs, f, missing as null)` | `value` | First matching item, or `missing` |
+| `first` | `(xs, missing as null)` | `value` | `xs[0]` or `missing` if empty |
+| `flatten` | `(xs)` | `list` | Flattens one level of nested lists |
+| `last` | `(xs, missing as null)` | `value` | Last item or `missing` if empty |
+| `map` | `(xs, f)` | `list` | Applies `f(item)` to each item |
+| `max_by` | `(xs, f)` | `value` | Item maximizing `f(item)` |
+| `min_by` | `(xs, f)` | `value` | Item minimizing `f(item)` |
+| `product` | `(xs)` | `number` or `decimal` | Product of elements (`1` for empty) |
+| `range` | `(a, b as null, gap as 1)` | `list` | Half-open `[0..a)` or `[a..b)` by `gap` |
+| `reduce` | `(xs, f, start)` | `value` | Left fold `acc = f(acc, item)` |
+| `shuffle` | `(xs)` | `list` | Fisher-Yates shuffled copy |
+| `sort_by` | `(xs, f)` | `list` | New list sorted by key `f(item)` |
+| `sum` | `(xs)` | `number` or `decimal` | Sum of elements (`0` for empty) |
+| `take` | `(xs, n)` | `list` | First `n` items |
+| `zip` | `(xs, ys)` | `list` | List of `[xs[i], ys[i]]` pairs |
+
+::: code
+type enlng
+
+remember nums as range(1, 6)
+remember sq as map(nums, function with x: x squared)
+show "sq=" sq "sum=" sum(sq)
+show "sha=" slc(sha256("enlng"), 0, 12)
+show "b64=" base64_decode(base64_encode("v5.7.5"))
+show "gcd=" gcd(48, 18) "lcm=" lcm(12, 18)
+show "trim=" trim("  hi  ") "up=" upper("ok")
+:::
+
+::: err
+type enlng
+
+# Wrong arity for a C built-in raises RuntimeError
+show gcd(12)
+:::

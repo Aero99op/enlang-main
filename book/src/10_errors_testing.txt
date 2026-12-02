@@ -1,0 +1,132 @@
+# Errors, Recovery, and Testing
+
+Good programs fail loudly on bad assumptions and recover cleanly when external inputs go wrong. This chapter covers Enlng's three diagnostic formats, catching and raising errors with `try`/`on error` and `fail`, runtime and compile-time checks with `check that`, and writing test suites with `test` and `enlng test`.
+
+## Reading Enlng Diagnostics
+
+Enlng reports errors in one of three structured banners, showing the exact file, line number, source snippet, and explanation:
+
+- **`SyntaxError`** — reported before the program runs for grammar errors, unknown words, reassigned `freeze` names, duplicate functions, or disallowed characters (`&`, `|`, `^`, `~`, `$`, `?`, backtick, `\`). Includes `What:`, `Why:`, and `Suggestions:`.
+- **`KindError`** — reported before the program runs when a function starts with `check that param is a <kind>` and a call passes a value whose type is statically known to be wrong.
+- **`RuntimeError`** — reported while running when an unhandled error occurs (such as division by zero, invalid JSON, out-of-range recursion, or `fail`).
+
+::: err
+type enlng
+remember x as 10
+show 10 / 0
+:::
+
+## Catching and Raising Errors (`try`, `on error`, `fail`)
+
+Wrap risky code in `try:` followed immediately by `on error:` or `on error as e:`. When `as e` is omitted, the error message text is bound automatically to the name `error`. Any error raised inside the `try` block — whether by the runtime, a failing `check that`, or `fail` — unwinds to the `on error` handler.
+
+| Form | Behavior |
+| --- | --- |
+| `try:` ... `on error as e:` | Catches error message as text in `e` |
+| `try:` ... `on error:` | Catches error message as text in `error` |
+| `fail "message"` | Raises an error immediately with `"message"` |
+
+Nested `try` blocks are supported up to a maximum depth of **256** (`ENLNG_MAX_TRY`). Outside `try:` and `on error:`, the words `try` and `error` remain usable as ordinary variable names.
+
+::: code
+type enlng
+function parse_positive with text:
+    remember n as to_number(text)
+    when n <= 0:
+        fail f"Expected positive number, got {n}"
+    give n
+
+for each raw in ["42", "-5", "abc"]:
+    try:
+        show parse_positive(raw)
+    on error as problem:
+        show f"Skipped {raw}: {problem}"
+:::
+
+When `try` catches an error inside a loop or after variable changes, variables created inside the `try` block are cleared when unwinding so the handler cannot read half-initialized state.
+
+## Contracts and Assertions (`check that`)
+
+The `check that` statement (or `check <cond>`) verifies a condition and raises a catchable error if it is false:
+
+- If the condition is an equality (`a == b` or `a is b`), failure prints `"Expected <b> but got <a>"`.
+- For any other condition (such as `x > 0`), failure prints `"This check did not hold."`.
+
+When placed at the top of a function, `check that param is a <kind>` acts as a **kind contract** for these kinds: `whole number`, `small number`, `number`, `decimal`, `text`, `list`, `map`, `function`, and `pointer`. If a call site passes a literal or single-assignment top-level variable of the wrong kind, Enlng rejects it at compile time with `KindError`; otherwise the check runs at entry and raises a catchable `RuntimeError`.
+
+::: code
+type enlng
+function clamp_pct with n:
+    check that n is a number
+    check that n >= 0 and n <= 100
+    give n
+
+show clamp_pct(75)
+try:
+    show clamp_pct(150)
+on error as e:
+    show e
+:::
+
+## Writing and Running Tests (`test`, `enlng test`)
+
+A `test "description":` block wraps its body in an error handler, prints `passed: <description>` if every statement succeeds, or `FAILED: <description>` with the failure reason if any check or runtime step fails. When a program contains at least one `test` block, Enlng prints a summary (`<p> passed, <f> failed`) on exit and returns exit code **1** if any test failed.
+
+::: code
+type enlng
+function add with a, b:
+    give a + b
+
+test "addition works":
+    check that add(2, 3) is 5
+    check that add(-1, 1) == 0
+
+test "list length holds":
+    remember xs as [10, 20, 30]
+    check that len(xs) is 3
+:::
+
+To run a full test suite from the command line, name your test files `*_test.enlng` and run `enlng test [file or folder]` (defaulting to the current folder `.`). It searches recursively for files ending in `_test.enlng` (skipping hidden dot-entries), runs each file with `enlng run`, and exits non-zero if any file fails:
+
+::: cmd
+@@ math_test.enlng
+type enlng
+test "multiply":
+    check that 6 * 7 is 42
+@@@
+enlng test
+:::
+
+## Real Pitfalls
+
+Passing a known wrong kind to a function with a `check that ... is a ...` contract fails **before** the program runs with a `KindError` — so even wrapping that call in `try:` cannot catch a compile-time `KindError`:
+
+::: err
+type enlng
+function double_num with x:
+    check that x is a number
+    give x * 2
+show double_num("five")
+:::
+
+Writing a `try:` block without a matching `on error:` block right after it is a `SyntaxError`:
+
+::: err
+type enlng
+try:
+    show 1 + 1
+:::
+
+And a failing `check that` outside a `try:` or `test` block stops the program immediately with `RuntimeError`:
+
+::: err
+type enlng
+remember total as 4
+check that total is 10
+:::
+
+## Practice Exercises
+
+- Write a function `safe_div(a, b)` that checks `a` and `b` are numbers, fails with `"Division by zero"` when `b == 0`, and test both valid and error cases inside `test` blocks.
+- Create two `*_test.enlng` files in a temporary folder and run `enlng test` on that folder.
+- Wrap `from_json` in a `try` / `on error as msg` block that falls back to `{}` and logs `msg`.

@@ -1,0 +1,205 @@
+# Sentence Grammar and Dual Syntax
+
+This chapter specifies Enlng's exact lexical and sentence grammar as implemented in `src/enlng_lexer.c` and `src/enlng_parser.c`. You will learn how Plain English sentences and Compact Symbolic forms share one grammar, along with silent words, contextual articles, `@word` escapes, indentation blocks, comments, and disallowed characters.
+
+## Sentence structure
+
+Every Enlng statement is either a **clause-first sentence** or a **target-first mutation**:
+
+- **Clause-first:** `Action Word + Target + Connector + Value` (for example, `remember` + `total` + `as` + `0`, `change` + `total` + `to` + `10`, `ask` + `name` + `"Prompt: "`, `for` + `i` + `from` + `1 to 5`).
+- **Target-first:** `Target + Operator + Value` (for example, `total = 0`, `total += 5`, `total increases by 5`, `items[0] = 99`).
+- **Block header:** `Header ... :` followed either by one statement on the same line or by an indented block on the lines below.
+
+Words of the language are lowercase. Your own identifiers (`[A-Za-z_][A-Za-z0-9_]*`, up to 127 characters) are case-sensitive, so `Total` and `total` are distinct names.
+
+## Plain English vs Compact Symbolic syntax
+
+The lexer maps English keywords and symbolic operators to the exact same token types (`EnlngTokenType` in `src/enlng_common.h`). You can write a file in pure Plain English, pure Compact Symbolic style, or mix both styles freely:
+
+| Concept | Plain English | Compact Symbolic |
+|---|---|---|
+| Declare / bind | `remember x as 10` | `x = 10` (or `remember x = 10`) |
+| Reassign | `change x to 20` | `x = 20` |
+| Add / subtract | `x increases by 5` | `x += 5` |
+| Decrease | `x decreases by 3` | `x -= 3` |
+| Branch | `when x > 0:` / `otherwise:` | `if x > 0:` / `else:` |
+| Loop exit / next | `stop` / `skip` | `break` / `continue` |
+| Define function | `function add with a, b:` | `function add(a, b):` |
+| Return value | `give total` | `return total` |
+| Print / read | `show x` / `ask x "Name: "` | `print x` / `input x "Name: "` |
+| Import module | `use "lib_math.enlng"` | `import "lib_math.enlng"` |
+| Length | `count of xs` / `length of xs` | `len(xs)` |
+| Arithmetic | `plus`, `minus`, `times`, `multiplied by`, `divided by`, `mod`, `modulo` | `+`, `-`, `*`, `/`, `%` |
+| Comparisons | `is`, `is equal to`, `is not`, `is greater than`, `is less than`, `is at least`, `is at most` | `==`, `!=`, `>`, `<`, `>=`, `<=` |
+| Logic | `and`, `or`, `not` | `&&`, `||`, `!` |
+
+Several extra aliases exist in the lexer: `define` and `action` are aliases for `function`; `needs` is an alias for `with`; `display` is an alias for `show`; `step` is an alias for `by`; and `every` after `for` is an alias for `each` (`for every x in xs:`).
+
+Here are two identical programs written in opposite styles:
+
+::: code
+type enlng
+
+remember score as 85
+remember bonus as 10
+score increases by bonus
+when score is at least 90 and not (score is 100):
+    show "Great:" score
+otherwise:
+    show "Keep going"
+:::
+
+And the compact symbolic version:
+
+::: code
+type enlng
+
+score = 85
+bonus = 10
+score += bonus
+if score >= 90 && !(score == 100):
+    print "Great:" score
+else:
+    print "Keep going"
+:::
+
+## Silent words vs contextual `a` and `an`
+
+The lexer (`src/enlng_lexer.c`) silently absorbs **only three words** anywhere outside strings and comments:
+
+- `the`
+- `that`
+- `it`
+
+Because those three words emit no tokens at all, `remember the total as 5`, `check that x is 5`, and `show it` read naturally without changing the AST.
+
+By contrast, `a` and `an` are **not** silent words. The lexer treats `a` and `an` as normal identifiers so you can name variables `a` and `an`. The parser consumes `a` or `an` as an article only in specific type-phrase contexts:
+
+- Kind predicates: `x is a number`, `x is not a whole number`, `x is a Dog` (see Chapter 3).
+- C FFI signatures: `check that x is a small number`, `give a decimal`.
+
+::: code
+type enlng
+
+remember a as 4
+remember an as 6
+remember the sum as a plus an
+show the sum that is a whole number
+:::
+
+Notice the last line: `the` and `that` vanish, `sum` holds `10`, and `is a whole number` evaluates to `true`, so `show` prints `10 true`!
+
+## Escaping keywords with `@word`
+
+Reserved words (such as `stop`, `times`, `from`, `show`, `and`) cannot be used as bare variable, parameter, or function names. To use any language word as an ordinary identifier, prefix it directly with `@` with no space in between:
+
+::: code
+type enlng
+
+remember @times as 4
+show 3 times @times
+
+function @show with @stop:
+    give @stop plus 1
+
+show @show(9)
+:::
+
+Two rules govern `@word`:
+
+- Write `@` on every occurrence of the name, not only when declaring it; without `@`, the word keeps its keyword meaning.
+- A lone `@` not followed directly by a letter or `_` is a syntax error.
+
+## Indentation blocks and multi-line forms
+
+Compound statements end with `:` and establish a block using Python-style off-side indentation:
+
+- **Multi-line block:** the header ends at `:`, followed by a newline and an indented body. Use 4 spaces consistently; a tab counts as 4 spaces (`indent += 4`). The indentation stack holds up to 128 levels, and the parser caps block nesting at 120 (`ENLNG_MAX_BLOCK_DEPTH`).
+- **Single-line block:** one statement placed directly after `:` on the same line (for example, `when x > 0: show x`).
+- **Multi-line exceptions:** statements normally end at a newline, except inside `[...]` list literals, `{...}` map literals, and `"""..."""` / `'''...'''` triple-quoted strings, which may span lines freely.
+
+::: code
+type enlng
+
+remember items as [
+    10,
+    20,
+    30
+]
+when count of items is 3: show "three"
+for each n in items:
+    when n > 15:
+        show n
+:::
+
+## Comments
+
+A `#` outside a string begins a comment that runs to the end of the line. Comments may appear on their own lines (even before `type enlng`) or after code on the same line. There is no multi-line comment delimiter.
+
+::: code
+# Program header comment
+type enlng
+
+remember rate as 5  # inline comment
+show rate
+:::
+
+## Exact disallowed punctuation
+
+Outside strings and comments, the lexer explicitly rejects these eight characters with `ENLNG_TOKEN_BAD_CHAR`:
+
+`&`  `|`  `^`  `~`  `$`  `?`  backtick  `\`
+
+Note that two-character `&&` and `||` are valid logical operators, whereas a lone `&` or `|` triggers an error suggesting `and`/`bit_and` or `or`/`bit_or`. Similarly, `^` triggers an error suggesting `bit_xor` or `pow`/`to the power of`.
+
+The semicolon `;` is not a statement separator in Enlng. Stray characters outside the disallowed set are skipped by the lexer fallback, so writing `;` inside a `show` line causes a parse error when the second keyword is read as an expression. Always write one statement per line.
+
+## Real pitfalls
+
+Using a reserved word without `@` fails at parse time with a message suggesting a safe name or `@` alternative:
+
+::: err
+type enlng
+
+remember times as 5
+show times
+:::
+
+Using any of the eight disallowed punctuation characters (`&`, `|`, `^`, `~`, `$`, `?`, backtick, `\`) stops compilation immediately:
+
+::: err
+type enlng
+
+show 2 ^ 3
+:::
+
+Leaving a space after `@` triggers a lone-`@` error:
+
+::: err
+type enlng
+
+remember @ x as 1
+:::
+
+Forgetting the colon `:` at the end of a block header fails before execution:
+
+::: err
+type enlng
+
+when 1 == 1
+    show "yes"
+:::
+
+Trying to separate `show` statements on one line with `;` fails to parse because the second `show` is read inside the first statement's expression list:
+
+::: err
+type enlng
+
+show 1; show 2
+:::
+
+## Practice exercises
+
+- **Exercise 1:** Rewrite the dual-syntax `score` example using `define`, `needs`, `action`, `every`, and `display` to verify how lexer aliases behave.
+- **Exercise 2:** Write a program that declares variables named `@and`, `@or`, and `a`, then prints `(a + @and) * @or` and checks `a is a number`.
+- **Exercise 3:** Test all eight disallowed punctuation characters (`&`, `|`, `^`, `~`, `$`, `?`, backtick, `\`) in one small file and observe the exact hint `enlng` prints for `&`, `|`, `^`, and `~`.

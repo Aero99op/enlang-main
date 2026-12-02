@@ -1,0 +1,125 @@
+# Modules and Packages
+
+As a program grows, splitting it into files and sharing packages keeps each piece small and testable. This chapter covers `use "file.enlng"`, module aliases (`use ... as alias`), name-clash rules, import search order, and managing packages with `enlng add`, `enlng install`, `enlng packages`, `enlng_packages.txt`, and `enlng remove`.
+
+## Splitting Code Across Files (`use` and `use ... as`)
+
+The `use` statement (`import` is a synonym) loads another `.enlng` file into the program at compile time. Every imported file must still start with `type enlng` on its own first line.
+
+| Form | Effect |
+| --- | --- |
+| `use "tools.enlng"` | Merges `tools.enlng` functions, globals, and classes |
+| `use "tools.enlng" as t` | Prefixes `tools.enlng` functions and top-level names as `t.name` |
+| `use "mathx"` | Loads installed package `mathx` from `enlng_packages` |
+
+When you import **without** an alias, all top-level functions, variables, and classes become directly visible in your program, and importing the same resolved file path twice is safely ignored. If two unaliased files (or your main file and an imported file) define a function with the **same name**, compilation stops with a `SyntaxError` instead of silently picking one.
+
+Giving a file an alias (`use "tools.enlng" as t`) avoids function and variable name clashes: you call `t.helper(...)` and read `t.rate`, and you can even bind `remember fn as t.helper`. Up to **64** aliased modules may be used in one program. Note that `class` definitions remain global even when imported with an alias, so construct them by class name (`new Box`), not `new t.Box`.
+
+::: cmd
+@@ shapes.enlng
+type enlng
+remember pi_approx as 3.14159
+function area with r:
+    give pi_approx * r * r
+@@ app.enlng
+type enlng
+use "shapes.enlng" as s
+function area with w, h:
+    give w * h
+show area(3, 4), s.area(2), s.pi_approx
+@@@
+enlng run app.enlng
+:::
+
+Enlng also ships twelve standard library files (`lib_math.enlng`, `lib_strings.enlng`, and others; see Chapter 16). They live in the toolchain library directory and load directly with `use`:
+
+::: code
+type enlng
+use "lib_math.enlng" as m
+show m.factorial(5), m.is_prime(17)
+:::
+
+## How Enlng Finds Imported Files
+
+When `use "target"` runs (up to a maximum nested import depth of **32** files to catch circular imports), `use_read` in `src/enlng_parser.c` searches in this order:
+
+- **Relative to the importing file's folder** (if the path is not absolute).
+- **Direct path or standard library** (current working folder, `.enlang_modules/`, `$ENLNGG_HOME/lib/`, or the toolchain's `../lib/` folder).
+- **Installed packages** (for bare names without `..`, `:`, or leading `/` or `\`): checks `enlng_packages/<name>.enlng`, `enlng_packages/<name>/main.enlng`, and `enlng_packages/<name>/<name>.enlng` next to the source file and up to 7 parent folders above it, then `$ENLNG_PACKAGES`.
+
+## Managing Packages (`enlng add`, `install`, `packages`, `remove`)
+
+A package is either a single `.enlng` file or a folder containing `main.enlng` (or `<name>.enlng`). The CLI stores packages in `enlng_packages/` and records each package's origin in `enlng_packages.txt` (`<name> <source>`, one per line).
+
+| Command | What It Does |
+| --- | --- |
+| `enlng add <src> [name]` | Installs folder, file, or Git repo; updates `enlng_packages.txt` |
+| `enlng packages` | Lists installed packages and their sources |
+| `enlng install` | Reinstalls every entry listed in `enlng_packages.txt` |
+| `enlng remove <name>` | Deletes `enlng_packages/<name>` and removes its line |
+
+When you omit `[name]`, `enlng add` derives the package name from the last path segment (stripping `.git` or `.enlng`). Package names may contain letters, digits, `_`, `-`, and `.` (up to 80 characters, never starting with `.`). For Git URLs (`http://`, `https://`, `git@`, `git://`, `file://`), `enlng add` runs `git clone --depth 1 -q` and strips the `.git` metadata directory.
+
+::: cmd
+@@ greeter_pkg/main.enlng
+type enlng
+function hello with who:
+    give f"Welcome, {who}!"
+@@ main.enlng
+type enlng
+use "greeter_pkg"
+show hello("Ada")
+@@@
+enlng add greeter_pkg
+enlng packages
+enlng run main.enlng
+enlng remove greeter_pkg
+enlng packages
+:::
+
+After cloning a project that includes `enlng_packages.txt`, run `enlng install` to restore all listed dependencies (up to 256 entries):
+
+::: src
+enlng add https://github.com/example/charts.git charts
+enlng install
+:::
+
+## Real Pitfalls
+
+Defining a function with the same name as one in an unaliased `use` file fails at compile time with a clear message suggesting an alias:
+
+::: cmd
+@@ helper.enlng
+type enlng
+function ping:
+    give "from helper"
+@@ bad.enlng
+type enlng
+use "helper.enlng"
+function ping:
+    give "from bad"
+show ping()
+@@@
+enlng run bad.enlng
+:::
+
+Importing a missing file or uninstalled package also stops before execution:
+
+::: err
+type enlng
+use "no_such_package_xyz"
+:::
+
+And writing `use` without a quoted string path is a `SyntaxError`:
+
+::: err
+type enlng
+use math
+:::
+
+## Practice Exercises
+
+- Create two small files `tax.enlng` and `discount.enlng`, both defining a `calc(price)` function, and import both into `checkout.enlng` using aliases.
+- Package a reusable helper folder with `main.enlng`, install it locally with `enlng add`, run a script that uses it, and then verify `enlng remove` cleans it up.
+- Move `checkout.enlng` into a subfolder one level below `enlng_packages/` and confirm `use "<pkg>"` still locates the package across parent directories.

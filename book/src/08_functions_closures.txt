@@ -1,0 +1,173 @@
+# Functions and Closures
+
+Functions package reusable logic behind a name, and closures let inner functions carry values from their surrounding scope. This chapter covers both function dialects, default and named inputs, `give` and `return`, lexical scope and `global`, first-class functions and lambdas, and Enlng's recursion limits.
+
+## Two Function Dialects
+
+Enlng supports a Plain English style (`function ... with ...:` and `give`) and a Compact Symbolic style (`action ...(...):` or `function ...(...):` and `return`). Both compile to identical bytecode; `function`, `define`, and `action` are synonyms, as are `with`/`needs` and `give`/`return`.
+
+| Feature | Plain English | Compact Symbolic |
+| --- | --- | --- |
+| No inputs | `function greet:` | `action greet():` or `action greet:` |
+| With inputs | `function add with a, b:` | `action add(a, b):` |
+| Return value | `give a plus b` | `return a + b` |
+| Return nothing | `give` (returns `null`) | `return` (returns `null`) |
+| Call | `add with 2, 3` | `add(2, 3)` |
+
+If the last statement in a function body is a standalone expression (not a `show`, assignment, or loop), Enlng returns that expression's value automatically. Otherwise, reaching the end of a function returns `null`.
+
+::: code
+type enlng
+function greet with name:
+    give f"Hello, {name}"
+
+action square(n):
+    return n * n
+
+function add1(x):
+    x + 1
+
+show greet with "Ada"
+show square(6), add1(41)
+:::
+
+When calling with `func with a, b`, the `with` argument list reads additive expressions up to `,` or the end of the line, so `show greet with "Ada"` works cleanly. Inside another expression such as `f(greet with "Ada")`, use parentheses: `f(greet("Ada"))`.
+
+## Default Values and Named Inputs
+
+Inputs may declare default values using `as` or `=`. All inputs with defaults must come **last** in the parameter list. When a caller omits an optional input — or passes `null` for it — the function substitutes the default value when it starts running.
+
+Calls may pass arguments by name using `param as value` (or `param = value` inside `(...)`). Named arguments must come after any positional arguments, and only work with functions written in Enlng source (not C built-ins).
+
+::: code
+type enlng
+function area with width, height as 10:
+    give width * height
+
+action tag(text, left = "[", right = "]"):
+    return left + text + right
+
+show area(4), area(4, 3), area(height as 2, width as 5)
+show tag("ok"), tag("ok", right = ">")
+:::
+
+## Scope and `global`
+
+Every block (`function`, `when`, loop) has its own lexical scope:
+
+- A variable created with `remember` inside a function or block disappears when that function or block ends.
+- A function can **read** top-level variables declared outside it, as long as it does not create a local variable of the same name.
+- Assigning `x = v` inside a function creates or updates a **local** variable `x` unless `global x` was declared in that function.
+- Declaring `global total, count` tells the function that assigning to those names modifies the top-level variables instead of creating locals.
+
+::: code
+type enlng
+remember total as 10
+
+function add_to_total with amount:
+    global total
+    total += amount
+
+function try_shadow with amount:
+    remember total as 0
+    total += amount
+    give total
+
+add_to_total(5)
+show total, try_shadow(99), total
+:::
+
+Lists and maps are passed by shared reference (see Chapter 6): mutating `xs[0]` or `append(xs, v)` inside a function mutates the caller's list even without `global`. Call `copy(xs)` or `deep_copy(xs)` first if you need an independent copy.
+
+## First-Class Functions, Lambdas, and Closures
+
+Named functions (and built-ins like `sqrt`) are values that can be stored in variables, placed in lists, or passed to higher-order helpers such as `map`, `filter`, and `reduce` (from `src/prelude.enlng`).
+
+You can also write an unnamed function expression (`lambda`) inline:
+
+- Single-line form: `function with x: x * 2` or `function(x, y): x + y` (the expression after `:` is returned automatically).
+- Multi-line form: `function(x):` followed by an indented block using `give` / `return`.
+
+::: code
+type enlng
+function apply_twice with f, x:
+    give f(f(x))
+
+remember nums as [1, 2, 3, 4]
+show map(nums, function with n: n * 10)
+show filter(nums, function(n): n mod 2 == 0)
+show apply_twice(function(n): n + 3, 4)
+:::
+
+An inner function (`function inner ...:` or `function with ...:` written inside another function) captures the values of outer local names **at the moment the closure is created** (snapshot semantics). Reassigning a plain captured number inside the inner function only updates the inner call's local copy. To share mutable state across closure calls, capture a list or map and mutate an element inside it:
+
+::: code
+type enlng
+function make_counter with start as 0:
+    remember box as [start]
+    function next:
+        box[0] += 1
+        give box[0]
+    give next
+
+remember c as make_counter(10)
+show c(), c(), c()
+:::
+
+Inner named functions can call themselves recursively by name.
+
+## Recursion and Safe Limits
+
+A function may call itself directly or mutually, provided it reaches a base case. Enlng enforces a hard call-stack limit (`INTERP_MAX_DEPTH`): **20,000** active call frames in the native CLI (`enlng run`), and **800** in the browser WebAssembly build. Exceeding the limit raises a catchable runtime error instead of crashing the process.
+
+::: code
+type enlng
+function fact with n:
+    when n <= 1:
+        give 1
+    give n * fact(n - 1)
+
+function dive with n:
+    when n <= 0:
+        give 0
+    give dive(n - 1)
+
+show fact(6)
+try:
+    show dive(20005)
+on error as err:
+    show err
+:::
+
+## Real Pitfalls
+
+Placing a required parameter after one with a default is a compile-time syntax error:
+
+::: err
+type enlng
+function bad with a as 1, b:
+    give a + b
+:::
+
+Putting a positional argument after a named argument in a call is also rejected before running:
+
+::: err
+type enlng
+function rect with width, height:
+    give width * height
+show rect(width as 3, 4)
+:::
+
+Calling a function with the wrong number of inputs or calling a non-function value fails at runtime:
+
+::: err
+type enlng
+remember x as 42
+show x(1)
+:::
+
+## Practice Exercises
+
+- Write a recursive function `fib(n)` and compare its clarity against an iterative loop for `n = 20`.
+- Write `make_accumulator(initial)` returning a closure that adds its argument to a boxed running total and returns the new total.
+- Write `format_row(name, score as 0, label as "pts")` and call it with positional arguments, then with `label` given by name out of order.

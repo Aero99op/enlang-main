@@ -1,0 +1,152 @@
+# The Standard Library
+
+Enlangg ships twelve standard library modules as plain `.enlng` files (`lib_*.enlng`) alongside the compiler. Load any module with `use "lib_<name>.enlng"` (see Chapter 11); this chapter gives a concise tour of every module using exact function names verified from its source.
+
+## Core, Math, and Time Modules
+
+Eleven modules (`math`, `strings`, `ds`, `file`, `fs`, `ml`, `net`, `db`, `concurrency`, `std`, `enlngdb`) are registered in `enlangg pkg` and bundled into the WebAssembly playground (`enlng_stdlib.json`). A twelfth root module, `lib_time.enlng`, provides calendar and IST/UTC clock helpers directly via `use "lib_time.enlng"`.
+
+| Module | Key Functions |
+|---|---|
+| `lib_std.enlng` | `parse_int`, `read_number`, `read_numbers_line`, `abs_val`, `difference`, `max_of`, `min_of`, `is_even`, `is_odd`, `pointer`, `ref`, `get_pointer`, `set_pointer`, `swap_pointers`, `make_cell`, `get_cell`, `set_cell`, `swap_cells`, `sum_of_list`, `sort_list`, `arrange_text`, `arrange_items` |
+| `lib_math.enlng` | `square`, `cube`, `pythagoras`, `hypotenuse`, `math_power`, `math_sqrt`, `math_abs`, `math_floor`, `math_ceil`, `math_round`, `clamp`, `factorial`, `gcd`, `lcm`, `is_prime`, `distance_2d`, `polygon_area`, `math_sum`, `math_mean`, `math_variance`, `math_std_dev`, `math_min_list`, `math_max_list` |
+| `lib_time.enlng` | `pad2`, `current_time_ist`, `current_time_utc`, `is_leap`, `year_days`, `month_days`, `current_date_ist`, `current_datetime`, `set_alarm` |
+
+::: code
+type enlng
+use "lib_std.enlng"
+use "lib_math.enlng"
+use "lib_time.enlng"
+
+remember p1 as pointer(10)
+remember p2 as pointer(99)
+swap_pointers(p1, p2)
+show get_pointer(p1) get_pointer(p2)
+show gcd(84, 30) lcm(12, 18) is_prime(97)
+show round(math_std_dev([2, 4, 4, 4, 5, 5, 7, 9]))
+show is_leap(2024) month_days(2, 2024) pad2(7)
+:::
+
+## Text and Data Structures (`lib_strings`, `lib_ds`)
+
+`lib_strings.enlng` builds casing, trimming, ciphers, and index-based editing atop the built-in UTF-8 string primitives (see Chapter 7). `lib_ds.enlng` provides pure-Enlng containers backed by lists and maps.
+
+| Module | Key Functions |
+|---|---|
+| `lib_strings.enlng` | `banner`, `csv_row`, `csv_row_4`, `string_length`, `string_contains`, `string_reverse`, `is_palindrome`, `repeat_char`, `pad_left`, `pad_right`, `string_split`, `string_join`, `char_at`, `sub_string`, `string_substring`, `string_slice`, `string_starts_with`, `string_ends_with`, `string_index_of`, `string_count_char`, `count_occurrences`, `string_count`, `count`, `trim_left`, `trim_right`, `trim`, `strip_prefix`, `strip_suffix`, `to_upper`, `to_lower`, `capitalize`, `title_case`, `to_snake_case`, `to_kebab_case`, `to_camel_case`, `string_replace_first`, `string_replace_all`, `string_format_1`, `string_format_2`, `string_format_3`, `rot13`, `slugify`, `string_arrange`, `string_add`, `string_insert`, `string_remove_at`, `string_remove`, `string_replace`, `string_set_at` |
+| `lib_ds.enlng` | Stack (`create_stack`, `stack_push`, `stack_pop`, `stack_peek`, `stack_is_empty`, `stack_size`), Queue (`create_queue`, `queue_enqueue`, `queue_dequeue`, `queue_peek`, `queue_is_empty`, `queue_size`), Deque (`create_deque`, `deque_push_back`, `deque_pop_front`, `deque_push_front`, `deque_pop_back`, `deque_peek_front`, `deque_peek_back`, `deque_is_empty`, `deque_size`), Priority Queue (`create_priority_queue`, `pq_insert`, `pq_peek_min`, `pq_extract_min`, `pq_size`, `pq_is_empty`), BST (`bst_node`, `bst_insert`, `bst_search`, `bst_min`, `bst_max`), Graph (`create_graph`, `graph_add_node`, `graph_add_edge`, `graph_neighbors`, `graph_has_edge`, `graph_bfs`, `graph_dfs`), Linked Lists (`create_linked_list`, `ll_append`, `ll_prepend`, `ll_find`, `ll_to_list`, `ll_size`; `create_doubly_linked_list`, `dll_append`, `dll_prepend`, `dll_to_list`, `dll_to_list_reverse`, `dll_size`), Set (`create_set`, `set_add`, `set_has`, `set_remove`, `set_size`, `set_to_list`, `set_union`, `set_intersection`, `set_difference`), Trie (`create_trie`, `trie_insert`, `trie_search`, `trie_starts_with`), LRU Cache (`create_lru_cache`, `lru_has`, `lru_get`, `lru_put`, `lru_size`), Ring Buffer (`create_ring_buffer`, `ring_push`, `ring_pop`, `ring_is_full`, `ring_is_empty`, `ring_size`) |
+
+::: code
+type enlng
+use "lib_strings.enlng"
+use "lib_ds.enlng"
+
+show to_snake_case("Hello Enlangg") to_camel_case("hi_world")
+show rot13("Enlng") slugify("Fast Native Tool")
+
+remember g as create_graph()
+graph_add_edge(g, "A", "B")
+graph_add_edge(g, "A", "C")
+graph_add_edge(g, "B", "D")
+show graph_bfs(g, "A")
+
+remember lru as create_lru_cache(2)
+lru_put(lru, "k1", 10)
+lru_put(lru, "k2", 20)
+show lru_get(lru, "k1") lru_size(lru)
+lru_put(lru, "k3", 30)
+show lru_has(lru, "k2") lru_has(lru, "k1")
+:::
+
+## Files, Web Text, and In-Memory Tables (`lib_file`, `lib_fs`, `lib_net`, `lib_db`, `lib_enlngdb`)
+
+`lib_file.enlng` adds path parsing, line splitting, CSV, and key-value config utilities on top of built-in file I/O (see Chapter 12), while `lib_fs.enlng` wraps five core helpers (`fs_read`, `fs_write`, `fs_append`, `fs_exists`, `fs_copy`). `lib_net.enlng` handles offline URL, query-string, header, and HTTP request formatting.
+
+`lib_db.enlng` (and its prefixed alias wrapper `lib_enlngdb.enlng`) implements an in-memory relational table engine with joins and snapshot rollback inside `.enlng` programs. For persistent binary `.edb` databases, use the standalone `enlngdb` tool (see Chapter 17).
+
+| Module | Key Functions |
+|---|---|
+| `lib_file.enlng` | `file_read`, `file_write`, `file_append`, `file_exists_check`, `file_read_lines_str`, `file_read_lines`, `file_write_lines`, `file_append_line`, `file_copy`, `file_line_count`, `file_word_count`, `path_basename`, `path_dirname`, `path_extension`, `path_join`, `csv_parse_records`, `csv_serialize_records`, `kv_parse_text`, `kv_serialize_map` |
+| `lib_fs.enlng` | `fs_read`, `fs_write`, `fs_append`, `fs_exists`, `fs_copy` |
+| `lib_net.enlng` | `parse_url`, `build_url`, `build_query_string`, `parse_query_string`, `create_headers`, `header_set`, `header_get`, `format_headers_block`, `http_status_text`, `create_http_request`, `serialize_http_request`, `create_rest_client`, `rest_prepare_get`, `rest_prepare_post`, `create_webhook_payload`, `packet_encode`, `packet_decode` |
+| `lib_db.enlng` | `db_connect`, `db_create_table`, `db_drop_table`, `db_list_tables`, `db_count`, `db_insert`, `db_find_all`, `db_find_where`, `db_find_one`, `db_update_where`, `db_delete_where`, `db_select_columns`, `db_limit`, `db_order_by`, `db_inner_join`, `db_transaction_begin`, `db_transaction_commit`, `db_transaction_rollback`, `db_export_csv` |
+| `lib_enlngdb.enlng` | `enlngdb_connect`, `enlngdb_create_table`, `enlngdb_insert`, `enlngdb_find_all`, `enlngdb_find_where`, `enlngdb_update_where`, `enlngdb_delete_where` |
+
+::: code
+type enlng
+use "lib_file.enlng"
+use "lib_fs.enlng"
+use "lib_net.enlng"
+use "lib_enlngdb.enlng"
+
+show path_basename("/a/b/app.enlng") path_extension("app.enlng")
+remember u as parse_url("https://api.local:8443/v1?q=1#top")
+show u["host"] u["port"] u["query"] u["fragment"]
+
+fs_write("demo.txt", "a=1\nb=2")
+show kv_parse_text(fs_read("demo.txt"))["b"]
+delete_file("demo.txt")
+
+remember db as enlngdb_connect("shop")
+enlngdb_create_table(db, "items", ["id", "name", "price"])
+enlngdb_insert(db, "items", {"name": "Pen", "price": 5})
+enlngdb_insert(db, "items", {"name": "Pad", "price": 20})
+remember h as enlngdb_find_where(db, "items", "price", ">", 10)
+show h[0]["name"]
+:::
+
+## Vector Math and Coordination Primitives (`lib_ml`, `lib_concurrency`)
+
+`lib_ml.enlng` provides vector arithmetic, normalization, activation functions, and simple inference helpers (not a training framework). `lib_concurrency.enlng` provides cooperative data structures (task queues, worker pools, channels, mutexes, promises, and event emitters); unlike `run together:` (see Chapter 14), these structures run in ordinary single-threaded state without spawning OS threads.
+
+| Module | Key Functions |
+|---|---|
+| `lib_ml.enlng` | `vec_dot`, `vec_norm`, `vec_add`, `vec_sub`, `vec_scale`, `cosine_similarity`, `euclidean_distance`, `sigmoid`, `relu`, `leaky_relu`, `min_max_normalize`, `linear_regression_predict`, `gini_impurity_binary`, `predict_knn1` |
+| `lib_concurrency.enlng` | `create_task_queue`, `task_queue_push`, `task_queue_pop`, `task_queue_size`, `task_queue_is_empty`, `task_queue_clear`, `create_worker_pool`, `worker_pool_dispatch`, `worker_pool_step`, `worker_pool_completed_count`, `worker_pool_pending_count`, `create_channel`, `channel_send`, `channel_receive`, `channel_is_full`, `channel_is_empty`, `channel_close`, `channel_size`, `create_mutex`, `mutex_acquire`, `mutex_release`, `mutex_is_locked`, `mutex_owner`, `create_promise`, `promise_resolve`, `promise_reject`, `promise_is_settled`, `promise_is_fulfilled`, `promise_is_rejected`, `promise_value`, `promise_error`, `create_event_emitter`, `event_on`, `event_emit`, `event_listener_count` |
+
+::: code
+type enlng
+use "lib_ml.enlng"
+use "lib_concurrency.enlng"
+
+show vec_dot([1, 2, 3], [4, 5, 6]) relu(-3) sigmoid(0)
+remember pts as []
+append(pts, {"x": 0, "y": 0, "label": "cat"})
+append(pts, {"x": 10, "y": 10, "label": "dog"})
+show predict_knn1(pts, 9, 8)
+
+remember ch as create_channel(2)
+show channel_send(ch, "job1") channel_send(ch, "job2")
+show channel_send(ch, "job3") channel_receive(ch)
+
+remember pr as create_promise()
+promise_resolve(pr, 42)
+show promise_is_fulfilled(pr) promise_value(pr)
+:::
+
+## Real Pitfalls
+
+Misspelling a standard library filename causes a load error at parse time because `use` searches the working folder, package directories, and toolchain library path.
+
+::: err
+type enlng
+use "lib_does_not_exist.enlng"
+:::
+
+In `lib_ml.enlng`, `predict_knn1` accesses `.x`, `.y`, and `.label` fields on each item; passing raw `[x, y, label]` lists fails when reading `.x`.
+
+::: err
+type enlng
+use "lib_ml.enlng"
+
+remember bad_pts as [[0, 0, "cat"]]
+show predict_knn1(bad_pts, 1, 1)
+:::
+
+Notice also that `lib_strings.enlng` defines `count(arg1, arg2)`, which shares a name with the built-in `count` keyword when used in prefix form (`count of`). Call `string_count(source, target)` or `count_occurrences(source, target)` to avoid ambiguity.
+
+## Practice Exercises
+
+- Use `lib_ds.enlng` to insert five words into a `create_trie()` and test `trie_search` and `trie_starts_with` for three prefixes.
+- Use `lib_file.enlng` to parse a multi-line CSV string with `csv_parse_records`, load the rows into `lib_db.enlng`, and sort them with `db_order_by`.
+- Combine `lib_math.enlng` and `lib_ml.enlng` to normalize a list of five scores with `min_max_normalize` and compute `math_mean` and `math_std_dev` before and after scaling.

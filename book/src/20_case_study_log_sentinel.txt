@@ -1,0 +1,230 @@
+# Case Study: Building Log Sentinel
+
+## Goal and Architecture
+
+Toy snippets teach syntax; real programs wire features together. In `examples/log_sentinel.enlng`, Enlangg builds an HTTP access-log analyzer and brute-force detector in under 280 lines. In this chapter we dissect its architecture and run each subsystem live.
+
+Log Sentinel's pipeline has five stages:
+
+| Stage | Enlangg Feature | Role |
+|---|---|---|
+| 1. Math FFI | `from "libm" as "sqrt"` | Exact C `double sqrt(double)` |
+| 2. Line parser | `regex_groups` + `try`/`on error` | Extract IP, method, route, ms |
+| 3. Aggregation | `class EndpointStats` | Per-route hits, P95, std-dev |
+| 4. Threat scan | `every ... in ... where` | Flag IPs with >= 4 auth fails |
+| 5. Reporting | `to_json_pretty`, `from_json` | Save and verify JSON report |
+
+## Stage 1: Native C Math FFI and Helpers
+
+Enlangg can bind directly to native C libraries without writing C wrappers. Below, `c_sqrt` binds `sqrt` from `"libm"` (`ucrtbase.dll`/`msvcrt.dll` on Windows, `libm.so.6` on Linux, `libSystem.B.dylib` on macOS). Every FFI parameter needs a `check that <param> is a <kind>` line, and the return type is declared with `give a <kind>`.
+
+::: code
+type enlng
+
+function c_sqrt with x from "libm" as "sqrt":
+    check that x is a decimal
+    give a decimal
+
+function round2 with value:
+    check that value is a number
+    remember scaled as round(value times 100.0)
+    give scaled divided by 100.0
+
+show round2(c_sqrt(2.0))
+show round2(c_sqrt(125.0))
+:::
+
+## Stage 2: The EndpointStats Class
+
+Each unique route gets an `EndpointStats` instance. Notice how every field read or increment inside a method uses `of self` (`hits of self increases by 1`), and internal method calls use `ask self to avg_ms`.
+
+The `outlier_count` method uses a natural-language comprehension (`every ms in latencies of self where ms is greater than threshold`) to count latency spikes more than two standard deviations above the mean.
+
+::: code
+type enlng
+
+function c_sqrt with x from "libm" as "sqrt":
+    check that x is a decimal
+    give a decimal
+
+function round2 with value:
+    remember scaled as round(value times 100.0)
+    give scaled divided by 100.0
+
+class EndpointStats:
+    remember route as "/"
+    remember hits as 0
+    remember errors as 0
+    remember auth_fails as 0
+    remember total_ms as 0.0
+    remember latencies as []
+
+    method record with status, ms:
+        hits of self increases by 1
+        total_ms of self increases by ms
+        when status is at least 500:
+            errors of self increases by 1
+        when status is 401 or status is 403:
+            auth_fails of self increases by 1
+        append(latencies of self, ms)
+
+    method avg_ms:
+        when hits of self is 0:
+            give 0.0
+        give (total_ms of self) divided by (hits of self)
+
+    method p95_ms:
+        remember s as copy(latencies of self)
+        remember n as len(s)
+        when n is 0:
+            give 0.0
+        sort s
+        remember idx as to_number(floor((n minus 1) times 0.95))
+        give s[idx]
+
+    method std_dev_ms:
+        remember n as len(latencies of self)
+        when n is at most 1:
+            give 0.0
+        remember mean as ask self to avg_ms
+        remember sq as 0.0
+        for each ms in latencies of self:
+            remember d as ms minus mean
+            sq increases by (d times d)
+        give c_sqrt(sq divided by n)
+
+    method health_grade:
+        remember avg as ask self to avg_ms
+        remember p95 as ask self to p95_ms
+        when errors of self times 100.0 / hits of self >= 15.0:
+            give "CRITICAL"
+        when p95 >= 400:
+            give "DEGRADED"
+        when auth_fails of self >= 4:
+            give "ALERT"
+        give "HEALTHY"
+
+remember st as new EndpointStats with route as "/api/search"
+tell st to record with 200, 90
+tell st to record with 200, 95
+tell st to record with 200, 480
+show round2(ask st to avg_ms)
+show ask st to p95_ms
+show round2(ask st to std_dev_ms)
+show ask st to health_grade
+:::
+
+## Stage 3: Regex Parsing, Try/On Error, and Match
+
+Real server logs contain corrupt lines and non-numeric fields. Log Sentinel matches each trimmed line against a regular expression (`^([^ ]+) (GET|POST) ([^ ]+) (\d+)` in our focused slice, plus latency and byte groups in `examples/log_sentinel.enlng`), skips non-matching lines (`when parts is null: skip`), and wraps `to_number(...)` inside `try:` / `on error:` so any bad numeric field increments `malformed_lines` without crashing the analyzer. It also uses `when the bucket is:` to classify HTTP status codes into `2xx`--`5xx`.
+
+::: code
+type enlng
+
+remember log_lines as [
+    "198.51.100.10 GET /api/health 200 4 128",
+    "203.0.113.42 POST /api/login 401 42 210",
+    "CORRUPT_LOG_ENTRY missing fields",
+    "198.51.100.42 POST /api/checkout 502 620 340"
+]
+remember pat as "^([^ ]+) (GET|POST) ([^ ]+) (\\d+)"
+remember mix as {"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0}
+remember valid as 0
+remember bad as 0
+
+for each line in log_lines:
+    remember parts as regex_groups(pat, trim(line))
+    when parts is null:
+        bad increases by 1
+        skip
+    try:
+        remember status as to_number(parts[4])
+        valid increases by 1
+        remember bucket as to_number(floor(status / 100))
+        when the bucket is:
+            2: mix["2xx"] increases by 1
+            3: mix["3xx"] increases by 1
+            4: mix["4xx"] increases by 1
+            5: mix["5xx"] increases by 1
+    on error:
+        bad increases by 1
+
+show f"valid={valid} bad={bad} 2xx={mix[\"2xx\"]}"
+show f"4xx={mix[\"4xx\"]} 5xx={mix[\"5xx\"]}"
+:::
+
+## Stage 4: JSON Serialization and Round-Trip Check
+
+Once routes and brute-force alerts are compiled into a map, `to_json_pretty(report)` formats the JSON output and `from_json(...)` parses it back to verify structural integrity before exiting.
+
+::: code
+type enlng
+
+remember report as {
+    "service": "Enlangg Log Sentinel",
+    "valid_requests": 29,
+    "malformed_lines": 2,
+    "degraded_routes": ["/api/checkout (CRITICAL)"],
+    "alerts": [{"ip": "203.0.113.42", "fails": 4}]
+}
+remember text as to_json_pretty(report)
+remember back as from_json(text)
+remember ok as back["valid_requests"] is 29
+show "roundtrip=" ok "alerts=" len(back["alerts"])
+:::
+
+To run the full program on its built-in sample log or on a real file:
+
+::: sh
+enlng run examples/log_sentinel.enlng
+enlng run examples/log_sentinel.enlng access.log report.json
+:::
+
+## Common Pitfalls
+
+### Pitfall 1: Bare field names inside a method
+
+Inside a `class` method, fields belong to `self`. Writing `hits` instead of `hits of self` fails with an undefined-variable `RuntimeError`.
+
+::: err
+type enlng
+
+class Counter:
+    remember hits as 0
+    method show_hits:
+        show hits
+
+remember c as new Counter
+tell c to show_hits
+:::
+
+### Pitfall 2: Wrong argument kind for C FFI
+
+Declaring `check that x is a decimal` enforces a runtime `is_kind` check. Passing text `"oops"` raises a `RuntimeError` instead of corrupting the C call stack.
+
+::: err
+type enlng
+
+function c_sqrt with x from "libm" as "sqrt":
+    check that x is a decimal
+    give a decimal
+
+show c_sqrt("oops")
+:::
+
+### Pitfall 3: Converting regex_groups output without a null check
+
+When a pattern does not match, `regex_groups` returns `null`, and `parts[1]` evaluates to `null`. Passing `null` into `to_number` fails; always guard with `when parts is null: skip`.
+
+::: err
+type enlng
+
+remember parts as regex_groups("^(\\d+)$", "abc")
+show to_number(parts[1])
+:::
+
+## Practice Exercises
+
+- **Exercise 1 — Client Error Tracking:** Extend `EndpointStats` to track `client_errors` (`status >= 400 and status < 500`) and include `client_error_rate_pct` in the JSON report.
+- **Exercise 2 — CSV Export:** Use `to_csv(rows)` in `examples/log_sentinel.enlng` to write a summary CSV table alongside the JSON report.
+- **Exercise 3 — Top-K Slowest Routes:** Sort `endpoint_reports` by `p95_ms` descending using `sort_by` and print the three slowest routes.

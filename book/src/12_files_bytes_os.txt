@@ -1,0 +1,135 @@
+# Files, Bytes, Time, and the OS
+
+Programs often interact with standard input, text and binary files, folders, command-line arguments, environment variables, dates, and external shell commands. This chapter covers Enlng's built-in I/O and OS primitives defined in `src/enlng_runtime.h`.
+
+## Reading Standard Input (`ask`, `read_line`, `read_all_input`)
+
+Use `ask name "Prompt: "` (`input` is a synonym) to print an optional prompt, read one line from standard input (up to 1,023 bytes, stripping `\r` and `\n`), and bind the text to `name`. Remember that `ask` returns **text** (not a number), and returns `""` at end-of-input; convert numeric input with `to_number(...)` (see Chapter 3).
+
+Because `ask name` is a binding statement, using it inside a `when` or loop creates `name` inside that block's scope. For reading lines in a loop without prompts, use `read_line()` (returns `null` at EOF, with no 1,023-byte limit) or `read_all_input()` (reads all remaining input as one string).
+
+::: code stdin=Ada\n3
+type enlng
+ask user "Name: "
+ask raw "Count: "
+remember n as to_number(raw)
+show f"{user}: {n * 2}"
+:::
+
+::: code stdin=one\ntwo
+type enlng
+remember line as read_line()
+while line is not null:
+    show line
+    line = read_line()
+:::
+
+## Text Files and Binary Bytes
+
+Enlng separates simple text-file helpers from explicit binary byte I/O:
+
+| Function / Statement | Behavior |
+| --- | --- |
+| `write_file(path, text)` | Writes `text` (overwrites); returns `true` or `false` |
+| `append_file(path, text)` | Appends `text` to file; returns `true` or `false` |
+| `read_file(path)` | Returns file contents as text, or `""` if missing |
+| `file_exists(path)` | Returns `true` if `path` can be opened for reading |
+| `file_size(path)` | Returns byte length as whole number, or `-1` if missing |
+| `rename_file(from, to)` | Renames or moves a file; returns `true` or `false` |
+| `delete_file(path)` | Deletes a file or **empty** folder; returns `true`/`false` |
+| `read bytes from path` | Returns list of byte integers (`0..255`), or fails |
+| `write data to path` | Writes list of bytes (`0..255`) or `to_text(data)`, or fails |
+
+Notice the error-handling difference: `read_file` returns `""` when a file is absent, whereas `read bytes from path` (or `read_bytes(path)`) raises a catchable `RuntimeError` if the file cannot be opened. Likewise, `write data to path` (or `write_data(data, path)`) writes raw bytes when `data` is a list of whole numbers `0..255` and raises an error if any item is out of range.
+
+::: code
+type enlng
+show write_file("notes.txt", "line 1\n")
+show append_file("notes.txt", "line 2\n")
+show file_exists("notes.txt"), file_size("notes.txt")
+show trim read_file("notes.txt")
+
+write [69, 110, 108, 110, 103] to "tag.bin"
+remember raw as read bytes from "tag.bin"
+show raw, read_file("tag.bin")
+show delete_file("notes.txt"), delete_file("tag.bin")
+:::
+
+## Folders and File Paths
+
+Use folder and path built-ins to build portable paths across Windows, macOS, and Linux:
+
+| Built-in | Purpose |
+| --- | --- |
+| `make_folder(path)` | Creates `path` and missing parent folders; returns `bool` |
+| `is_folder(path)` | Returns `true` if `path` is an existing directory |
+| `list_folder(path)` | Returns sorted list of names (excluding `.` and `..`) |
+| `current_folder()` | Returns current working directory (`/` separators) |
+| `path_join(a, b)` | Joins `a` and `b` cleanly (`b` wins if absolute) |
+| `path_basename(p)` | File name part after the last `/` or `\` |
+| `path_dirname(p)` | Parent folder part before the last `/` or `\` |
+| `path_extension(p)` | Extension including `.` (e.g. `".txt"`), or `""` |
+
+Note that `list_folder(path)` throws a catchable `RuntimeError` if `path` is not an existing folder.
+
+::: code
+type enlng
+show make_folder("work/sub")
+show is_folder("work/sub")
+show write_file(path_join("work/sub", "a.txt"), "ok")
+show list_folder("work/sub")
+show path_basename("work/sub/a.txt")
+show path_dirname("work/sub/a.txt")
+show path_extension("work/sub/a.txt")
+show delete_file("work/sub/a.txt")
+show delete_file("work/sub"), delete_file("work")
+:::
+
+## Arguments, Environment, Time, and OS Commands
+
+- **`arguments()`** returns a list of the command-line strings passed after your script path (`enlng run app.enlng alpha beta` gives `["alpha", "beta"]`).
+- **`env(name)`** returns the value of environment variable `name`, or `null` if it is not set.
+- **`os_name()`** returns `"windows"`, `"mac"`, or `"linux"`.
+- **`time_now()`** returns Unix epoch seconds; **`time_ms()`** returns milliseconds; **`sleep(secs)`** pauses for whole seconds.
+- **`format_time(secs, pattern)`** formats local time using standard `strftime` codes (`"%Y-%m-%d %H:%M"`).
+- **`date_parts(secs)`** returns a map with keys `"year"`, `"month"`, `"day"`, `"hour"`, `"minute"`, `"second"`, `"weekday"`, and `"day_of_year"`.
+- **`make_time(parts)`** converts a map (`year`, `month`, `day`, optional `hour`/`minute`/`second`) back into local epoch seconds.
+- **`run_command(cmd)`** executes `cmd` via the system shell (merging stderr into stdout with `2>&1`) and returns `{"code": exit_code, "output": text}`.
+
+::: code
+type enlng
+show arguments()
+show env("NO_SUCH_VAR_12345")
+remember dt as {"year": 2026, "month": 11, "day": 1}
+remember stamp as make_time(dt)
+show format_time(stamp, "%Y-%m-%d")
+remember parts as date_parts(stamp)
+show parts.year, parts.month, parts.day, parts.weekday
+remember res as run_command("echo enlng_ok")
+show res.code, trim res.output
+:::
+
+## Real Pitfalls
+
+Trying to write a number outside `0..255` with `write ... to`, reading bytes from a missing file, or listing a nonexistent folder raises a `RuntimeError` unless wrapped in `try` (see Chapter 10):
+
+::: err
+type enlng
+write [10, 300] to "bad_bytes.bin"
+:::
+
+::: err
+type enlng
+remember b as read bytes from "missing_file_xyz.bin"
+:::
+
+::: err
+type enlng
+show list_folder("no_such_dir_xyz")
+:::
+
+## Practice Exercises
+
+- Write a script that reads `arguments()`, treats the first argument as a file path, counts its lines and bytes (`file_size`), and prints a summary.
+- Copy a binary file in 10 lines of Enlng using `read bytes from` and `write ... to`, then verify both files have identical lengths.
+- Use `time_now()`, `date_parts()`, and `format_time()` to print today's weekday and ISO date, then check `run_command` exit code `0`.

@@ -1,0 +1,139 @@
+# Native C FFI
+
+Enlangg can call functions directly from shared C libraries without writing wrapper C code or recompiling the toolchain. Native C declarations work identically under the Register Bytecode VM (`enlng run`) and the `gcc` native compiler (`enlng run --native` and `enlng build`).
+
+## Grammar and Library Resolution
+
+A C library function is declared with `function ... from "<lib>"` (optionally with `as "<c_symbol>"` to rename the Enlangg wrapper) and an indented signature block made exclusively of `check` and `give` lines:
+
+::: src
+function <name> [with <p1>, <p2> | (<p1>, <p2>)] from "<lib>" [as "<c_symbol>"]:
+    check [that] <p1> is [a|an] <kind>
+    check [that] <p2> is [a|an] <kind>
+    give [a|an] <kind> | give nothing | give void
+:::
+
+Rules enforced by `src/enlng_parser.c` and `src/enlng_runtime.h`:
+
+- **Every parameter must be checked once:** Missing a `check` line, checking the same parameter twice, or naming an unknown parameter is a syntax error at parse time.
+- **No defaults or body statements:** Default parameter values are rejected, and only `check` and one optional `give` line (which defaults to `nothing`/`void`) are allowed inside the block.
+- **Match C ABI widths:** On 32-bit platforms `small number` (`int32_t`) matches C `int` and `long`, while `whole number` (`int64_t`) matches C `long long` (`llabs`, `strtoll`).
+- **Maximum 6 arguments:** `enlng_ffi_call` supports 0 to 6 parameters per C function.
+- **Cross-platform aliases:** `"libm"` / `"m"` and `"libc"` / `"c"` resolve automatically to `ucrtbase.dll` (falling back to `msvcrt.dll`) on Windows, `libm.so.6` / `libc.so.6` on Linux, and `libSystem.B.dylib` on macOS. Custom library paths also probe `<name>.dll` on Windows.
+- **Caching & browser limit:** Up to 64 shared libraries and 256 resolved symbols are cached per process. Native C calls are disabled in the browser WebAssembly build (`__EMSCRIPTEN__`).
+
+## Supported FFI Kinds
+
+| Enlangg FFI Kind | C ABI Type | Accepted Inputs / Return Behavior |
+|---|---|---|
+| `whole number` | `int64_t` | Whole number (`ENLNG_VAL_INT`) / returns integer |
+| `small number` | `int32_t` | Whole number (`ENLNG_VAL_INT`) / sign-extended to 64-bit int |
+| `number` or `decimal` | `double` | Float or integer promoted to `double` / returns decimal |
+| `text` | `const char *` | Text or `null` (`NULL`) / returns text or `null` |
+| `pointer` | `void *` | `null` (`0`) or integer address / returns int address or `null` |
+| `nothing` or `void` | `void` | Return declaration only / returns `null` |
+
+## Calling `libm` and `libc` Live
+
+The examples below run identically under `enlng run` and `enlng run --native`. On `enlng run`, `enlng_vm.c` dispatches through `enlng_ffi_call`; on `--native`, `enlng_codegen.c` emits `emit_ffi_function()` with a direct typed C function pointer call.
+
+::: code
+type enlng
+
+function cos with x from "libm":
+    check that x is a decimal
+    give a decimal
+
+function pow with base, exp from "libm":
+    check that base is a decimal
+    check that exp is a decimal
+    give a decimal
+
+function c_sqrt with v from "libm" as "sqrt":
+    check that v is a number
+    give a number
+
+show "cos(0.0)       =" cos(0.0)
+show "pow(2.0, 10.0) =" pow(2.0, 10.0)
+show "c_sqrt(81.0)   =" c_sqrt(81.0)
+:::
+
+Using `"libc"` and `as "<c_symbol>"` lets you bind standard C string and integer functions while keeping clean Enlangg names.
+
+::: code
+type enlng
+
+function c_strcmp with a, b from "libc" as "strcmp":
+    check that a is a text
+    check that b is a text
+    give a small number
+
+function c_abs with n from "libc" as "abs":
+    check that n is a small number
+    give a small number
+
+function c_llabs with n from "libc" as "llabs":
+    check that n is a whole number
+    give a whole number
+
+show "strcmp:" c_strcmp("abc", "abc")
+show "abs:" c_abs(-42)
+show "llabs:" c_llabs(-9000000000000)
+:::
+
+## Error Handling and `--native` Parity
+
+Missing libraries or missing symbols do not crash the process; `enlng_ffi_sym()` throws a runtime error that `try:` / `on error as` catches identically in both VM and native builds.
+
+::: code
+type enlng
+
+function missing_fn from "libc" as "no_such_enlng_sym":
+    give nothing
+
+try:
+    missing_fn()
+on error as problem:
+    show "Caught:" problem
+:::
+
+Type errors are caught twice: statically before execution when the parser can prove the literal kind is wrong (`KindError`, see Chapter 10), and dynamically at call time inside the generated `check` guards and `enlng_ffi_call`.
+
+## Real Pitfalls
+
+Forgetting a `check` declaration for any parameter fails at parse time before the program runs.
+
+::: err
+type enlng
+
+function sin with x from "libm":
+    give a decimal
+:::
+
+Giving an FFI parameter a default value is rejected by the parser because C ABI signatures have fixed arity.
+
+::: err
+type enlng
+
+function c_abs with n as 0 from "libc" as "abs":
+    check that n is a small number
+    give a small number
+:::
+
+Passing a value of the wrong kind (such as text where `small number` is checked) fails with a `KindError`.
+
+::: err
+type enlng
+
+function c_abs with n from "libc" as "abs":
+    check that n is a small number
+    give a small number
+
+show c_abs("forty-two")
+:::
+
+## Practice Exercises
+
+- Bind `floor`, `ceil`, and `atan2` from `"libm"` and verify their results match Enlangg's built-in `floor` and `ceil` under both `enlng run` and `enlng run --native`.
+- Wrap `strchr` or `strstr` from `"libc"` returning a `pointer`, and test what happens when the substring is absent (`null`) versus present (a non-zero integer address).
+- Compile a small shared library (`.dll` or `.so`) with a C function taking two `int64_t` values and returning their GCD, then call it from Enlangg using `from "./mygcd"`.

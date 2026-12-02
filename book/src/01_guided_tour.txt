@@ -1,0 +1,144 @@
+# A Guided Tour of Enlng
+
+This chapter introduces Enlng's core philosophy, the mandatory `type enlng` file guard, and your first working programs. You will also learn the three ways to run Enlng code: the built-in Register Bytecode VM, native C99 compilation via `gcc`, and the browser WebAssembly playground.
+
+## A bridge, not a barrier
+
+Enlng is designed to be **a bridge, not a barrier** between human intent and native machine execution. You can write a program in plain English sentences, in compact symbols like `=` and `+`, or in any mix of the two, and both forms compile to the same abstract syntax tree (AST).
+
+Enlng (`enlng`) sits at the center of a seven-tool pure-C99 suite (Edition `5.7.5`):
+
+| Tool | Purpose |
+|---|---|
+| `enlng` | Core language: Register VM, C99 compiler, REPL, debugger, LSP |
+| `enlngdb` | Zero-SQL conversational database engine (`.edb` files) |
+| `enlngf` | Web markup and desktop GUI engine (generates HTML) |
+| `enlngd` | Design tokens and styling engine (generates CSS) |
+| `enlngs` | Client-side page behaviour engine (generates JavaScript) |
+| `enlngm` | Mobile UI preview and build engine |
+| `enlangg` | Unified front door that dispatches by file extension |
+
+## The `type enlng` guard
+
+Every `.enlng` source file must start with the domain guard `type enlng` as its first non-blank, non-comment statement. Because the Enlangg suite uses six distinct `.enlng*` file formats, the parser rejects any file whose first statement is missing `type enlng` or names another domain.
+
+- Comments starting with `#` and blank lines may appear before `type enlng`.
+- No variable declaration, expression, or `use` statement may appear before it.
+
+## Your first programs
+
+Here is a minimal calculation written in Plain English, followed by the exact same logic in Compact Symbolic form:
+
+::: code
+type enlng
+
+remember price as 40
+remember quantity as 3
+remember total as price times quantity
+show "Total:" total
+:::
+
+And the compact symbolic equivalent:
+
+::: code
+type enlng
+
+price = 40
+quantity = 3
+total = price * quantity
+show "Total:" total
+:::
+
+Both programs print `Total: 120`. Notice that `show` prints any number of space-separated expressions on one line followed by a newline, and neither form requires braces or semicolons.
+
+To read a line of text from standard input, use `ask` (or `input`) with a variable name and an optional prompt string:
+
+::: code stdin=Asha
+type enlng
+
+ask name "Your name: "
+show "Hello," name
+:::
+
+Here is a complete small program combining a function (`to_f`), a `for` range loop, and a conditional `when` check (all covered in detail in Chapters 2 through 5) to print a Celsius-to-Fahrenheit table:
+
+::: code
+type enlng
+
+function to_f with c:
+    give (c * 9 / 5) + 32
+
+for c from 0 to 40 by 10:
+    remember f as to_f(c)
+    when f >= 86:
+        show c "C =" f "F (warm)"
+    otherwise:
+        show c "C =" f "F"
+:::
+
+## Three ways to run Enlng
+
+Once a file passes the lexer (`src/enlng_lexer.c`) and recursive-descent parser (`src/enlng_parser.c`), the same AST can execute on three targets backed by one shared C99 runtime:
+
+| Mode | Command | Engine |
+|---|---|---|
+| Bytecode VM | `enlng run app.enlng` | Register Bytecode VM (`src/enlng_vm.c`) |
+| Direct run | `enlng app.enlng` | Same Register Bytecode VM |
+| Native C99 | `enlng run --native app.enlng` | Transpiles to ANSI C99, builds via `gcc` |
+| Native EXE | `enlng build app.enlng -o app` | Standalone native executable via `gcc` |
+| C source | `enlng emit-c app.enlng` | Prints generated ANSI C99 code |
+| REPL / Debug | `enlng` or `enlng debug app.enlng` | Interactive AST interpreter |
+| Playground | Browser (`website/playground.html`) | WebAssembly (`enlng_engine.wasm`) |
+
+### 1. The Register Bytecode VM (`enlng run`)
+
+By default, `enlng run` compiles the AST in memory to flat register bytecode and executes it on a pure-C99 Register Bytecode VM with computed-goto dispatch, unboxed 64-bit integer fast paths, automatic BigInt promotion, and a mark-and-sweep garbage collector. It requires no C compiler installed.
+
+### 2. Native C99 via `gcc` (`--native` and `build`)
+
+With `gcc` on your `PATH`, `enlng run --native app.enlng` emits pure ANSI C99 code, links the embedded runtime header, compiles with `gcc -O2 -std=c99`, runs the binary, and deletes temporary build files. To distribute a standalone executable that needs no Enlng installation, use `enlng build`:
+
+::: sh
+enlng --version
+enlng run hello.enlng
+enlng run --native hello.enlng
+enlng build hello.enlng -o hello.exe
+enlng emit-c hello.enlng
+:::
+
+Both the Register VM and the `--native` C99 backend share the same runtime semantics: identical `stdout`, exit codes, BigInt promotion, `freeze` checks, and `try`/`on error` handling. On desktop builds, call depth is bounded at `20000` frames (`INTERP_MAX_DEPTH`) so runaway recursion reports a clean error instead of overflowing the OS stack.
+
+### 3. The WebAssembly Playground
+
+The online playground (`website/playground.html`) runs the real C99 interpreter compiled with Emscripten to WebAssembly (`enlng_engine.wasm`) inside a dedicated browser Web Worker (`enlng_worker.js`). Nothing is sent to a server. To keep browser tabs responsive, the WASM build uses a `800`-frame call limit and a 15-second worker timeout, and persists files created during a session in an in-memory `/work` filesystem.
+
+## Real pitfalls
+
+Forgetting `type enlng` on the first statement stops compilation immediately with a `[DOMAIN ERROR]`:
+
+::: err
+remember x as 10
+show x
+:::
+
+Writing a different domain name after `type` is also rejected before anything runs:
+
+::: err
+type python
+
+show 42
+:::
+
+Using an unrecognized output verb such as `say` instead of `show`, `display`, or `print` produces a clear `SyntaxError` with suggestions:
+
+::: err
+type enlng
+
+say "hello"
+:::
+
+## Practice exercises
+
+- **Exercise 1:** Write a file starting with `# My first script` followed by `type enlng` that asks for a city name and prints `Welcome to <city>!`. Run it with both `enlng run` and `enlng run --native`.
+- **Exercise 2:** Convert the Celsius-to-Fahrenheit program above into pure Plain English (replacing `*`, `/`, `+`, `>=`, and `to_f(c)` with `times`, `divided by`, `plus`, `is at least`, and `to_f with c`).
+- **Exercise 3:** Run `enlng emit-c` on a 4-line program and inspect how `remember` variables receive a `v_` prefix in the generated C99 code.

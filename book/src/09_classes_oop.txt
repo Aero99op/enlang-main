@@ -1,0 +1,154 @@
+# Classes and Object-Oriented Programming
+
+Classes group fields and methods into reusable blueprints with single or multiple inheritance. This chapter covers defining a `class`, creating objects with `new`, reading and changing fields with `.`, calling methods with `call`, `tell`, and `ask`, C3 multiple inheritance, `call ... from Parent on obj`, `is a Class`, and Enlng's exact OOP rules and limits.
+
+## Defining a Class and Creating Objects
+
+A class is declared at the top level of a file with `class Name:` (`blueprint` and `model` are synonyms). Inside the class block, every line must be either a field with a default value (`remember field as value`) or a method (`method name ...:`).
+
+| Operation | Plain English | Symbolic / Alternate |
+| --- | --- | --- |
+| Declare class | `class Dog:` | `blueprint Dog:` / `model Dog:` |
+| Declare field | `remember age as 1` | `remember age = 1` |
+| Declare method | `method sit:` / `method add with n:` | `method add(n):` |
+| Create object | `new Dog with age as 3` | `instantiate Dog with age = 3` |
+| Read / set field | `age of d` / `change age of d to 4` | `d.age` / `d.age = 4` |
+| Call method | `tell d to bark` / `ask d to age` | `call bark on d` |
+
+Every method automatically receives `self` as its hidden first parameter, referring to the object on which the method was called. Notice that `.` accesses **fields** on the object (`d.age`), whereas methods are always invoked with `call`, `tell`, or `ask` — never `d.bark()`.
+
+::: code
+type enlng
+class Counter:
+    remember label as "steps"
+    remember value as 0
+
+    method bump with amount:
+        self.value += amount
+        give self.value
+
+    method summary:
+        give f"{self.label}: {self.value}"
+
+remember c as new Counter with label as "score"
+tell c to bump with 5
+show ask c to bump with 2
+show c.label, call summary on c
+:::
+
+Under the hood, `new Counter` creates a map carrying `"__class": "Counter"` alongside the class's fields, so `c.value`, `value of c`, and `c["value"]` all read and update the same slot.
+
+## Inheritance and C3 Method Resolution (MRO)
+
+A class can inherit fields and methods from one or more existing classes using `inherits from` (or `extends`). Parent classes must be defined **before** the child class that inherits from them.
+
+::: src
+class Child inherits from LeftParent, RightParent:
+:::
+
+Enlng computes each class's Method Resolution Order (MRO) using **C3 linearization** (`oop_build_mro` in `src/enlng_parser.c`):
+
+- The child appears first, followed by a merge of the parents' MROs and the parent list `[LeftParent, RightParent]` from left to right.
+- A parent class never appears before any of its own subclasses, and left-to-right parent order is preserved wherever two classes are unrelated.
+- If two parents list shared ancestors in contradictory orders, compilation stops with a `SyntaxError`.
+
+When `new Child` runs, fields are initialized from the base classes up to `Child`, so a closer class's default overrides an ancestor's default. When a method is called, Enlng searches the MRO from front to back and runs the first matching method.
+
+::: code
+type enlng
+class Animal:
+    remember legs as 4
+    method sound:
+        give "..."
+
+class Flyer:
+    remember legs as 2
+    method sound:
+        give "flap"
+
+class Duck inherits from Animal, Flyer:
+    remember name as "Donald"
+    method sound:
+        give "quack"
+    method describe:
+        give f"{self.name} ({self.legs} legs)"
+
+remember d as new Duck
+show call sound on d
+show call sound from Flyer on d
+show call sound from Animal on d
+show ask d to describe
+:::
+
+Use `call method from Parent on obj [with ...]` to bypass an override and invoke a specific ancestor's implementation directly.
+
+## Checking Object Types with `is a`
+
+To test whether an object is an instance of a class or any of its subclasses, use `obj is a Class` (or `is an Class`, or `is not a Class`). Enlng walks the object's class MRO, so `d is an Animal` and `d is a Flyer` are both `true` for a `Duck`.
+
+::: code
+type enlng
+class Vehicle:
+    remember wheels as 4
+
+class Bike inherits from Vehicle:
+    remember wheels as 2
+
+remember b as new Bike
+show b is a Bike, b is a Vehicle, b is not a Bike
+:::
+
+## Exact OOP Rules and Limits
+
+The parser enforces the following rules in `src/enlng_parser.c`:
+
+- **Top-level only:** Classes cannot be defined inside a function, loop, or `when` block.
+- **Unique names & ordering:** Two classes cannot share the same name, and every parent class must be defined before its children.
+- **Hierarchy bounds:** A class may have at most **8** direct parents, and the full C3 MRO may contain at most **32** classes.
+- **No method defaults or named args:** Method parameter lists accept plain names only (`with a, b` or `(a, b)`); default values and `param as value` call arguments are for standalone functions only (see Chapter 8).
+- **No private or static fields:** Every object is an open map with `"__class"`. Any field listed in `new Class with field as val` must exist on the class or one of its parents.
+
+## Real Pitfalls
+
+Calling a method with dot-parentheses `obj.method()` is a syntax error because `.` only reads fields:
+
+::: err
+type enlng
+class Dog:
+    method bark:
+        give "woof"
+remember d as new Dog
+show d.bark()
+:::
+
+Giving a field that the class does not declare, or combining parents whose ancestor order conflicts, fails before the program runs:
+
+::: err
+type enlng
+class A:
+    remember x as 1
+class B:
+    remember y as 2
+class P inherits from A, B:
+    remember p as 3
+class Q inherits from B, A:
+    remember q as 4
+class Bad inherits from P, Q:
+    remember z as 5
+:::
+
+Calling a missing method or passing the wrong number of arguments raises a runtime error that `try` can catch (see Chapter 10):
+
+::: err
+type enlng
+class Box:
+    remember size as 1
+remember b as new Box
+show call open on b
+:::
+
+## Practice Exercises
+
+- Create a `BankAccount` class with `owner` and `balance as 0`, plus `deposit` and `withdraw` methods that refuse negative or overdrawn amounts with `fail`.
+- Build a diamond hierarchy (`Base`, `Left inherits from Base`, `Right inherits from Base`, `Leaf inherits from Left, Right`) and verify which `tag` method wins and how `call tag from Right on leaf` behaves.
+- Write a list of mixed `Circle` and `Square` objects (both inheriting from `Shape`) and sum their areas using `ask s to area`.

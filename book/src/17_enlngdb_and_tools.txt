@@ -1,0 +1,93 @@
+# EnlngDB and the Seven-Tool Suite
+
+The Enlangg toolchain ships seven native C99 executables that work together or standalone. This chapter bridges `.enlng` programs to the `enlngdb` V5 database engine and summarizes the exact capabilities of `enlangg`, `enlngf`, `enlngd`, `enlngs`, and `enlngm`.
+
+## The `enlngdb` V5 Engine Bridge
+
+While `lib_db.enlng` (see Chapter 16) manages in-memory maps inside `.enlng`, `enlngdb` is a standalone database engine with its own conversational query language (`.enlngdb` / `.enlgdb` files). Full query syntax is covered in the companion *EnlngDB Manual*; here we summarize the V5 storage architecture verified from `enlngdb/c/enlngdb.h`:
+
+| V5 Feature | Mechanism in `enlngdb/c/enlngdb.h` |
+|---|---|
+| Binary format (`ENLNG_C_EDB_V5`) | Lazy memory-mapped row loading (`enlngdb_row`) with `ENLNG_END_MARK` truncation check (`"ENLNG_EDB_END_V4"`). |
+| Per-256-row checksums | `lazy_sums` / `base_sums` verify each 256-row block on first read, plus SHA-256 signatures on table schemas (`base_sig`) and extras (`extras_sig`). |
+| Write-ahead log (`.edb-wal`) | Incremental save writes only row diffs (`wal_del`, `wal_set`, `wal_app_from`) tied by 16-byte `file_id`. |
+| Stored hash & range indexes | Up to `ENLNGDB_STORED_MAX` (`8`) stored `(hash, row)` and sorted range indexes (`ENLNGDB_STORED_RANGE`) persisted inside `.edb`. |
+| Foreign keys & actions | `EnlngColumn` stores `ref_table.ref_col` with `on_update` / `on_delete` (`0` refuse, `1` cascade, `2` set null), plus `check_text` and `default_text`. |
+| Security & server | ChaCha20-Poly1305 AEAD file encryption, PBKDF2-HMAC-SHA-256 password hashing, per-table/proc grants, and `enlngdb --serve`. |
+| Memory spill | Past `ENLNGDB_MEMORY` (default half of system RAM), allocations spill to a mapped temp file (`ENLNGDB_SPILL_DIR`). |
+
+An `.enlng` program can invoke `enlngdb` via `run_command` (see Chapter 12) or run `.enlngdb` scripts directly from the CLI. Note that `.enlngdb` scripts are executed by `enlngdb` (or `enlangg db`), not imported with `use`:
+
+::: cmd
+@@ pets.enlngdb
+type enlngdb
+create table pets with name, age
+insert record into pets with name "Momo", age 3
+find records from pets
+@@@
+enlngdb pets.enlngdb
+:::
+
+::: code
+type enlng
+use "lib_db.enlng"
+
+remember db as db_connect("cache")
+db_create_table(db, "pets", ["id", "name"])
+db_insert(db, "pets", {"name": "Momo"})
+show "In-memory rows:" db_count(db, "pets")
+:::
+
+## Overview of the Other Five Tools
+
+The `enlangg` executable is the master dispatcher: it embeds `enlngdb` and the C99 emitter directly while locating `enlng`, `enlngf`, `enlngd`, `enlngs`, and `enlngm` alongside itself (or on `PATH`). Every tool shares the `5.7.5` toolchain version (`src/enlangg_version.h`).
+
+| Tool | File Types | Primary Commands (Verified from C) |
+|---|---|---|
+| `enlangg` | All 6 extensions | `run [--aot]`, `compile`, `emit-c`, `fmt`, `pkg`, `db`, `f`, `d`, `s`, `m`, `studio` |
+| `enlngf` | `.enlngf`, `.enlgf` | `<file>`/`run`/`gui` (Win32 window), `serve [--port 3000]` (WinSock2 HTTP), `build [-o out.html]` |
+| `enlngd` | `.enlngd`, `.enlgd` | `<file>`/`inspect` (token table), `compile [-o out.css]` (`:root` CSS variables) |
+| `enlngs` | `.enlngs`, `.enlgs` | `<file>`/`run`, `-e "<script>"` (C VM), `compile [-o out.js]` (JavaScript) |
+| `enlngm` | `.enlngm`, `.enlgm` | `<file>`/`run` (Win32 390x844 preview), `export [-o out.c]` (C preview), `build` (reserved) |
+
+Note platform and implementation boundaries verified in C source:
+
+- **Desktop preview windows:** `enlngf` GUI mode and `enlngm run` use Win32 GDI windows on Windows; on Linux and macOS, `enlngf build`, `enlngd compile`, `enlngs compile`, and `enlngm export` generate portable HTML5, CSS3, JavaScript, and C files.
+- **Mobile packaging:** `enlngm build --target apk|ipa` is a reserved CLI entrypoint that currently exits with status `1` (`"Error: APK packaging not yet implemented."`).
+- **Package manager distinction:** `enlangg pkg add <name>` copies one of the 11 bundled stdlib files into `.enlang_modules/` alongside `enlang.json`; for external folder, file, or git packages, use `enlng add` / `enlng install` (see Chapter 11).
+
+You can run `enlngd`, `enlngs`, and `enlngf build` directly from the terminal to compile web assets:
+
+::: cmd
+@@ theme.enlngd
+define color "brand" as "#0b6b4d"
+for "body" apply:
+    color use color "brand"
+end
+@@@
+enlngd compile theme.enlngd -o theme.css
+enlngs -e "show 4 * 5"
+:::
+
+## Real Pitfalls
+
+Because `enlngdb` is a separate domain language from `.enlng`, attempting to load an `.enlngdb` script with `use` fails with a module import error; run it with `enlngdb` or `enlangg db` instead.
+
+::: err
+type enlng
+
+use "pets.enlngdb"
+:::
+
+Every `.enlng` file (including scripts that bridge to `lib_db.enlng` or `enlngdb` via `run_command`) must begin with `type enlng` on line 1.
+
+::: err
+use "lib_db.enlng"
+show "missing header"
+:::
+
+## Practice Exercises
+
+- Create an `.enlngdb` script that builds a `users` and `orders` table with a foreign key `on delete cascade`, saves to `"shop.edb"`, and re-opens it to verify the `.edb-wal` log replays cleanly.
+- Write a `.enlngd` theme with two color tokens and compile it to `site.css` with `enlangg d compile`, then inspect the generated `:root` CSS variables.
+- Run a small `.enlngs` script both with `enlngs run` and via `enlngs compile -o app.js` and compare its output.

@@ -1,0 +1,120 @@
+# Concurrency and the Runtime
+
+Enlangg provides structured concurrency through `run together:` and executes programs on two compatible engines: a Register Bytecode VM (`enlng run`) and an ahead-of-time C99 compiler (`enlng run --native` and `enlng build`). This chapter explains the exact threading, locking, and garbage collection semantics verified in `src/enlng_vm.c`, `src/enlng_codegen.c`, and `src/enlng_runtime.h`.
+
+## Structured Concurrency: `run together:`
+
+A `run together:` block launches each top-level statement in its body concurrently and waits until every branch finishes before continuing. In `src/enlng_parser.c`, each statement inside the block is rewritten into a zero-argument lambda, executed on its own OS thread (`CreateThread` on Windows, `pthread_create` on POSIX with a 512 MiB stack reservation), and joined before the next statement runs.
+
+::: src
+run together:
+    <statement_1>
+    <statement_2>
+:::
+
+Key rules verified from `src/enlng_parser.c` and `src/enlng_runtime.h`:
+
+- **Local binding export:** Any `remember` or `freeze` inside a branch is renamed to a private variable inside that branch's lambda, returned in a list, and bound to the outer scope only after all branches join.
+- **Cooperative GIL:** Only one thread executes Enlangg bytecode or native Enlangg statements at a time (`enlng_gil`). Blocking operations (`sleep`, `ask`, `run_command`, `http_get`, `http_post`, `accept from`, `connect to`, `receive from`, and `serve`) release the GIL via `enlng_wait_begin()` / `enlng_wait_end()` and pause garbage collection (`enlng_gc_hold++`) while waiting.
+- **Error propagation:** If a branch throws an uncaught error, `run together:` waits for all sibling threads to finish and then re-throws the first branch error.
+- **Limits and WebAssembly:** Up to 128 nested `run together:` blocks can be active (`enlng_gc_extra` holds 256 slots, 2 per block). In the browser WebAssembly build (`__EMSCRIPTEN__`), branches run sequentially in order.
+
+::: code
+type enlng
+
+function square_msg with tag, n:
+    give tag + "=" + to_text(n * n)
+
+run together:
+    remember left as square_msg("A", 6)
+    remember right as square_msg("B", 9)
+
+show left right
+:::
+
+Because errors from branches are re-thrown in the caller after join, `try:` / `on error as` catches failures cleanly without leaking running threads.
+
+::: code
+type enlng
+
+function worker with ok:
+    when not ok:
+        fail "branch failed"
+    give "ok"
+
+try:
+    run together:
+        remember a as worker(true)
+        remember b as worker(false)
+    show a b
+on error as problem:
+    show "Caught:" problem
+:::
+
+## Register Bytecode VM vs Native C99 Compilation
+
+Every Enlangg program can run through the built-in VM (`enlng run`) or compile through `gcc -O2 -std=c99` (`enlng run --native` or `enlng build file.enlng -o app`). Both targets link against the same value representation (`EnlngVal`) and runtime helpers in `src/enlng_runtime.h`.
+
+| Aspect | Register Bytecode VM (`enlng run`) | Native C99 (`--native` / `build`) |
+|---|---|---|
+| Source | `src/enlng_vm.c` | `src/enlng_codegen.c` + `gcc` |
+| Execution | 8-byte `VMInsn` register ops, computed-goto dispatch | Compiled machine code calling `enlng_runtime.h` |
+| Integer fast path | Inline `int64_t` overflow-checked opcodes (`OP_ADD`, etc.) | Boxed `EnlngVal` runtime calls (`enlng_val_add_self`, etc.) |
+| Stack & depth | `VM_INIT_STACK = 65536`, `INTERP_MAX_DEPTH = 20000` (800 WASM) | Native C call stack |
+| GC root tracking | Scans `g_live_vms[]` stacks, globals, constants | Shadow-root stack (`EnlngRootFrame`) + `enlng_native_globals` |
+
+In the VM, `enlng_vm.c` encodes each instruction in 8 bytes (`op`, `flags`, `a`, and either two 16-bit registers `b`/`c` or a 32-bit `imm`) and keeps `EnlngVal` registers on a contiguous stack. For `int64_t` arithmetic that does not overflow, `OP_ADD`, `OP_SUB`, `OP_MUL`, `OP_DIV`, and `OP_MOD` execute inline without calling helper functions, falling back to BigInt or decimal helpers on overflow or mixed types.
+
+## Shadow-Root GC (`EnlngRootFrame`) and Collection Triggers
+
+Both engines use a non-moving mark-sweep collector over heap-allocated strings, BigInts, lists, maps, and function closures (`EnlngObj`). A collection runs when `enlng_gc_due()` returns true:
+
+- More than `100000` objects were allocated since the last sweep AND new objects exceed `enlng_gc_live`, OR
+- More than `64 MiB` (`67108864` bytes) of string bytes were allocated AND exceed `enlng_gc_bytes_live`, OR
+- The environment variable `ENLNG_GC_STRESS=1` is set (collects at every safe point and poisons freed memory with `0xDD`).
+
+In native C99 code (`src/enlng_codegen.c`), local `EnlngVal` variables live on the C stack where the collector cannot inspect registers directly. Every generated function therefore allocates a local `EnlngVal *_gc_slots[N]` array and links an `EnlngRootFrame` struct (`prev`, `slots`, `count`) onto the global `enlng_native_roots` list on entry, registering each local's address as a root and unlinking on return or `try`/`on error` unwind.
+
+::: code
+type enlng
+
+function churn with rounds:
+    remember acc as 0
+    for i from 1 to rounds:
+        remember tmp as [i, i + 1, to_text(i)]
+        acc = acc + tmp[0]
+    give acc
+
+show churn(2000)
+:::
+
+## Real Pitfalls
+
+Passing anything other than a list of functions to `run_together` (or failing to provide functions) raises a runtime error.
+
+::: err
+type enlng
+
+run_together([1, 2, 3])
+:::
+
+An uncaught `fail` inside a `run together:` branch aborts the program once all branches finish, reporting the branch's error message.
+
+::: err
+type enlng
+
+function bad_task:
+    fail "disk full"
+
+run together:
+    remember x as bad_task()
+show x
+:::
+
+Note also that `sleep(seconds)` truncates its argument to whole seconds (`enlng_val_to_int(sec) * 1000`), so `sleep(0.5)` sleeps for `0` milliseconds.
+
+## Practice Exercises
+
+- Write a program that runs three independent Fibonacci or prime-counting functions inside `run together:` and prints all three results after joining.
+- Run a loop that allocates 50,000 temporary lists with `ENLNG_GC_STRESS=1` under both `enlng run` and `enlng run --native` to verify identical outputs.
+- Build a small benchmark script comparing `enlng run` against `enlng run --native` for a tight integer loop versus a list-heavy workload (see Chapter 21 for full benchmark methodology).

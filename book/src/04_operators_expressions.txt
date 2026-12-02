@@ -1,0 +1,143 @@
+# Operators and Expressions
+
+This chapter presents Enlng's exact operator precedence table extracted from `src/enlng_parser.c` and documents the runtime behavior of arithmetic, division, `mod`, power, deep structural equality, short-circuit logic, and inline conditionals.
+
+## Exact precedence table
+
+The recursive-descent parser (`src/enlng_parser.c`) evaluates expressions across nine precedence levels, from tightest (1) to loosest (9):
+
+| Level | Category | Operators (Plain English / Symbolic) | Associativity |
+|---|---|---|---|
+| 1 | Atoms & Postfix | Literals, `(e)`, `[...]`, `{...}`, `f(...)`, `f with ...`, `x[i]`, `x[a:b]`, `x.f`, `x at i`, `f of x`, `count of`, `sum of` | Left |
+| 2 | Unary | `not`, `!`, unary `-` | Right |
+| 3 | Power | `to the power of`, `squared` | Left |
+| 4 | Multiplicative | `*` (`times`, `multiplied by`), `/` (`divided by`), `%` (`mod`, `modulo`) | Left |
+| 5 | Additive | `+` (`plus`), `-` (`minus`) | Left |
+| 6 | Comparison | `==`/`is`/`is equal to`, `!=`/`is not`, `<`/`is less than`, `>`/`is greater than`, `<=`/`is at most`, `>=`/`is at least`, `contains`, `is in`, `is not in`, `is a <kind>` | Left |
+| 7 | Logical AND | `and`, `&&` | Left |
+| 8 | Logical OR | `or`, `||` | Left |
+| 9 | Comprehension & Inline `if` | `expr for each v in xs [where c]`, `yes if cond otherwise no` | Right (`otherwise`) |
+
+Because unary `-` (level 2) binds tighter than `to the power of` (level 3), `-2 to the power of 2` means `(-2) ^ 2 = 4`. Also notice `to the power of` is left-associative (`parse_power` loops on `parse_unary`), so `2 to the power of 3 to the power of 2` evaluates as `(2^3)^2 = 64`. Use parentheses whenever stacking powers or mixing unary `-`.
+
+::: code
+type enlng
+
+show 2 plus 3 times 4
+show (2 plus 3) times 4
+show -2 to the power of 2
+show -(2 to the power of 2)
+show 2 to the power of 3 to the power of 2
+show 3 squared plus 4 squared
+:::
+
+## Integer vs decimal division and `mod`
+
+Division (`/` or `divided by`) follows the types of its operands (`enlng_val_div` in `src/enlng_runtime.h`):
+
+- **Whole / Whole:** truncates toward zero and returns an exact whole number (64-bit `int` or `BigInt`). Thus `7 / 2` is `3` and `-7 / 2` is `-3`.
+- **Decimal involved:** promotes to IEEE-754 `double` and keeps the fractional result (`7.0 / 2` is `3.5`).
+
+Remainder (`%`, `mod`, or `modulo`) keeps the sign of the left operand (`-7 mod 3` is `-1`) for whole numbers, and uses `fmod` when either side is a decimal. Both division and `mod` by zero throw a runtime error (catchable with `try` / `on error`).
+
+::: code
+type enlng
+
+show 7 divided by 2
+show -7 divided by 2
+show 7.0 / 2
+show 7 mod 3
+show -7 mod 3
+show 5.5 mod 2
+:::
+
+## Power, text `+`, and text `*`
+
+- `a to the power of b` (or `power(a, b)`) computes an exact integer or BigInt when both operands are whole numbers and `b >= 0`; otherwise it returns a decimal via `pow`. (`pow(a, b)` always returns a decimal).
+- `+` / `plus` on a string and any non-container scalar coerces the scalar to text and concatenates (`"item " + 5` gives `"item 5"`).
+- `*` / `times` between text and an integer repeats the string (`"ha" * 3` gives `"hahaha"`).
+
+::: code
+type enlng
+
+show 2 to the power of 10
+show pow(2, 10)
+show "score: " + 95
+show "ab" times 4
+:::
+
+## Deep structural equality (`==` and `is`)
+
+`==`, `is`, and `is equal to` (and their negations `!=`, `is not`, `is not equal to`) compare values structurally (`enlng_vals_equal` in `src/enlng_runtime.h`):
+
+- Whole numbers and decimals compare by numeric value (`3 == 3.0` is `true`).
+- Text compares exact UTF-8 bytes (`"Hi" == "hi"` is `false`).
+- Lists are equal when they have the same length and pairwise equal elements (recursively).
+- Maps are equal when they have the same key count and equal values for every key (recursively), regardless of insertion order.
+
+::: code
+type enlng
+
+show 3 == 3.0
+show [1, [2, 3]] == [1, [2, 3]]
+show {"a": 1, "b": 2} is {"b": 2, "a": 1}
+show [1, 2] is not [2, 1]
+:::
+
+## Short-circuit `and` / `or` and inline conditional
+
+`and` (`&&`) and `or` (`||`) evaluate left-to-right and **short-circuit**: if the left side decides the result, the right side is never evaluated. Unlike Python or JavaScript, Enlng's `and` and `or` always yield a boolean `true` or `false` (via `OP_TO_BOOL`), never the operand value itself.
+
+The inline conditional `yes if cond otherwise no` (or `yes when cond otherwise no`) evaluates `cond` first, then evaluates and returns only the chosen branch:
+
+::: code
+type enlng
+
+remember items as []
+show (len(items) > 0 and items[0] > 5)
+show (true or (1 / 0) == 0)
+show ("A" if 10 > 5 otherwise "B")
+remember age as 16
+remember tag as "adult" if age >= 18 otherwise "minor"
+show tag
+:::
+
+## Real pitfalls
+
+Dividing or taking `mod` by `0` fails at runtime (unless caught by `try` / `on error`):
+
+::: err
+type enlng
+
+show 10 divided by 0
+:::
+
+Arithmetic on incompatible types such as `null` or a list fails with an explicit type message:
+
+::: err
+type enlng
+
+show "abc" minus 1
+:::
+
+Using `^` for exponentiation is a syntax error because `^` is disallowed; use `to the power of`, `squared`, or `pow(a, b)`:
+
+::: err
+type enlng
+
+show 2 ^ 8
+:::
+
+Omitting `otherwise` in an inline conditional causes a syntax error (`Expected 'otherwise'...` or unexpected token):
+
+::: err
+type enlng
+
+remember x as "yes" if true
+:::
+
+## Practice exercises
+
+- **Exercise 1:** Evaluate `10 - 2 * 3 + 4 / 2` by hand using the precedence table, then verify with `show`.
+- **Exercise 2:** Compare two nested maps whose keys were inserted in different orders using `is` and `!=`.
+- **Exercise 3:** Write an inline conditional chain `a if c1 otherwise b if c2 otherwise c` to classify a number as `"negative"`, `"zero"`, or `"positive"`.

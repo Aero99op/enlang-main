@@ -1,0 +1,127 @@
+# Developer Tooling
+
+Beyond running and compiling programs, the toolchain includes an interactive debugger, a source formatter, a Language Server Protocol (`enlng lsp`) server, a VS Code extension (`v2.0.0`), and a browser WebAssembly sandbox. This chapter documents each tool's exact capabilities as implemented in `src/enlng_interp.c`, `enlangg.c`, `src/enlng_lsp.c`, `vscode-enlang/`, and `website/`.
+
+## Interactive Debugger: `enlng debug`
+
+`enlng debug <file.enlng> [--break <line>]` runs your program under the tree-walking debugger (`src/enlng_interp.c`), stopping before the first statement of the main file and reading commands from standard input. Up to 64 breakpoints may be set.
+
+| Command | Action |
+|---|---|
+| `step`, `s` | Run next statement, stepping into function calls |
+| `next`, `n` | Run next statement, stepping over calls |
+| `out`, `o` | Continue until the current function returns |
+| `continue`, `c` | Run until the next breakpoint or program end |
+| `break N`, `break fn`, `b` | Add breakpoint at line `N` or at function `fn` |
+| `breaks`, `delete N` (`d`) | List breakpoints, or remove breakpoint at line `N` |
+| `print EXPR`, `p EXPR` | Evaluate any expression in the current frame |
+| `vars`, `v` | Show locals in the current frame and top-level globals |
+| `where`, `w` | Print the call stack |
+| `list`, `l` | Show 3 lines above and below the current line |
+| `help`, `h`, `quit`, `q` | Show debugger help, or exit immediately |
+
+::: sh
+$ enlng debug total.enlng
+Debugging total.enlng. Type help to see the commands.
+
+->   7 | remember total as 0
+(debug) n
+
+->   8 | for each size in [2, 3]:
+(debug) n
+
+->   9 |     total = total plus area(size, 4)
+(debug) s
+
+->   4 |     remember result as width times height
+(debug) p width plus 1
+width plus 1 = 4  (a number)
+(debug) c
+20
+:::
+
+Three debugger boundaries verified in `src/enlng_interp.c`:
+
+- Functions from `use`d files or packages run without stopping, because their line numbers belong to another file.
+- `enlng debug` runs on the tree-walking interpreter only, not `--native`, and lines inside `run together:` execute without stopping.
+- The debugger shares standard input with `ask`, and when input reaches EOF it lets the program run to completion.
+
+## Source Formatter: `enlangg fmt`
+
+`enlangg fmt <file> [-w|--write] [-c|--check]` is a pure-C formatter (`run_native_fmt` in `enlangg.c`). It strips trailing whitespace, normalizes leading tabs to 4 spaces while preserving each line's indentation depth, collapses repeated spaces outside string literals and `#` comments, removes a space before a trailing colon (`:`), and compares ignoring `\r` so CRLF files validate cleanly under `--check`.
+
+::: cmd
+@@ messy.enlng
+type enlng
+remember   x   as   10
+when  x  is  10 :
+	show   "hi   there"
+@@@
+enlangg fmt messy.enlng
+:::
+
+## Language Server (`enlng lsp`) and VS Code `v2.0.0`
+
+`enlng lsp` (`src/enlng_lsp.c`) speaks JSON-RPC 2.0 over stdio using `Content-Length` framing and UTF-16 character offsets. Note that `enlangg lsp` is disabled in `enlangg.c`; editors must launch `enlng lsp` directly.
+
+| LSP Feature | Behavior in `src/enlng_lsp.c` |
+|---|---|
+| Live diagnostics | Runs the real parser on `didOpen`, `didSave`, and whenever line count changes in `didChange` (including static `KindError` checks). |
+| Hover | Shows full FFI signatures (`from`, parameter kinds, return kind), user function/class headers, or built-in keyword docs. |
+| Completion | Offers local definitions (up to 512), 43 built-in functions, and 49 keywords/phrases. |
+| Navigation & Outline | `textDocument/definition` jumps to top-level definitions; `documentSymbol` lists functions, methods, classes, and top-level names. |
+
+The official VS Code extension (`enlang-official`, `v2.0.0` in `vscode-enlang/`) registers all six domain languages (`enlang`, `enlangf`, `enlangd`, `enlgs`, `enlgm`, `enlgdb`), TextMate grammars, snippets, `enlang.enableLsp`, and `enlang.executablePath`. It binds `enlng lsp` for `.enlng`, routes formatting through `enlangg fmt`, falls back to colon-header validation when `enlng` is absent, and exposes 10 commands (`Run`, `Build`, `Debug`, `Test`, `Format`, `Add Package`, `Install Packages`, `List Packages`, `Check Syntax`, and `Start REPL`).
+
+## WebAssembly Playground
+
+The online playground (`website/playground.html`, `website/enlng_worker.js`) compiles the same `enlng.c` and `enlngdb` C sources with Emscripten (`tools/build_wasm.ps1`) into `enlng_engine.wasm` (`-sSTACK_SIZE=33554432`, `INTERP_MAX_DEPTH=800`) and `enlngdb_engine.wasm` (`-sSTACK_SIZE=5242880`). It executes inside a Web Worker with an in-memory `/work` filesystem preloaded from `enlng_stdlib.json` (11 stdlib modules).
+
+Three intentional sandbox differences apply in the browser:
+
+- Native C FFI (`from "libm"`) is disabled (`__EMSCRIPTEN__`).
+- `http_get`, `http_post`, TCP sockets, and `serve` throw `"Network connections are not available in the browser version."`
+- `run together:` falls back to sequential execution in the Web Worker.
+
+Every check below uses the same parser diagnostics that `enlng lsp` publishes in editors:
+
+::: code
+type enlng
+
+function square with n:
+    check that n is a number
+    give n times n
+
+check that square(5) is 25
+show "ok:" square(5)
+:::
+
+## Real Pitfalls
+
+Because `enlng lsp` runs the exact parser used by `enlng run`, static `KindError` checks and missing-colon errors appear before execution even starts.
+
+::: err
+type enlng
+
+function square with n:
+    check that n is a number
+    give n times n
+
+show square("five")
+:::
+
+Missing a `:` at the end of a block header is caught immediately by both `enlng lsp` and the VS Code fallback validator:
+
+::: err
+type enlng
+
+remember x as 5
+when x is 5
+    show x
+:::
+
+## Practice Exercises
+
+- Debug a recursive `factorial(5)` program with `enlng debug --break` set inside the function, inspecting `n` with `p n` and the call stack with `where` at each frame.
+- Run `enlangg fmt -c` on a sample `.enlng` file in a temporary folder, edit a line to add extra spaces, verify `-c` exits non-zero, then fix it with `enlangg fmt -w`.
+- Write a `check that` test suite in `calc_test.enlng` and run `enlng test calc_test.enlng` from the terminal (see Chapter 10).

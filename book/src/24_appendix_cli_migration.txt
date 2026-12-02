@@ -1,0 +1,108 @@
+# Appendix C: CLI Reference and Language Migration
+
+This appendix documents the verified `v5.7.5` command-line interfaces from `src/enlng_main.c`, `enlangg.c`, and live `--help` outputs, followed by a side-by-side migration guide for Python, C, and JavaScript programmers.
+
+## `enlng` CLI (`src/enlng_main.c`)
+
+Running `enlng` with no arguments starts the interactive REPL.
+
+| Command | Behavior |
+|---|---|
+| `enlng run <file.enlng> [args...]` | Execute via Register Bytecode VM (no `gcc` needed) |
+| `enlng run --native <file.enlng>` | Compile to C99 with `gcc -O2` and run (`--compile` alias) |
+| `enlng <file.enlng> [args...]` | Shorthand for `enlng run <file.enlng> [args...]` |
+| `enlng build <file.enlng> [-o out]` | Build standalone executable (defaults to `output.exe`/`output`) |
+| `enlng emit-c <file.enlng>` | Print generated ANSI C99 source to stdout |
+| `enlng debug <file.enlng> [--break N]` | Interactive line debugger (uses AST interpreter) |
+| `enlng test [file_or_folder]` | Run all `*_test.enlng` files recursively |
+| `enlng add <folder\|file\|git_url> [name]` | Install package into `enlng_packages/` and `enlng_packages.txt` |
+| `enlng install` | Restore all packages listed in `enlng_packages.txt` |
+| `enlng remove <name>` | Remove package from `enlng_packages/` and `enlng_packages.txt` |
+| `enlng packages` | List installed packages from `enlng_packages.txt` |
+| `enlng lsp` | Run JSON-RPC Language Server on stdin/stdout |
+| `enlng repl` | Start interactive REPL |
+| `enlng help` / `--help` / `-h` | Print CLI help |
+| `enlng --version` / `-v` | Print `enlng version 5.7.5 (Native C99)` |
+
+Inside `enlng debug`, supported commands (`src/enlng_interp.c`) are `step` (`s`), `next` (`n`), `out` (`o`), `continue` (`c`), `break <line|fn>` (`b`), `breaks`, `delete <line>` (`d`), `print <expr>` (`p`), `vars`, `where` (`w`), `list` (`l`), `quit` (`q`), and `help` (`h`).
+
+## `enlangg` Master CLI (`enlangg.c`)
+
+`enlangg` dispatches across all seven tools in the suite:
+
+| Command | Behavior |
+|---|---|
+| `enlangg run <file.ext>` | Dispatch `.enlng`, `.enlngdb`, `.enlngs`, `.enlngf`, `.enlngd`, `.enlngm` |
+| `enlangg run --aot <file.enlng>` | AOT-compile via `enlng_emitter` + execute |
+| `enlangg compile <file.enlng> [-o out]` | AOT-compile to native binary |
+| `enlangg emit-c <file.enlng> [-o out.c]` | Emit ISO C99 with Scoped Bump Arena |
+| `enlangg fmt <file> [-w\|--write] [-c\|--check]` | Pure-C formatter |
+| `enlangg pkg <init\|add\|install\|list\|remove>` | Manage `enlang.json` & `.enlang_modules/` (11 bundled stdlibs) |
+| `enlangg db <file.enlngdb\|-e "...">` | Execute embedded `enlngdb` database engine |
+| `enlangg s\|f\|d\|m\|enlng [args...]` | Forward to sibling `enlngs`, `enlngf`, `enlngd`, `enlngm`, `enlng` |
+| `enlangg studio [file]` | Launch Enlangg Studio desktop app if installed |
+| `enlangg --version` / `--help` | Print version or help |
+
+Note: `enlangg bridge` and `enlangg lsp` report unavailable in the standalone pure-C CLI; invoke `enlng lsp` directly for editor integration.
+
+## Sibling Domain Tools (`v5.7.5`)
+
+| Tool | Primary Commands |
+|---|---|
+| `enlngdb` | `enlngdb <file.enlngdb>`, `-e "<query>"`, `--serve <DB...> [--port 7171] [--host 127.0.0.1] [--key FILE] [--readers N]`, `--connect [HOST:]PORT[/NAME] --user USER [--trust FP]`, `--selftest`, `--version` |
+| `enlngs` | `enlngs [run] <file.enlngs>`, `compile <file> [-o out.js]`, `-e "<script>"`, `--version` |
+| `enlngf` | `enlngf [run\|gui] <file.enlngf>`, `serve <file> [--port N]`, `build <file> [-o out.html]`, `--version` |
+| `enlngd` | `enlngd [inspect] <file.enlngd>`, `compile <file> [-o out.css]`, `--version` |
+| `enlngm` | `enlngm [run] <file.enlngm>`, `export <file> [-o out.c]`, `build <file> [--target apk\|ipa] [-o out]`, `--version` (`apk` prints not yet implemented) |
+
+## Python / C / JavaScript -> Enlngg Cheat Sheet
+
+| Concept | Python / JS / C | Enlngg (`v5.7.5`) |
+|---|---|---|
+| File header | (none) / `#include` | `type enlng` on line 1 |
+| Variable | `x = 10` / `let x = 10;` | `remember x as 10` or `x = 10` |
+| Constant | `FINAL` / `const x = 10;` | `freeze x as 10` |
+| Output | `print(x)` / `console.log(x)` | `show x` or `show f"v={x}"` |
+| Integer div | `7 // 2` (Py), `(7/2)\|0` (JS) | `7 / 2` or `7 divided by 2` -> `3` |
+| Float div | `7 / 2` (Py/JS), `7.0 / 2` (C) | `7.0 / 2` -> `3.5` |
+| Conditional | `if x >= 5: ... else:` | `when x >= 5: ... otherwise:` |
+| Ternary | `a if c else b` / `c ? a : b` | `a if c otherwise b` |
+| Range loop | `for i in range(0, 5):` | `for i from 0 to 4:` (inclusive!) |
+| Collection | `for x in xs:` | `for each x in xs:` |
+| Function | `def f(a, b=1): return a+b` | `function f with a, b as 1: give a + b` |
+| Lambda | `lambda x: x * 2` | `function with x: x * 2` |
+| Errors | `try/except` / `try/catch` | `try: ... on error as e: ...` / `fail "msg"` |
+| Map check | `d.get(k)` / `d[k]` | `has_key(m, k)` or `get(m, k, fallback)` |
+| Class field | `self.x` / `this.x` | `x of self` (inside methods) |
+| C FFI | `ctypes` / `dlopen` | `function f with x from "libm": ...` |
+| Threads | `threading` / `pthreads` | `run together:` |
+
+Two critical gotchas for newcomers:
+
+- **1. `for i from 0 to n` is inclusive of `n`**, unlike Python's `range(0, n)`. Loop to `n minus 1` when indexing a list of length `n`, because an out-of-bounds read yields `null` and breaks downstream text or math calls.
+- **2. Reading a missing map key returns `null`, and `m[k] += 1` throws `RuntimeError`** unless you initialize `m[k]` after checking `has_key(m, k)` (or read safely with `get(m, k, default)`).
+
+::: code
+type enlng
+
+# Inclusive range + safe map lookup + ternary
+remember items as ["a", "b", "c"]
+remember out as []
+for i from 0 to len(items) minus 1:
+    append(out, f"{i}:{items[i]}")
+show join(out, ", ")
+
+remember cfg as {"port": 8080}
+remember host as get(cfg, "host", "127.0.0.1")
+remember mode as "prod" if cfg["port"] is 8080 otherwise "dev"
+show f"{host}:{cfg[\"port\"]} ({mode})"
+:::
+
+::: err
+type enlng
+
+# Python-style exclusive range reads null at index len(items)
+remember items as ["a", "b", "c"]
+for i from 0 to len(items):
+    show upper(items[i])
+:::

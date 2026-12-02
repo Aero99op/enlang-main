@@ -1,0 +1,146 @@
+# Networking and HTTP
+
+Enlangg includes built-in support for HTTP requests, raw TCP sockets, and an embedded HTTP server. This chapter covers the web client functions, the sentence-based socket primitives, and the `serve` loop used to build local services.
+
+## HTTP Client: `http_get` and `http_post`
+
+Two built-in functions perform HTTP and HTTPS requests by invoking the system `curl` utility with a 60-second timeout and redirect following (`-L`). Both return a map with two keys: `"status"` (an integer HTTP status code) and `"body"` (text).
+
+| Call | Behavior |
+|---|---|
+| `http_get(url)` | Sends an HTTP `GET` request to `url`. |
+| `http_post(url, body)` | Sends an HTTP `POST` request with `body`. |
+
+In `http_post`, if `body` is a list or a map, Enlangg serializes it with `to_json` and sets `Content-Type: application/json`. Any other value is converted with `to_text` and sent as `text/plain; charset=utf-8`. Both functions reject URLs that do not start with `http://` or `https://`, as well as URLs containing quotes (`"`, `'`), backticks, or newlines.
+
+::: src
+type enlng
+
+remember res as http_get("https://httpbin.org/get")
+show "Status:" res["status"]
+show "Body length:" length of res["body"]
+
+remember payload as {"name": "Asha", "role": "engineer"}
+remember url as "https://httpbin.org/post"
+remember posted as http_post(url, payload)
+show "POST status:" posted["status"]
+:::
+
+Because network calls can fail when offline or when a server refuses a connection, wrap live requests in `try:` and `on error as problem:` (see Chapter 10). You can also parse and build URLs, query strings, and headers offline using `lib_net.enlng` (see Chapter 16).
+
+::: code
+type enlng
+
+try:
+    remember res as http_get("http://127.0.0.1:1/health")
+    show res["status"]
+on error as problem:
+    show "Handled offline/refused request"
+:::
+
+## Raw TCP Sockets
+
+Enlangg provides six sentence-style primitives for stream (`AF_INET`, `SOCK_STREAM`) TCP networking, backed by WinSock2 (`ws2_32.dll`, loaded on first use) on Windows and POSIX sockets on Linux and macOS. Ports must be whole numbers from `1` to `65535`.
+
+| Syntax | Purpose |
+|---|---|
+| `listen on port <p>` | Binds `INADDR_ANY` on port `p` (backlog 16, `SO_REUSEADDR`) and returns a server socket handle. |
+| `accept from <server>` | Waits for the next client connection and returns a client socket handle. |
+| `connect to <host> at port <p>` | Resolves `host` and connects to port `p`, returning a connection handle. |
+| `send <val> to <conn>` | Converts `val` via `to_text` and writes all bytes to `conn`. |
+| `receive from <conn>` | Reads up to 65535 bytes into text; returns `""` when the peer closes. |
+| `close <ident>` | Closes the socket handle stored in variable `<ident>`. |
+
+Note two parser rules enforced by `src/enlng_parser.c`: `close` requires an identifier name (`close client`, not `close list[0]`), and socket calls yield the cooperative runtime lock while waiting so other threads in a `run together:` block can execute (see Chapter 14).
+
+The example below binds a loopback server on `127.0.0.1`, runs a server function and a client function concurrently with `run together:`, exchanges a message, and closes both sockets cleanly.
+
+::: code
+type enlng
+
+remember port as 19877
+remember srv as listen on port port
+
+function handle_one:
+    remember cli as accept from srv
+    remember msg as receive from cli
+    send "ECHO:" + msg to cli
+    close cli
+    give "server-done"
+
+function send_one:
+    remember conn as connect to "127.0.0.1" at port port
+    send "ping" to conn
+    remember reply as receive from conn
+    close conn
+    give reply
+
+run together:
+    remember s_status as handle_one()
+    remember c_reply as send_one()
+
+close srv
+show s_status c_reply
+:::
+
+## Embedded HTTP Server: `serve`
+
+For quick HTTP services, `serve <handler> on port <p>` listens on port `p`, parses each incoming HTTP request (up to 65535 bytes) into a map, calls `<handler>` with that map, and writes back an `HTTP/1.1` response with `Connection: close`. Note that `<handler>` must be the identifier name of a function, not an inline lambda.
+
+Each request map passed to `<handler>` has three text keys:
+
+| Key | Value |
+|---|---|
+| `"method"` | Request verb, such as `"GET"` or `"POST"`. |
+| `"path"` | Request target path, such as `"/users"`. |
+| `"body"` | Request body after `\r\n\r\n` (or `""`). |
+
+Your handler may return plain text, a list or map (auto-serialized as JSON), or a response map containing `"status"` (default `200`), `"body"`, and optional `"type"` (MIME string). When `"type"` is omitted, Enlangg picks `text/html; charset=utf-8` if the body starts with `<`, `application/json` if it starts with `{` or `[`, and `text/plain; charset=utf-8` otherwise.
+
+::: src
+type enlng
+
+function route with req:
+    when req["path"] is "/":
+        give {"status": 200, "body": {"ok": true}}
+    give {"status": 404, "type": "text/plain",
+        "body": "Not found"}
+
+serve route on port 8080
+:::
+
+Setting the environment variable `ENLNG_SERVE_LIMIT` to a positive integer stops `serve` after handling that many requests, which is useful in automated tests. Note that networking primitives (`http_get`, `http_post`, TCP sockets, and `serve`) are unavailable in the browser WebAssembly sandbox (see Chapter 18).
+
+## Real Pitfalls
+
+Both `http_get` and `http_post` validate the URL scheme before launching `curl`. Passing `ftp://` or a bare hostname raises a runtime error.
+
+::: err
+type enlng
+
+remember res as http_get("ftp://example.com/file")
+show res
+:::
+
+Port numbers outside `1` to `65535` are rejected immediately by `listen on port` and `connect to ... at port`.
+
+::: err
+type enlng
+
+remember srv as listen on port 70000
+show srv
+:::
+
+Passing a non-socket value (such as text or `null`) to `send ... to`, `accept from`, `receive from`, or `close` fails with a connection-kind error.
+
+::: err
+type enlng
+
+send "hello" to "not_a_socket"
+:::
+
+## Practice Exercises
+
+- Write a loopback TCP program using `run together:` where the client sends three comma-separated numbers (`"10,20,30"`), the server splits them, computes their sum, and sends the total back as text.
+- Extend the `serve` handler pattern into a two-route in-memory counter API (`/inc` and `/value`) using a `global` counter variable, and test it locally with `ENLNG_SERVE_LIMIT=2`.
+- Wrap `http_get` inside a helper function `safe_get(url)` that returns `{"status": 0, "body": ""}` whenever `http_get` throws an error.

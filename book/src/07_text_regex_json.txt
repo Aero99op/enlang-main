@@ -1,0 +1,163 @@
+# Text, Patterns, and JSON
+
+Enlng stores text as UTF-8 and measures every index, slice, and length in characters rather than raw bytes. This chapter covers text slicing and building with f-strings, searching and editing text, matching with `regex_*` patterns, and converting values with `to_json` and `from_json`.
+
+## Characters, Indexing, and f-Strings
+
+Text literals use `"..."`, `'...'`, or triple quotes `"""..."""` for multiple lines (see Chapter 3). Every character position is zero-based and counts Unicode code points, so multi-byte characters such as `é` count as one character, not two bytes.
+
+| Operation | Plain English | Symbolic / Call |
+| --- | --- | --- |
+| Character count | `count of s` or `length of s` | `len(s)` |
+| Pick character | `s at i`, `first of s`, `last of s` | `s[i]`, `s[-1]` |
+| Slice | `slc(s, a, b)` | `s[a:b]`, `s[:b]`, `s[a:]` |
+| Case | `uppercase of s`, `lowercase of s` | `upper(s)`, `lower(s)` |
+| Template | `"" + to_text(x)` | `f"val={x}"` |
+
+Inside an `f"..."` (or `f'...'`) string, the `f` must touch the opening quote with no space. Any `{expr}` evaluates `expr` and converts it with `to_text(...)`; write `{{` or `}}` for literal braces. An `f"..."` string must fit on one line, and empty `{}` or an unclosed `{` stays literal text.
+
+::: code
+type enlng
+remember word as "café"
+show len(word), word[3], word[-1], word[0:3]
+for each ch in word:
+    show ch
+remember n as 3
+show f"{word} x {n} = {n * 2} {{ok}}"
+:::
+
+To inspect or build individual code points, use `char_code(s)` (code point of the first character of `s`) and `char_of(n)` (single-character text for code point `n`). Note that `upper(s)` and `lower(s)` map ASCII `A`-`Z` and `a`-`z` only; `to_text` and comparison (`==`, `<`, `>`) work on full UTF-8 strings.
+
+## Splitting, Joining, Searching, and Replacing
+
+Enlng provides both English phrase expressions and function calls for everyday text work. Phrase forms return a new string (or list) without changing the original variable.
+
+| Task | Plain English Phrase | Function Call |
+| --- | --- | --- |
+| Split text | `split s by ","` (`with`/`on`) | `split(s, ",")` |
+| Join list | `join xs with "-"` (`by`) | `join(xs, "-")` |
+| Find position | `find sub in s` | `index_of(s, sub)` |
+| Replace all | `replace old with new in s` | `replace(s, old, new)` |
+| Trim whitespace | `trim s` / `trim spaces from s` | `trim(s)` |
+
+Two details matter in practice:
+
+- Splitting `""` returns `[]`, whereas splitting `"-a-"` by `"-"` keeps empty pieces and gives `["", "a", ""]`. Splitting by `""` splits into individual UTF-8 characters.
+- `find` and `index_of` return the zero-based **character** index, or `-1` when the piece is missing. Notice the argument order differs: `find piece in text` puts the piece first, while `index_of(text, piece)` puts the text first.
+
+::: code
+type enlng
+remember csv as "red,,blue"
+remember parts as split csv by ","
+show parts, join parts with " | "
+remember line as "  café latte  "
+remember clean as trim spaces from line
+show clean, find "latte" in clean, index_of(clean, "x")
+show replace "latte" with "tea" in clean
+show starts_with(clean, "café"), ends_with(clean, "tea")
+show pad_left("7", 3, "0"), is_digit("42"), is_letter("abc")
+:::
+
+## Single-Position Text Edits (`string_add`, `string_replace`, `string_remove`)
+
+Strings are immutable values, so no two variables ever share a mutable character buffer. However, when written as a **statement** (without parentheses), `string_add`, `string_replace`, and `string_remove` reassign the named variable in place; when written as a **function call** (with parentheses), they return a new string and leave the variable unchanged.
+
+| Form | Meaning |
+| --- | --- |
+| `string_add "l" in s at 2` | Reassigns `s` with `"l"` inserted at index `2` |
+| `string_replace "L" in s at 2` | Reassigns `s` with char `2` replaced by `"L"` |
+| `string_remove from s at "at_last"` | Reassigns `s` with last char (or substring) removed |
+| `string_add(s, "!", "at_last")` | Returns new string; `string_insert` is an alias |
+| `string_replace(s, "X", 0)` | Returns new string; `string_set_at(s, 0, "X")` is clearer |
+| `string_remove(s, pos_or_sub)` | Removes char at `pos` or first match of `pos_or_sub` |
+
+Positions may be whole numbers, `"at_first"` (`0`), or `"at_last"`. For `string_add`, any position `< 0` inserts at `0` and any position `>= len(s)` appends to the end. For `string_remove` and `string_replace`, negative positions count from the end (clamped to `0`) and positions `>= len(s)` clamp to the last character. If `string_remove` receives a non-numeric string other than `"at_first"` or `"at_last"`, it removes the **first** occurrence of that substring.
+
+::: code
+type enlng
+remember s as "helo"
+string_add "l" in s at 2
+show s
+string_replace "L" in s at 2
+show s
+string_remove from s at "at_last"
+show s
+remember word as "banana"
+string_remove from word at "na"
+show word
+:::
+
+## Regular Expressions (`regex_*`)
+
+Enlng includes a built-in UTF-8 character-based regex engine with six functions:
+
+| Function | Returns |
+| --- | --- |
+| `regex_match(pat, text)` | `true` if `pat` matches anywhere in `text`, else `false` |
+| `regex_find(pat, text)` | First matching substring, or `null` |
+| `regex_find_all(pat, text)` | List of all non-overlapping matches |
+| `regex_groups(pat, text)` | `[whole, g1, ...]` (up to 9 groups), or `null` |
+| `regex_replace(pat, text, with)` | Text with all matches replaced (`$0`, `$1`..`$9`, `$$`) |
+| `regex_split(pat, text)` | List split on non-empty matches of `pat` |
+
+Supported syntax: `.` (any character except `\n`), `[abc]`, `[^a-z]`, `\d`, `\w`, `\s`, `\D`, `\W`, `\S`, `\b`, `\B`, `^`, `$`, `(...)`, `(?:...)`, `|`, `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`, lazy `*?`, `+?`, `??`, and `(?i)` at the start for ASCII case-insensitive matching.
+
+Watch string escaping carefully: Enlng string literals only recognize `\n`, `\t`, `\r`, `\\`, and `\"` (or `\'`). Any other backslash sequence drops the backslash (`"\d"` becomes `"d"`), so always double backslashes inside regex string literals: `"\\d+"`, `"\\w+"`, `"\\s+"`.
+
+::: code
+type enlng
+remember line as "id=42, tag=core9"
+show regex_match("\\d+", line)
+show regex_find("[a-z]+\\d", line)
+show regex_find_all("\\w+", line)
+show regex_groups("(\\w+)=(\\d+)", line)
+show regex_replace("(\\w+)=(\\d+)", line, "$1:$2")
+show regex_split(",\\s*", "one, two,  three")
+:::
+
+To guard against runaway backtracking, the regex engine caps search depth at 20,000 steps per starting position and raises a catchable runtime error if exceeded.
+
+## JSON (`to_json`, `to_json_pretty`, `from_json`)
+
+Convert between Enlng values and JSON text using `to_json(val)`, `to_json_pretty(val)` (2-space indentation), and `from_json(text)`.
+
+::: code
+type enlng
+remember cfg as {"app": "enlng", "ports": [80, 443]}
+remember raw as to_json(cfg)
+show raw
+show to_json_pretty(cfg)
+remember parsed as from_json(raw)
+show parsed.app, parsed.ports[1]
+:::
+
+All JSON helpers enforce a nesting depth limit of 1,000 levels. Functions, `NaN`, and `Infinity` cannot be serialized to JSON and throw a catchable runtime error (see Chapter 10).
+
+## Real Pitfalls
+
+Forgetting to double backslashes in a regex string literal silently turns `"\d+"` into `"d+"`, which searches for the letter `d`. Writing an unclosed quantifier or invalid character range raises a runtime error instead:
+
+::: err
+type enlng
+show regex_find("[z-a]", "abc")
+:::
+
+Passing invalid JSON or trying to turn a function into JSON also fails at runtime with a clear location and message:
+
+::: err
+type enlng
+show from_json("{\"bad\": }")
+:::
+
+And passing a non-function or invalid code point to `char_of` is caught immediately:
+
+::: err
+type enlng
+show char_of(0)
+:::
+
+## Practice Exercises
+
+- Write a program that splits `"Ada,42;Grace,99;Linus,88"` by `";"` and then by `","`, and formats each entry with `f"{name}: {score}"`.
+- Use `regex_replace` to rewrite dates in `"2026-11-01 and 2026-12-15"` from `YYYY-MM-DD` to `DD/MM/YYYY`.
+- Parse `'{"items":[10,20,30]}'` with `from_json`, double every item, and print the result with `to_json_pretty`.

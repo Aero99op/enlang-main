@@ -1,0 +1,115 @@
+# Appendix A: Grammar, Keywords, and Operators
+
+This appendix is extracted directly from `src/enlng_lexer.c` and `src/enlng_parser.c` for toolchain `v5.7.5`.
+
+## Domain Header and Literals
+
+Every standalone Enlangg program begins with `type enlng`.
+
+- **Integers**: `42`, `1_000_000`, `0xFF`, `0b1010` (radix literals cap at `9223372036854775807`; decimal integers larger than 64-bit promote automatically to exact `ENLNG_VAL_BIG` up to 1,000,000 digits).
+- **Decimals**: `3.14`, `1e3`, `2.5E-3` (64-bit IEEE `double`).
+- **Text**: `"..."`, `'...'`, triple-quoted `"""..."""` (newline-normalized), and interpolated `f"Hello {name}"` (literal braces written `{{` and `}}`; escapes `\n`, `\t`, `\r`, `\\`, `\"`, `\'`).
+- **Booleans & Null**: `true`, `false`, and `null` (`none`, `nothing`).
+- **Comments**: `# comment to end of line`.
+
+## Silent Words
+
+The lexer (`src/enlng_lexer.c`) silently discards three English filler words anywhere outside strings and comments:
+
+| Silent Word | Lexer Behavior | Notes |
+|---|---|---|
+| `the` | Discarded completely | `when the x is 1:` == `when x is 1:` |
+| `that` | Discarded completely | `check that x is 1` == `check x is 1` |
+| `it` | Discarded completely | Filler pronoun in phrases |
+
+In addition, the parser contextually skips `a` and `an` inside `is [not] a/an <kind>`, `is [not] a/an <Class>`, and FFI type lines (`check that x is a decimal`). Outside those constructs, `a` and `an` are ordinary variable names.
+
+## Reserved Single-Word Keywords and Aliases
+
+Words in this table always emit a dedicated keyword, operator, or literal token in `src/enlng_lexer.c`. They cannot be used as variable, function, or parameter names unless prefixed with `@`.
+
+| Category | Canonical Word | Accepted Aliases |
+|---|---|---|
+| Domain | `type`, `enlng` | -- |
+| Bindings | `remember`, `freeze`, `as`, `change`, `to`, `forget` | -- |
+| Conditionals | `when`, `otherwise` | `if`, `else` |
+| Loop control | `stop`, `skip` | `break`, `continue` |
+| Loops | `for`, `each`, `in`, `from`, `by`, `while`, `until`, `repeat`, `times`, `pair` | `step` (`by`); `every` after `for` (`each`) |
+| Functions | `function`, `with`, `give` | `define`/`action` (`function`), `needs` (`with`), `return` (`give`) |
+| Modules | `use` | `import` |
+| Actions | `swap`, `slc`, `reverse`, `sort`, `arrange`, `keep`, `discard`, `where` | -- |
+| I/O & Length | `show`, `ask`, `len` | `display`/`print` (`show`), `input` (`ask`) |
+| Connectors | `at`, `of`, `on` | -- |
+| Operators | `plus`, `minus`, `times`, `mod`, `is`, `and`, `or`, `not` | `modulo` (`mod`) |
+| Literals | `true`, `false`, `null` | `none`, `nothing` (`null`) |
+
+## Multi-Word Compound Tokens
+
+The lexer merges adjacent space/tab-separated words into a single operator or keyword token. When the first word appears without its partner, `increases`, `decreases`, `count`, `length`, `multiplied`, `divided`, `equal`, `greater`, `less`, `least`, and `most` remain ordinary identifiers.
+
+| Phrase | Emitted Token | Notes |
+|---|---|---|
+| `increases by` / `decreases by` | `+=` / `-=` | Standalone `increases` is an identifier |
+| `repeat while` / `repeat until` | `while` / `until` | Standalone `repeat` -> `repeat N times:` |
+| `count of` / `length of` | `COUNT_OF` | Same as `len(...)` |
+| `for each` / `for every` | `FOR` + `EACH` | Standalone `every` starts comprehension |
+| `multiplied by` / `divided by` | `*` / `/` | Standalone `multiplied`/`divided` -> ident |
+| `at least` / `at most` | `>=` / `<=` | Standalone `at` -> index connector |
+| `is` / `is equal [to]` | `==` | `is` alone emits `==` |
+| `is not [equal to]` | `!=` | -- |
+| `is greater than [or equal to]` | `>` / `>=` | -- |
+| `is less than [or equal to]` | `<` / `<=` | -- |
+| `is at least` / `is at most` | `>=` / `<=` | -- |
+
+## Contextual and Phrase Keywords (Parser)
+
+These words remain `IDENTIFIER` tokens in the lexer and only take special meaning in the exact syntactic shapes handled by `src/enlng_parser.c` (so variables named `class`, `new`, `try`, `sum`, `first`, or `check` still work elsewhere):
+
+- **OOP**: `class` (`blueprint`, `model`), `inherits` (`extends`), `method`, `new` (`instantiate`), `call ... on/from`, `tell ... to`, `ask ... to` (`ask` is a lexer keyword when followed by a prompt string, and an OOP call when `to` appears on the line), `self`.
+- **Errors, Scope, Concurrency, Testing**: `try:` / `on error [as name]:` / `fail`, `global`, `run together:`, `stop program`, `check [that]`, `test "...":`.
+- **Comprehensions & Type/Membership**: `every x in xs [where cond]`, `contains`, `is [not] in`, `is [not] a/an <kind>`.
+- **Power & Math/Container Phrases**: `to [the] power of`, `squared`, `count x in c`, `find x in c`, `split s by/with/on sep`, `join xs with/by sep`, `replace a with b in c`, `trim [spaces [from]] s`, `uppercase of s`, `lowercase of s`, `sum of xs`, `average of xs` (`avg of`), `highest of xs` (`max of`), `lowest of xs` (`min of`), `first of xs`, `last of xs`, `at_first`, `at_last`, `sort xs [ascending|descending]`.
+- **Bytes, Networking & FFI**: `read bytes from`, `write x to`, `listen on port`, `accept from`, `receive from`, `connect to host at port p`, `send x to conn`, `close conn`, `serve fn on port p`, `from "lib" [as "sym"]`, `whole number`, `small number`, `number`, `decimal`, `text`, `pointer`, `void`.
+
+## Operators, Precedence, and Punctuation
+
+Listed from highest precedence to lowest:
+
+| Level | Operators / Forms | Meaning |
+|---|---|---|
+| 1. Postfix | `x[i]`, `x[a:b]`, `x.f`, `x at i`, `f of x` | Index, slice, field |
+| 2. Unary | `-x`, `not x`, `!x` | Negation, logical NOT |
+| 3. Power | `to power of`, `squared` | Exponentiation |
+| 4. Mult | `*`, `/`, `%`, `times`, `multiplied by`, `divided by`, `mod`, `modulo` | Multiply, divide, mod |
+| 5. Add | `+`, `-`, `plus`, `minus` | Add, concat, subtract |
+| 6. Compare | `==`, `!=`, `<`, `<=`, `>`, `>=`, `is`, `contains`, `is in`, `is a` | Comparison & kind |
+| 7. AND | `and`, `&&` | Logical AND |
+| 8. OR | `or`, `||` | Logical OR |
+| 9. Ternary | `yes if cond otherwise no` | Conditional expr |
+| 10. Assign | `=`, `+=`, `-=`, `increases by`, `decreases by` | Statement mutation |
+
+Punctuation tokens: `:`, `,`, `(`, `)`, `[`, `]`, `{`, `}`, `.`.
+
+## Disallowed Characters and the @word Escape
+
+Outside strings and `#` comments, the lexer rejects 8 punctuation characters as `ENLNG_TOKEN_BAD_CHAR` so bitwise/shell typos never vanish silently:
+
+`&` (single), `|` (single), `^`, `~`, `$`, `?`, backtick, `\`
+
+Prefixing any reserved word with `@` (with no space) turns it into a plain identifier: `@times`, `@show`, `@stop`. A lone `@` not followed by a letter or `_` emits `ENLNG_TOKEN_LONE_AT` and fails to parse.
+
+::: code
+type enlng
+
+remember @times as 6
+remember @stop as 7
+show @times times @stop
+show ("ok" if 1 is in [1, 2] otherwise "no")
+:::
+
+::: err
+type enlng
+
+# Single & is a disallowed character (BAD_CHAR)
+show 5 & 3
+:::

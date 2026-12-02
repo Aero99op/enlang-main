@@ -1,0 +1,183 @@
+# Values, Types, and Declarations
+
+This chapter covers Enlng's primitive and compound value representations, truthiness rules, bindings with `remember` and `freeze`, destructuring, and runtime kind predicates. You will learn how 64-bit integers automatically promote to arbitrary-precision BigInts and how `freeze` enforces immutability both at parse time and at runtime.
+
+## Value types and literals
+
+Every runtime value (`EnlngVal` in `src/enlng_runtime.h`) has one of these core kinds:
+
+| Kind | Examples | Representation and Rules |
+|---|---|---|
+| Whole number | `42`, `1_000`, `0xFF`, `0b1010` | Signed 64-bit `int64_t`; promotes to BigInt on overflow |
+| Big whole number | `9223372036854775808` | Exact base-1e9 digits (`ENLNG_VAL_BIG`), demotes if back in 64-bit range |
+| Decimal | `3.14`, `1e3`, `2.5e-3` | IEEE-754 `double`, printed with `%.6g` |
+| Text | `"hi"`, `'hi'`, `"""..."""`, `f"{x}"` | UTF-8 string; length and indexing count Unicode characters |
+| Boolean | `true`, `false` | Lowercase truth values |
+| Null | `null`, `none`, `nothing` | All three lex to `ENLNG_TOKEN_NULL`; prints as `null` |
+| List / Map | `[1, 2]`, `{"a": 1}` | Mutable unless frozen (see Chapter 6) |
+| Function | `function with x: x * 2` | First-class closure (see Chapter 7) |
+
+### 64-bit integers and automatic BigInt promotion
+
+Integer literals can use underscores (`1_000_000`), hex (`0xFF`), or binary (`0b1010`). Signed 64-bit integers span `-9223372036854775808` to `9223372036854775807`. When a decimal integer literal exceeds `9223372036854775807` or when `+`, `-`, `*`, `/`, `%`, or `power` overflows 64 bits, Enlng automatically promotes the value to an exact `ENLNG_VAL_BIG` integer and demotes results back to `int64_t` whenever they fit.
+
+::: code
+type enlng
+
+remember hex_val as 0xFF
+remember bin_val as 0b1010
+remember big as 9223372036854775807 plus 1
+remember back_to_64 as big minus 10
+show hex_val bin_val
+show big
+show back_to_64
+show 2 to the power of 100
+:::
+
+Note two limits on BigInts: radix literals (`0x` / `0b`) cannot exceed `9223372036854775807`, and BigInts cannot be used as list indices or `repeat ... times` counts.
+
+### IEEE-754 decimals
+
+Any number literal with a decimal point (`3.5`) or exponent (`1e3`, `2.5e-3`) is stored as a 64-bit IEEE-754 `double` and displayed with up to six significant digits (`%.6g`):
+
+::: code
+type enlng
+
+show 1e3 2.5e-3
+show 0.1 plus 0.2
+show 22 divided by 7.0
+:::
+
+### UTF-8 text and f-strings
+
+Strings accept single (`'...'`), double (`"..."`), or triple quotes (`"""..."""` or `'''...'''` for multi-line text, normalizing `\r\n` to `\n`). Supported escapes are `\n`, `\t`, `\r`, `\\`, `\"`, and `\'`. Counts and positions operate on UTF-8 characters, not raw bytes.
+
+Prefixing a single-line quote with `f` (`f"..."` or `f'...'`, with no space before the quote) interpolates `{expr}` via `to_text(expr)`. Escape literal braces as `{{` and `}}`.
+
+::: code
+type enlng
+
+remember place as "café"
+remember qty as 3
+show count of place
+show place[3]
+show f"{qty} cups at {{10%}} off from {place}"
+:::
+
+### Booleans, truthiness, and null
+
+`null`, `none`, and `nothing` all produce the single null value. In conditions (`when`, `while`, `and`, `or`, `not`), `enlng_is_truthy` follows exact rules:
+
+- **Falsy:** `false`, `0`, `0.0`, `""`, `[]`, `{}`, and `null`.
+- **Truthy:** `true`, any non-zero integer or decimal, any BigInt, any non-empty text, list, or map, and any function value.
+
+::: code
+type enlng
+
+remember missing as nothing
+show missing is null
+when [] or "" or 0 or null:
+    show "unreachable"
+otherwise when [1] and "ok" and 42:
+    show "all truthy"
+:::
+
+## Declarations: `remember`, `freeze`, and `=`
+
+- **Plain English:** `remember name as expr` creates or shadows `name` in the current scope.
+- **Compact Symbolic:** `name = expr` updates `name` if it exists in the current scope (or was declared `global` inside a function), or creates a new local variable otherwise.
+- **Reassignment:** `change name to expr`, `name = expr`, `name increases by expr` (`+=`), and `name decreases by expr` (`-=`).
+
+Inside a function, assigning to a top-level name without `global name` creates a separate local variable and leaves the outer variable untouched.
+
+`freeze NAME as expr` (or `freeze NAME = expr`) declares a constant enforced in two layers:
+
+- **Parse time (`FrozenSet`):** the parser rejects any reassignment (`=`, `change`, `+=`, `-=`, `increases by`, `decreases by`), redeclaration, or direct mutation on the frozen name (`arr[i] = ...`, `append`, `pop`, `sort`, `reverse`, `arrange`, `swap`).
+- **Runtime (`enlng_freeze_val`):** freezing a list or map makes a shallow copy marked `frozen`, so the original container stays mutable while the frozen copy refuses `append`, `pop`, `insert_at`, `remove_at`, `remove_key`, element writes, `sort`, and `swap` even when passed into a function.
+
+::: code
+type enlng
+
+remember base as [1, 2]
+freeze FIXED as base
+append(base, 3)
+show base FIXED
+:::
+
+## Destructuring
+
+Unpack elements from a list (by position) or keys from a map (by variable name) with `remember` or `freeze`:
+
+::: code
+type enlng
+
+remember coords as [10, 20]
+remember x and y from coords
+remember user as {"name": "Asha", "role": "dev"}
+freeze name, role from user
+show x y name role
+:::
+
+## Kind predicates and conversions
+
+Test a value's kind with `x is a <kind>` or `x is not a <kind>`, where `<kind>` is one of: `number`, `whole number`, `small number`, `decimal`, `text`, `list`, `map`, `function`, `pointer`. You can also call `type_of(x)` to get a string label (`"number"`, `"decimal"`, `"text"`, `"true/false"`, `"list"`, `"map"`, `"function"`, or `"null"`).
+
+Convert explicitly with `to_number(x)` (accepts ints, BigInt digit strings, and floats; throws on non-numeric text) and `to_text(x)`:
+
+::: code
+type enlng
+
+remember raw as "42"
+remember n as to_number(raw)
+show n is a whole number
+show n is a number
+show 3.5 is a decimal
+show type_of(true)
+show to_text([1, 2])
+:::
+
+## Real pitfalls
+
+Reassigning or mutating a `freeze` constant is refused before the program runs:
+
+::: err
+type enlng
+
+freeze LIMIT as 100
+LIMIT = 200
+:::
+
+Passing a frozen list to a function does not bypass `freeze`: the runtime stops the mutation:
+
+::: err
+type enlng
+
+function push_nine with xs:
+    append(xs, 9)
+
+freeze ITEMS as [1, 2]
+push_nine(ITEMS)
+:::
+
+Calling `to_number` on non-numeric text raises a runtime error:
+
+::: err
+type enlng
+
+show to_number("abc")
+:::
+
+Destructuring a missing map key or past the end of a list fails at runtime:
+
+::: err
+type enlng
+
+remember user as {"name": "Asha"}
+remember name and age from user
+:::
+
+## Practice exercises
+
+- **Exercise 1:** Compute `factorial(30)` using a loop and verify that it promotes cleanly beyond 64-bit range, then subtract back below `9223372036854775807` and check `is a whole number`.
+- **Exercise 2:** Write a program that reads a number as text using `ask`, converts it with `to_number`, and prints `type_of` before and after conversion.
+- **Exercise 3:** Declare `freeze CFG as {"port": 8080}` and verify what error occurs when a helper function tries `CFG["port"] = 9000`.

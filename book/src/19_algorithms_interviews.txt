@@ -1,0 +1,308 @@
+# Classic Algorithms and Interview Patterns
+
+## Goal and Overview
+
+Algorithm interviews test whether you can choose the right data structure, analyze time and memory bounds, and write bug-free edge-case logic. Enlangg gives you hash maps (`{}`), dynamic lists (`[]`), arbitrary-precision integers, and a register bytecode VM fast enough to solve classic problems cleanly.
+
+In this chapter you will build and verify five foundational interview patterns:
+
+- **Two Sum** using a hash map for `O(n)` lookup
+- **N-Queens** using backtracking with `O(1)` conflict checks
+- **Dijkstra's Shortest Path** using a binary min-heap
+- **0/1 Knapsack** using bottom-up dynamic programming
+- **LRU Cache** using an OOP class, map, and recency list
+
+## Complexity Summary
+
+| Problem | Pattern | Time | Space |
+|---|---|---|---|
+| Two Sum | Hash map complement | `O(n)` | `O(n)` |
+| N-Queens | Backtracking + flags | `O(n!)` | `O(n)` |
+| Dijkstra | Min-heap + adj list | `O((V + E) log V)` | `O(V + E)` |
+| 0/1 Knapsack | 2D DP table | `O(n * W)` | `O(n * W)` |
+| LRU Cache | Map + recency list | `O(1)` lookup, `O(C)` touch | `O(C)` |
+
+Notice the honest complexity note on our LRU Cache: `entries[k]` is `O(1)` amortized via Enlangg's open-addressed hash map, while `remove_at(lst, found_idx)` shifts a flat list of size `C`, taking `O(C)`. For caches of a few hundred entries that stays sub-microsecond; for huge capacities you would layer a doubly linked list with integer indices.
+
+## Pattern 1: Two Sum in O(n)
+
+A brute-force double loop checks every pair in `O(n^2)`. Instead, scan once from left to right. For each element `x`, compute `need = target minus x`. Because `has_key(seen, k)` is `O(1)` average time, we find the matching index in a single pass. Map keys in Enlangg are strings, so convert whole-number keys with `to_text(need)`.
+
+::: code
+type enlng
+
+function two_sum with nums, target:
+    remember seen as {}
+    for i from 0 to len(nums) minus 1:
+        remember x as nums[i]
+        remember need_k as to_text(target minus x)
+        when has_key(seen, need_k):
+            give [seen[need_k], i]
+        seen[to_text(x)] = i
+    give []
+
+remember ans1 as two_sum([2, 7, 11, 15], 9)
+remember ans2 as two_sum([3, 2, 4], 6)
+remember ans3 as two_sum([-5, 1, 8, 5], 0)
+show "pair1=" ans1 "pair2=" ans2 "pair3=" ans3
+:::
+
+## Pattern 2: N-Queens Backtracking
+
+Place `n` queens on an `n x n` board so no two share a row, column, or diagonal. Checking an entire board on each move costs `O(n)` per candidate. Maintaining three boolean lists (`cols`, `diag1` indexed by `row - col + n`, and `diag2` indexed by `row + col`) reduces each safety check to `O(1)`. Notice how `total` is wrapped in a 1-element list `[0]` so the inner `backtrack` closure can mutate the shared count.
+
+::: code
+type enlng
+
+function count_nqueens with n:
+    remember cols as []
+    remember d1 as []
+    remember d2 as []
+    for i from 0 to n minus 1:
+        append(cols, false)
+    for i from 0 to 2 times n:
+        append(d1, false)
+        append(d2, false)
+    remember first_sol as []
+    remember total as [0]
+
+    function backtrack with row, board:
+        when row is n:
+            total[0] = total[0] plus 1
+            when len(first_sol) is 0:
+                for each c in board:
+                    append(first_sol, c)
+            give 0
+        for col from 0 to n minus 1:
+            remember k1 as row minus col plus n
+            remember k2 as row plus col
+            when not cols[col] and not d1[k1] and not d2[k2]:
+                cols[col] = true
+                d1[k1] = true
+                d2[k2] = true
+                append(board, col)
+                backtrack(row plus 1, board)
+                pop(board)
+                cols[col] = false
+                d1[k1] = false
+                d2[k2] = false
+        give 0
+
+    backtrack(0, [])
+    give [total[0], first_sol]
+
+remember r4 as count_nqueens(4)
+remember r8 as count_nqueens(8)
+show f"n4={r4[0]} sol4={r4[1]} n8={r8[0]}"
+:::
+
+## Pattern 3: Dijkstra with a Binary Min-Heap
+
+For weighted graphs with non-negative edges, Dijkstra relaxes edges greedily in `O((V + E) log V)` time. Each heap entry is `[distance, node]`. Enlangg's integer `/` truncates toward zero, so `(idx - 1) / 2` gives the exact parent index, and `swap heap[idx] with heap[parent]` swaps two list elements in place. Always skip stale heap entries (`when d > dist[u]: skip`).
+
+::: code
+type enlng
+
+function heap_push with heap, item:
+    append(heap, item)
+    remember idx as len(heap) minus 1
+    while idx > 0:
+        remember par as (idx minus 1) divided by 2
+        when heap[idx][0] < heap[par][0]:
+            swap heap[idx] with heap[par]
+            idx = par
+        otherwise:
+            stop
+
+function heap_pop with heap:
+    remember top as heap[0]
+    remember tail as pop(heap)
+    when len(heap) > 0:
+        heap[0] = tail
+        remember idx as 0
+        remember sz as len(heap)
+        while true:
+            remember lch as 2 times idx plus 1
+            remember rch as 2 times idx plus 2
+            remember best as idx
+            when lch < sz and heap[lch][0] < heap[best][0]:
+                best = lch
+            when rch < sz and heap[rch][0] < heap[best][0]:
+                best = rch
+            when best is idx:
+                stop
+            swap heap[idx] with heap[best]
+            idx = best
+    give top
+
+function dijkstra with n, edges, src:
+    remember inf as 1000000000
+    remember adj as []
+    remember dist as []
+    for i from 0 to n minus 1:
+        append(adj, [])
+        append(dist, inf)
+    for each e in edges:
+        append(adj[e[0]], [e[1], e[2]])
+    dist[src] = 0
+    remember pq as []
+    heap_push(pq, [0, src])
+    while len(pq) > 0:
+        remember cur as heap_pop(pq)
+        remember d as cur[0]
+        remember u as cur[1]
+        when d > dist[u]:
+            skip
+        for each nxt in adj[u]:
+            remember v as nxt[0]
+            remember w as nxt[1]
+            when d plus w < dist[v]:
+                dist[v] = d plus w
+                heap_push(pq, [dist[v], v])
+    give dist
+
+remember edges as [
+    [0, 1, 4], [0, 2, 2], [2, 1, 1],
+    [1, 3, 5], [2, 3, 8], [3, 4, 2]
+]
+show dijkstra(6, edges, 0)
+:::
+
+## Pattern 4: 0/1 Knapsack DP + Reconstruction
+
+Given item weights and values and a capacity `cap`, build an `(n + 1) x (cap + 1)` table in `O(n * W)` time. Once `dp[n][cap]` holds the maximum value, walk backward from `i = n` down to `1` (`by -1`) to recover the exact chosen indices.
+
+::: code
+type enlng
+
+function knapsack01 with weights, vals, cap:
+    remember n as len(weights)
+    remember dp as []
+    for i from 0 to n:
+        remember row as []
+        for w from 0 to cap:
+            append(row, 0)
+        append(dp, row)
+    for i from 1 to n:
+        remember wt as weights[i minus 1]
+        remember vl as vals[i minus 1]
+        for w from 0 to cap:
+            remember best as dp[i minus 1][w]
+            when wt <= w:
+                remember c as dp[i minus 1][w minus wt] plus vl
+                when c > best:
+                    best = c
+            dp[i][w] = best
+    remember chosen as []
+    remember rem as cap
+    for i from n to 1 by -1:
+        when dp[i][rem] is not dp[i minus 1][rem]:
+            append(chosen, i minus 1)
+            rem decreases by weights[i minus 1]
+    reverse chosen
+    give {"max_val": dp[n][cap], "items": chosen}
+
+remember wts as [2, 3, 4, 5, 9]
+remember vls as [3, 4, 8, 8, 15]
+remember res as knapsack01(wts, vls, 15)
+show f"max={res[\"max_val\"]} items={res[\"items\"]}"
+:::
+
+## Pattern 5: LRU Cache Class
+
+An interview-favorite design question: `get_val` returns the cached value or `-1`, promoting the key to most-recently-used; `put_val` inserts or updates and evicts the least-recently-used key at `recency[0]` when full.
+
+::: code
+type enlng
+
+class LRUCache:
+    remember cap as 2
+    remember entries as {}
+    remember recency as []
+
+    method touch with k:
+        remember lst as recency of self
+        remember found as -1
+        for i from 0 to len(lst) minus 1:
+            when lst[i] is k:
+                found = i
+                stop
+        when found >= 0:
+            remove_at(lst, found)
+        append(lst, k)
+
+    method get_val with key:
+        remember k as to_text(key)
+        remember mp as entries of self
+        when not has_key(mp, k):
+            give -1
+        tell self to touch with k
+        give mp[k]
+
+    method put_val with key, val:
+        remember k as to_text(key)
+        remember mp as entries of self
+        remember lst as recency of self
+        when has_key(mp, k):
+            mp[k] = val
+            tell self to touch with k
+            give 0
+        when len(lst) >= cap of self:
+            remember ev as lst[0]
+            remove_at(lst, 0)
+            remove_key(mp, ev)
+        mp[k] = val
+        append(lst, k)
+        give 0
+
+remember lru as new LRUCache with cap as 2
+tell lru to put_val with 1, 100
+tell lru to put_val with 2, 200
+show ask lru to get_val with 1
+tell lru to put_val with 3, 300
+show ask lru to get_val with 2
+show recency of lru
+:::
+
+## Common Pitfalls
+
+### Pitfall 1: Mutating or adding to a missing map key
+
+Reading a missing map key (`seen["7"]`) returns `null`, and mutating it directly (`counts["7"] += 1`) or adding to it raises a `RuntimeError`. Always check `has_key` first in Two Sum and caches.
+
+::: err
+type enlng
+
+remember counts as {}
+counts["7"] += 1
+:::
+
+### Pitfall 2: Arithmetic on an empty heap element
+
+Indexing an empty list (`heap[0]`) returns `null`, so comparing or doing arithmetic on it (`heap[0][0] + 1` or `pop(heap) + 1`) raises a `RuntimeError`. Guard `while len(pq) > 0:` before popping.
+
+::: err
+type enlng
+
+remember heap as []
+remember top as pop(heap)
+show top plus 1
+:::
+
+### Pitfall 3: Dividing by zero in binary search or ratio math
+
+In `v5.7.5`, integer or decimal division by zero raises a `RuntimeError` instead of silently returning `0`. Guard `when n is 0:` before dividing.
+
+::: err
+type enlng
+
+remember total as 100
+remember count as 0
+show total divided by count
+:::
+
+## Practice Exercises
+
+- **Exercise 1 — Two Sum All Pairs:** Modify `two_sum` to handle duplicate values and return all distinct index pairs that sum to `target`.
+- **Exercise 2 — Space-Optimized Knapsack:** Rewrite `knapsack01` using a single 1D list of length `cap + 1` (iterating `w` from `cap` down to `wt`) to cut memory from `O(n * W)` to `O(W)`.
+- **Exercise 3 — O(1) LRU Cache:** Replace `recency` with a map-backed doubly linked list (`prev` and `next` maps) so both `get_val` and `put_val` run in strict `O(1)` time.
