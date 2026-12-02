@@ -86,22 +86,26 @@ jobs:
         run: |
           set -euo pipefail
           gcc --version | head -n 1
-          gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. -Isrc enlng.c -lm -pthread -ldl -o /tmp/enlng-asan
-          gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. -Isrc -Ienlngdb/c enlngdb/c/main.c enlngdb/c/enlngdb.c enlngdb/c/enlngdb_parser.c -lm -o /tmp/enlngdb-asan
+          rm -rf /tmp/asan-stage
+          mkdir -p /tmp/asan-stage/bin /tmp/asan-stage/lib /tmp/asan-stage/include
+          cp lib_*.enlng /tmp/asan-stage/lib/
+          cp src/enlng_runtime.h enlng/c/enlng_mem.h /tmp/asan-stage/include/
+          gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. -Isrc enlng.c -lm -pthread -ldl -o /tmp/asan-stage/bin/enlng
+          gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. -Isrc -Ienlngdb/c enlngdb/c/main.c enlngdb/c/enlngdb.c enlngdb/c/enlngdb_parser.c -lm -o /tmp/asan-stage/bin/enlngdb
       - name: Run fuzz, fault-tolerance, FFI, tools, LSP & gauntlet100 under ASan + UBSan
         env:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
         run: |
           set -euo pipefail
-          python3 tests/test_fuzz_safety.py /tmp/enlng-asan /tmp/enlngdb-asan
-          python3 tests/test_enlngdb_fault_tolerance.py /tmp/enlngdb-asan
-          python3 tests/test_ffi_and_native_gc.py /tmp/enlng-asan
-          python3 tests/test_tools.py /tmp/enlng-asan
-          python3 tests/test_lsp.py /tmp/enlng-asan
+          python3 tests/test_fuzz_safety.py /tmp/asan-stage/bin/enlng /tmp/asan-stage/bin/enlngdb
+          python3 tests/test_enlngdb_fault_tolerance.py /tmp/asan-stage/bin/enlngdb
+          python3 tests/test_ffi_and_native_gc.py /tmp/asan-stage/bin/enlng
+          python3 tests/test_tools.py /tmp/asan-stage/bin/enlng
+          python3 tests/test_lsp.py /tmp/asan-stage/bin/enlng
           python3 - << 'PY'
           import glob, os, shutil, subprocess, sys, tempfile
-          exe = "/tmp/enlng-asan"
+          exe = "/tmp/asan-stage/bin/enlng"
           files = sorted(glob.glob("tests/gauntlet100/g*.enlng"))
           assert len(files) == 100, f"Expected 100 gauntlet files, got {len(files)}"
           for idx, f in enumerate(files, 1):
