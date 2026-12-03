@@ -73,7 +73,7 @@ function run_mem_ptr_checks:
     remember bp as bytes_ptr(buf)
     check that bp is not equal to 0
 
-    remember p as mem_alloc(32)
+    remember p as mem_alloc(64)
     check that p is not equal to 0
     defer mem_free(p)
 

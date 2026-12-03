@@ -25,6 +25,10 @@
 #include <errno.h>
 #include <math.h>
 #include <setjmp.h>
+#if defined(__MINGW32__) && (defined(__x86_64__) || defined(_M_X64))
+#undef setjmp
+#define setjmp(BUF) _setjmp((BUF), NULL)
+#endif
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -407,7 +411,11 @@ static inline size_t enlng_u8_off(const char *s, int64_t idx) {
   return (size_t)(p - s);
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((unused, noinline)) void enlng_throw(const char *msg);
+#else
 static inline void enlng_throw(const char *msg);
+#endif
 static inline int64_t enlng_val_to_int(EnlngVal v) {
   if (v.type == ENLNG_VAL_INT)
     return v.as.i;
@@ -545,7 +553,11 @@ static ENLNG_TLS struct {
   jmp_buf eg_jb[ENLNG_MAX_TRY];
   int eg_depth; /* how many `try` blocks are open right now */
   char eg_msg[512];
-} enlng_try_stack;
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(16)))
+#endif
+enlng_try_stack;
 
 typedef struct {
   const char *func;
@@ -616,7 +628,11 @@ static inline void enlng_trace_format(char *out, size_t sz) {
   out[off] = '\0';
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((unused, noinline)) void enlng_throw(const char *msg) {
+#else
 static inline void enlng_throw(const char *msg) {
+#endif
   if (!msg)
     msg = "error";
   bool is_rethrow = (msg >= enlng_try_stack.eg_msg &&
