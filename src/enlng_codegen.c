@@ -134,6 +134,69 @@ static bool is_known_var(CodeGen *cg, const char *name) {
 /* Inputs a built-in takes, or -1 for a name that is not a built-in. */
 static int builtin_arity(const char *name) { return enlng_builtin_arity(name); }
 
+/* --- Per-function / main() defer tracking --- */
+static bool cg_fn_has_defer = false;
+static bool cg_in_defer_body = false;
+static ASTNode *cg_defers[256];
+static int cg_ndefer = 0;
+static int cg_try_resume_ids[256];
+static int cg_ntry_resumes = 0;
+
+static void cg_collect_defers_block(ASTNode **stmts, int count);
+
+static void cg_collect_defers_stmt(ASTNode *n) {
+  if (!n)
+    return;
+  switch (n->type) {
+  case AST_DEFER:
+    if (cg_ndefer < 256)
+      cg_defers[cg_ndefer++] = n;
+    cg_collect_defers_block(n->as.defer_stmt.body, n->as.defer_stmt.body_count);
+    break;
+  case AST_WHEN:
+    cg_collect_defers_block(n->as.when_stmt.then_body, n->as.when_stmt.then_count);
+    cg_collect_defers_block(n->as.when_stmt.else_body, n->as.when_stmt.else_count);
+    break;
+  case AST_TRY:
+    cg_collect_defers_block(n->as.try_stmt.body, n->as.try_stmt.body_count);
+    cg_collect_defers_block(n->as.try_stmt.handler, n->as.try_stmt.handler_count);
+    break;
+  case AST_FOR_RANGE:
+    cg_collect_defers_block(n->as.for_range.body, n->as.for_range.body_count);
+    break;
+  case AST_FOR_PAIR:
+    cg_collect_defers_block(n->as.for_pair.body, n->as.for_pair.body_count);
+    break;
+  case AST_FOR_EACH:
+    cg_collect_defers_block(n->as.for_each.body, n->as.for_each.body_count);
+    break;
+  case AST_REPEAT_WHILE:
+  case AST_REPEAT_UNTIL:
+    cg_collect_defers_block(n->as.repeat_loop.body, n->as.repeat_loop.body_count);
+    break;
+  case AST_REPEAT_TIMES:
+    cg_collect_defers_block(n->as.repeat_times.body, n->as.repeat_times.body_count);
+    break;
+  default:
+    break;
+  }
+}
+
+static void cg_collect_defers_block(ASTNode **stmts, int count) {
+  for (int i = 0; i < count; i++) {
+    if (stmts[i] && stmts[i]->type != AST_FUNCTION)
+      cg_collect_defers_stmt(stmts[i]);
+  }
+}
+
+static int cg_find_defer_id(ASTNode *n) {
+  for (int i = 0; i < cg_ndefer; i++) {
+    if (cg_defers[i] == n)
+      return i;
+  }
+  return -1;
+}
+
 void codegen_free(CodeGen *cg) {
   if (cg->buffer) {
     free(cg->buffer);
@@ -688,6 +751,11 @@ static void generate_statement(CodeGen *cg, ASTNode *n) {
   bool loop = n && (n->type == AST_FOR_RANGE || n->type == AST_FOR_PAIR ||
                     n->type == AST_FOR_EACH || n->type == AST_REPEAT_WHILE ||
                     n->type == AST_REPEAT_UNTIL || n->type == AST_REPEAT_TIMES);
+  if (n && n->line > 0 && n->type != AST_GLOBAL && n->type != AST_USE &&
+      n->type != AST_FUNCTION) {
+    emit_indent(cg);
+    emit(cg, "enlng_trace_set_line(%d);\n", n->line);
+  }
   if (loop) {
     if (cg->loop_depth < 64)
       cg->loop_try_base[cg->loop_depth] = cg->try_nest;
@@ -703,19 +771,23 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     return;
 
   switch (n->type) {
-  case AST_DECLARATION:
+  case AST_DECLARATION: {
+    bool already = scope_has(cg, n->as.decl.name) && cg_fn_has_defer && !cg_in_defer_body;
     scope_add(cg, n->as.decl.name);
     emit_indent(cg);
-    emit(cg, "EnlngVal %s = ", cn(n->as.decl.name));
+    emit(cg, already ? "%s = " : "EnlngVal %s = ", cn(n->as.decl.name));
     if (n->as.decl.is_frozen)
       emit(cg, "enlng_freeze_val(");
     generate_expression(cg, n->as.decl.init_expr);
     if (n->as.decl.is_frozen)
       emit(cg, ")");
     emit(cg, ";\n");
-    emit_indent(cg);
-    emit(cg, "_gc_slots[_gc_frame.count++] = &%s;\n", cn(n->as.decl.name));
+    if (!already) {
+      emit_indent(cg);
+      emit(cg, "_gc_slots[_gc_frame.count++] = &%s;\n", cn(n->as.decl.name));
+    }
     break;
+  }
 
   case AST_MUTATION:
     emit_indent(cg);
@@ -866,9 +938,13 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     emit_indent(cg);
     emit(cg, "int _gcs_iter%d = _gc_frame.count;\n", igc);
     emit_indent(cg);
-    emit(cg, "EnlngVal %s = enlng_make_int(_it);\n", cn(n->as.for_range.var_name));
-    emit_indent(cg);
-    emit(cg, "_gc_slots[_gc_frame.count++] = &%s;\n", cn(n->as.for_range.var_name));
+    if (scope_has(cg, n->as.for_range.var_name) && cg_fn_has_defer && !cg_in_defer_body) {
+      emit(cg, "%s = enlng_make_int(_it);\n", cn(n->as.for_range.var_name));
+    } else {
+      emit(cg, "EnlngVal %s = enlng_make_int(_it);\n", cn(n->as.for_range.var_name));
+      emit_indent(cg);
+      emit(cg, "_gc_slots[_gc_frame.count++] = &%s;\n", cn(n->as.for_range.var_name));
+    }
 
     loop_name_push(n->as.for_range.var_name);
     for (int i = 0; i < n->as.for_range.body_count; i++) {
@@ -991,10 +1067,15 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     emit_indent(cg);
     emit(cg, "int _gcs_iter%d = _gc_frame.count;\n", igc);
     emit_indent(cg);
-    emit(cg, "EnlngVal %s = enlng_list_get(_coll%d, _each_i%d);\n",
-         cn(n->as.for_each.item_name), lid, lid);
-    emit_indent(cg);
-    emit(cg, "_gc_slots[_gc_frame.count++] = &%s;\n", cn(n->as.for_each.item_name));
+    if (scope_has(cg, n->as.for_each.item_name) && cg_fn_has_defer && !cg_in_defer_body) {
+      emit(cg, "%s = enlng_list_get(_coll%d, _each_i%d);\n",
+           cn(n->as.for_each.item_name), lid, lid);
+    } else {
+      emit(cg, "EnlngVal %s = enlng_list_get(_coll%d, _each_i%d);\n",
+           cn(n->as.for_each.item_name), lid, lid);
+      emit_indent(cg);
+      emit(cg, "_gc_slots[_gc_frame.count++] = &%s;\n", cn(n->as.for_each.item_name));
+    }
 
     loop_name_push(n->as.for_each.item_name);
     for (int i = 0; i < n->as.for_each.body_count; i++) {
@@ -1161,9 +1242,15 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     emit(cg, "; ");
     if (cg->try_nest > 0)
       emit(cg, "enlng_try_stack.eg_depth -= %d; ", cg->try_nest);
-    if (!cg_in_main)
-      emit(cg, "enlng_native_roots = _gc_frame.prev; ");
-    emit(cg, "return _ret; }\n");
+    if (cg_fn_has_defer) {
+      emit(cg, "_defer_ret = _ret; enlng_try_stack.eg_depth = _fn_try_base; "
+               "_defer_rsp = 1; _defer_tstack[0] = 0; _defer_rstack[0] = 0; "
+               "goto _fn_defer_drain; }\n");
+    } else {
+      if (!cg_in_main)
+        emit(cg, "enlng_trace_restore(_fn_trace_base); enlng_native_roots = _gc_frame.prev; ");
+      emit(cg, "return %s; }\n", cg_in_main ? "0" : "_ret");
+    }
     break;
 
   case AST_STOP:
@@ -1206,15 +1293,26 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
 
   case AST_TRY: {
     int tid = cg->temp_var_id++;
+    int r_id = 0;
+    if (cg_fn_has_defer && cg_ntry_resumes < 256) {
+      r_id = tid + 1;
+      cg_try_resume_ids[cg_ntry_resumes++] = r_id;
+    }
     emit_indent(cg);
     emit(cg, "{\n");
     cg->indent_level++;
     emit_indent(cg);
-    emit(cg, "int _try_base%d = enlng_try_stack.eg_depth;\n", tid);
+    emit(cg, "volatile int _try_base%d = enlng_try_stack.eg_depth;\n", tid);
     emit_indent(cg);
-    emit(cg, "EnlngRootFrame *_try_roots%d = enlng_native_roots;\n", tid);
+    emit(cg, "EnlngRootFrame * volatile _try_roots%d = enlng_native_roots;\n", tid);
     emit_indent(cg);
-    emit(cg, "int _try_gc%d = _gc_frame.count;\n", tid);
+    emit(cg, "volatile int _try_gc%d = _gc_frame.count;\n", tid);
+    emit_indent(cg);
+    emit(cg, "volatile int _try_trace%d = enlng_trace_depth();\n", tid);
+    if (cg_fn_has_defer) {
+      emit_indent(cg);
+      emit(cg, "volatile int _try_defer%d = _defer_sp;\n", tid);
+    }
     emit_indent(cg);
     emit(cg, "if (_try_base%d >= ENLNG_MAX_TRY) enlng_throw(\"Too many 'try' blocks inside each other.\");\n", tid);
     emit_indent(cg);
@@ -1240,12 +1338,29 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     emit(cg, "enlng_native_roots = _try_roots%d;\n", tid);
     emit_indent(cg);
     emit(cg, "_gc_frame.count = _try_gc%d;\n", tid);
+    if (cg_fn_has_defer && r_id > 0) {
+      emit_indent(cg);
+      emit(cg, "if (_defer_sp > _try_defer%d) {\n", tid);
+      emit_indent(cg);
+      emit(cg, "    if (_defer_rsp < 64) { int _dr%d = _defer_rsp++; _defer_tstack[_dr%d] = _try_defer%d; _defer_rstack[_dr%d] = %d; goto _fn_defer_drain; }\n",
+           tid, tid, tid, tid, r_id);
+      emit_indent(cg);
+      emit(cg, "}\n");
+      emit_indent(cg);
+      emit(cg, "_try_resume_%d: ;\n", r_id);
+    }
     emit_indent(cg);
-    emit(cg, "EnlngVal %s = enlng_make_string(enlng_try_stack.eg_msg);\n",
+    emit(cg, "enlng_trace_restore(_try_trace%d);\n", tid);
+    bool err_hoisted = scope_has(cg, n->as.try_stmt.err_name) && cg_fn_has_defer && !cg_in_defer_body;
+    emit_indent(cg);
+    emit(cg, err_hoisted ? "%s = enlng_make_string(enlng_try_stack.eg_msg);\n"
+                         : "EnlngVal %s = enlng_make_string(enlng_try_stack.eg_msg);\n",
          cn(n->as.try_stmt.err_name));
     scope_add(cg, n->as.try_stmt.err_name);
-    emit_indent(cg);
-    emit(cg, "_gc_slots[_gc_frame.count++] = &%s;\n", cn(n->as.try_stmt.err_name));
+    if (!err_hoisted) {
+      emit_indent(cg);
+      emit(cg, "_gc_slots[_gc_frame.count++] = &%s;\n", cn(n->as.try_stmt.err_name));
+    }
     for (int i = 0; i < n->as.try_stmt.handler_count; i++)
       generate_statement(cg, n->as.try_stmt.handler[i]);
     emit_indent(cg);
@@ -1345,14 +1460,19 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     emit(cg, "printf(\"\\n\");\n");
     break;
 
-  case AST_ASK:
+  case AST_ASK: {
+    bool already = scope_has(cg, n->as.ask_stmt.var_name) && cg_fn_has_defer && !cg_in_defer_body;
     scope_add(cg, n->as.ask_stmt.var_name);
     emit_indent(cg);
-    emit(cg, "EnlngVal %s = enlng_ask(\"%s\");\n", cn(n->as.ask_stmt.var_name),
+    emit(cg, already ? "%s = enlng_ask(\"%s\");\n" : "EnlngVal %s = enlng_ask(\"%s\");\n",
+         cn(n->as.ask_stmt.var_name),
          n->as.ask_stmt.prompt ? n->as.ask_stmt.prompt : "");
-    emit_indent(cg);
-    emit(cg, "_gc_slots[_gc_frame.count++] = &%s;\n", cn(n->as.ask_stmt.var_name));
+    if (!already) {
+      emit_indent(cg);
+      emit(cg, "_gc_slots[_gc_frame.count++] = &%s;\n", cn(n->as.ask_stmt.var_name));
+    }
     break;
+  }
 
   case AST_EXPR_STMT:
     emit_indent(cg);
@@ -1362,6 +1482,15 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
 
   case AST_USE:
     break;
+
+  case AST_DEFER: {
+    int did = cg_find_defer_id(n);
+    if (did >= 0) {
+      emit_indent(cg);
+      emit(cg, "if (_defer_sp < 256) _defer_stack[_defer_sp++] = %d;\n", did);
+    }
+    break;
+  }
 
   default:
     break;
@@ -1597,6 +1726,10 @@ static int gcc_count_block(GcCountCtx *ctx, ASTNode **stmts, int count,
     case AST_EXPR_STMT:
       peak = gc_max_i(peak, cur + gcc_count_expr(s->as.expr_stmt.expr));
       break;
+    case AST_DEFER:
+      peak = gc_max_i(peak, gcc_count_block(ctx, s->as.defer_stmt.body,
+                                            s->as.defer_stmt.body_count, cur, false));
+      break;
     default:
       break;
     }
@@ -1613,8 +1746,11 @@ static int count_fn_gc_slots(ASTNode *program, ASTNode *fn) {
     gcc_add_var(&ctx, fn->as.func_def.params[p]);
   int peak = gcc_count_block(&ctx, fn->as.func_def.body,
                              fn->as.func_def.body_count, pc, false);
+  int nvars_extra = ctx.nvars;
   gcc_free(&ctx);
-  return peak;
+  cg_ndefer = 0;
+  cg_collect_defers_block(fn->as.func_def.body, fn->as.func_def.body_count);
+  return peak + (cg_ndefer > 0 ? nvars_extra + 2 : 0);
 }
 
 static int count_main_gc_slots(ASTNode *program) {
@@ -1623,8 +1759,176 @@ static int count_main_gc_slots(ASTNode *program) {
   ctx.program = program;
   int peak = gcc_count_block(&ctx, program->as.program.statements,
                              program->as.program.count, 0, true);
+  int nvars_extra = ctx.nvars;
   gcc_free(&ctx);
-  return peak;
+  cg_ndefer = 0;
+  cg_collect_defers_block(program->as.program.statements, program->as.program.count);
+  return peak + (cg_ndefer > 0 ? nvars_extra + 2 : 0);
+}
+
+static void cg_collect_globals_block(ASTNode **stmts, int count) {
+  for (int i = 0; i < count; i++) {
+    ASTNode *s = stmts[i];
+    if (!s || s->type == AST_FUNCTION)
+      continue;
+    if (s->type == AST_GLOBAL) {
+      for (int g = 0; g < s->as.global_stmt.count; g++) {
+        if (fn_global_count < 64)
+          fn_globals[fn_global_count] = s->as.global_stmt.names[g];
+        fn_global_count++;
+      }
+    } else if (s->type == AST_WHEN) {
+      cg_collect_globals_block(s->as.when_stmt.then_body, s->as.when_stmt.then_count);
+      cg_collect_globals_block(s->as.when_stmt.else_body, s->as.when_stmt.else_count);
+    } else if (s->type == AST_TRY) {
+      cg_collect_globals_block(s->as.try_stmt.body, s->as.try_stmt.body_count);
+      cg_collect_globals_block(s->as.try_stmt.handler, s->as.try_stmt.handler_count);
+    } else if (s->type == AST_FOR_RANGE) {
+      cg_collect_globals_block(s->as.for_range.body, s->as.for_range.body_count);
+    } else if (s->type == AST_FOR_PAIR) {
+      cg_collect_globals_block(s->as.for_pair.body, s->as.for_pair.body_count);
+    } else if (s->type == AST_FOR_EACH) {
+      cg_collect_globals_block(s->as.for_each.body, s->as.for_each.body_count);
+    } else if (s->type == AST_REPEAT_WHILE || s->type == AST_REPEAT_UNTIL) {
+      cg_collect_globals_block(s->as.repeat_loop.body, s->as.repeat_loop.body_count);
+    } else if (s->type == AST_REPEAT_TIMES) {
+      cg_collect_globals_block(s->as.repeat_times.body, s->as.repeat_times.body_count);
+    }
+  }
+}
+
+static void cg_hoist_emit_var(CodeGen *cg, const char *name) {
+  if (!name || scope_has(cg, name) || fn_global_has(name))
+    return;
+  scope_add(cg, name);
+  emit(cg, "    EnlngVal %s = enlng_make_null();\n", cn(name));
+  emit(cg, "    _gc_slots[_gc_frame.count++] = &%s;\n", cn(name));
+}
+
+static void cg_hoist_locals(CodeGen *cg, ASTNode **stmts, int count, bool is_main_top) {
+  for (int i = 0; i < count; i++) {
+    ASTNode *s = stmts[i];
+    if (!s || s->type == AST_FUNCTION || s->type == AST_DEFER)
+      continue;
+    switch (s->type) {
+    case AST_DECLARATION:
+      if (!is_main_top)
+        cg_hoist_emit_var(cg, s->as.decl.name);
+      break;
+    case AST_MUTATION:
+      if (s->as.mutation.op == ENLNG_TOKEN_ASSIGN)
+        cg_hoist_emit_var(cg, s->as.mutation.name);
+      break;
+    case AST_ASK:
+      cg_hoist_emit_var(cg, s->as.ask_stmt.var_name);
+      break;
+    case AST_WHEN:
+      cg_hoist_locals(cg, s->as.when_stmt.then_body, s->as.when_stmt.then_count, false);
+      cg_hoist_locals(cg, s->as.when_stmt.else_body, s->as.when_stmt.else_count, false);
+      break;
+    case AST_TRY:
+      cg_hoist_locals(cg, s->as.try_stmt.body, s->as.try_stmt.body_count, false);
+      cg_hoist_emit_var(cg, s->as.try_stmt.err_name);
+      cg_hoist_locals(cg, s->as.try_stmt.handler, s->as.try_stmt.handler_count, false);
+      break;
+    case AST_FOR_RANGE:
+      cg_hoist_emit_var(cg, s->as.for_range.var_name);
+      cg_hoist_locals(cg, s->as.for_range.body, s->as.for_range.body_count, false);
+      break;
+    case AST_FOR_PAIR:
+      cg_hoist_locals(cg, s->as.for_pair.body, s->as.for_pair.body_count, false);
+      break;
+    case AST_FOR_EACH:
+      cg_hoist_emit_var(cg, s->as.for_each.item_name);
+      cg_hoist_locals(cg, s->as.for_each.body, s->as.for_each.body_count, false);
+      break;
+    case AST_REPEAT_WHILE:
+    case AST_REPEAT_UNTIL:
+      cg_hoist_locals(cg, s->as.repeat_loop.body, s->as.repeat_loop.body_count, false);
+      break;
+    case AST_REPEAT_TIMES:
+      cg_hoist_locals(cg, s->as.repeat_times.body, s->as.repeat_times.body_count, false);
+      break;
+    default:
+      break;
+    }
+  }
+}
+
+static void emit_defer_prologue(CodeGen *cg) {
+  emit(cg, "    int _defer_stack[256];\n");
+  emit(cg, "    volatile int _defer_sp = 0;\n");
+  emit(cg, "    volatile int _defer_throwing = 0;\n");
+  emit(cg, "    int _defer_tstack[64];\n");
+  emit(cg, "    int _defer_rstack[64];\n");
+  emit(cg, "    volatile int _defer_rsp = 0;\n");
+  emit(cg, "    EnlngVal _defer_ret = enlng_make_null();\n");
+  emit(cg, "    _gc_slots[_gc_frame.count++] = &_defer_ret;\n");
+  emit(cg, "    int _defer_gc_base = _gc_frame.count;\n");
+  emit(cg, "    int _fn_try_base = enlng_try_stack.eg_depth;\n");
+  emit(cg, "    EnlngRootFrame *_fn_try_roots = enlng_native_roots;\n");
+  emit(cg, "    if (_fn_try_base >= ENLNG_MAX_TRY) enlng_throw(\"Too many 'try' blocks inside each other.\");\n");
+  emit(cg, "    enlng_try_stack.eg_depth = _fn_try_base + 1;\n");
+  emit(cg, "    if (setjmp(enlng_try_stack.eg_jb[_fn_try_base]) != 0) {\n");
+  emit(cg, "        enlng_try_stack.eg_depth = _fn_try_base;\n");
+  emit(cg, "        enlng_native_roots = _fn_try_roots;\n");
+  emit(cg, "        _gc_frame.count = _defer_gc_base;\n");
+  emit(cg, "        _defer_throwing = 1;\n");
+  emit(cg, "        _defer_rsp = 1;\n");
+  emit(cg, "        _defer_tstack[0] = 0;\n");
+  emit(cg, "        _defer_rstack[0] = 0;\n");
+  emit(cg, "        goto _fn_defer_drain;\n");
+  emit(cg, "    }\n");
+}
+
+static void emit_defer_epilogue(CodeGen *cg, bool is_main) {
+  emit(cg, "    enlng_try_stack.eg_depth = _fn_try_base;\n");
+  if (!is_main)
+    emit(cg, "    _defer_ret = enlng_make_null();\n");
+  emit(cg, "    _defer_rsp = 1;\n");
+  emit(cg, "    _defer_tstack[0] = 0;\n");
+  emit(cg, "    _defer_rstack[0] = 0;\n");
+  emit(cg, "_fn_defer_drain:\n");
+  emit(cg, "    while (_defer_sp > (_defer_rsp > 0 ? _defer_tstack[_defer_rsp - 1] : 0)) {\n");
+  emit(cg, "        int _did = _defer_stack[--_defer_sp];\n");
+  emit(cg, "        int _dgc = _gc_frame.count;\n");
+  emit(cg, "        switch (_did) {\n");
+  cg->indent_level = 3;
+  cg_in_defer_body = true;
+  for (int i = 0; i < cg_ndefer; i++) {
+    ASTNode *d = cg_defers[i];
+    int saved_scope = cg->scope_var_count;
+    emit(cg, "        case %d: {\n", i);
+    for (int s = 0; s < d->as.defer_stmt.body_count; s++)
+      generate_statement(cg, d->as.defer_stmt.body[s]);
+    emit(cg, "            break;\n");
+    emit(cg, "        }\n");
+    for (int k = saved_scope; k < cg->scope_var_count; k++)
+      free(cg->scope_vars[k]);
+    cg->scope_var_count = saved_scope;
+  }
+  cg_in_defer_body = false;
+  cg->indent_level = 1;
+  emit(cg, "        default: break;\n");
+  emit(cg, "        }\n");
+  emit(cg, "        _gc_frame.count = _dgc;\n");
+  emit(cg, "    }\n");
+  emit(cg, "    if (_defer_rsp > 0) {\n");
+  emit(cg, "        int _dr = _defer_rstack[--_defer_rsp];\n");
+  for (int i = 0; i < cg_ntry_resumes; i++) {
+    int rid = cg_try_resume_ids[i];
+    emit(cg, "        if (_dr == %d) goto _try_resume_%d;\n", rid, rid);
+  }
+  emit(cg, "        (void)_dr;\n");
+  emit(cg, "    }\n");
+  emit(cg, "    if (_defer_throwing) {\n");
+  emit(cg, "        enlng_trace_restore(_fn_trace_base);\n");
+  emit(cg, "        enlng_native_roots = _gc_frame.prev;\n");
+  emit(cg, "        enlng_throw(enlng_try_stack.eg_msg);\n");
+  emit(cg, "    }\n");
+  emit(cg, "    enlng_trace_restore(_fn_trace_base);\n");
+  emit(cg, "    enlng_native_roots = _gc_frame.prev;\n");
+  emit(cg, "    return %s;\n", is_main ? "0" : "_defer_ret");
 }
 
 static const char *ffi_c_type(uint8_t t) {
@@ -1878,6 +2182,12 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
         continue;
       }
       int nslots = count_fn_gc_slots(program, stmt);
+      cg_ndefer = 0;
+      cg_ntry_resumes = 0;
+      cg_collect_defers_block(stmt->as.func_def.body, stmt->as.func_def.body_count);
+      cg_fn_has_defer = (cg_ndefer > 0);
+      const char *trace_name = stmt->as.func_def.shown ? stmt->as.func_def.shown
+                                                       : stmt->as.func_def.name;
       emit(cg, "EnlngVal enlng_user_%s(", stmt->as.func_def.name);
       if (stmt->as.func_def.param_count == 0) {
         emit(cg, "void");
@@ -1892,12 +2202,22 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
       emit(cg, "    EnlngVal *_gc_slots[%d];\n", nslots ? nslots : 1);
       emit(cg, "    EnlngRootFrame _gc_frame = { enlng_native_roots, _gc_slots, 0 };\n");
       emit(cg, "    enlng_native_roots = &_gc_frame;\n");
+      emit(cg, "    int _fn_trace_base = enlng_trace_depth();\n");
+      emit(cg, "    enlng_trace_push(");
+      emit_escaped_string(cg, trace_name);
+      emit(cg, ", %d);\n", stmt->line);
       scope_clear(cg);
       fn_global_count = 0;
       for (int p = 0; p < stmt->as.func_def.param_count; p++) {
         scope_add(cg, stmt->as.func_def.params[p]);
         emit(cg, "    _gc_slots[_gc_frame.count++] = &%s;\n",
              cn(stmt->as.func_def.params[p]));
+      }
+      if (cg_fn_has_defer) {
+        cg_collect_globals_block(stmt->as.func_def.body, stmt->as.func_def.body_count);
+        cg_hoist_locals(cg, stmt->as.func_def.body, stmt->as.func_def.body_count, false);
+        fn_global_count = 0;
+        emit_defer_prologue(cg);
       }
 
       cg_in_main = false;
@@ -1908,18 +2228,37 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
         if (b == stmt->as.func_def.body_count - 1 &&
             bstmt->type == AST_EXPR_STMT) {
           emit_indent(cg);
-          emit(cg, "{ EnlngVal _ret = ");
-          generate_expression(cg, bstmt->as.expr_stmt.expr);
-          emit(cg, "; enlng_native_roots = _gc_frame.prev; return _ret; }\n");
+          emit(cg, "enlng_trace_set_line(%d);\n", bstmt->line);
+          emit_indent(cg);
+          if (cg_fn_has_defer) {
+            emit(cg, "{ _defer_ret = ");
+            generate_expression(cg, bstmt->as.expr_stmt.expr);
+            emit(cg, "; enlng_try_stack.eg_depth = _fn_try_base; "
+                     "_defer_rsp = 1; _defer_tstack[0] = 0; _defer_rstack[0] = 0; "
+                     "goto _fn_defer_drain; }\n");
+          } else {
+            emit(cg, "{ EnlngVal _ret = ");
+            generate_expression(cg, bstmt->as.expr_stmt.expr);
+            emit(cg, "; enlng_trace_restore(_fn_trace_base); enlng_native_roots = _gc_frame.prev; return _ret; }\n");
+          }
         } else {
           generate_statement(cg, bstmt);
         }
       }
 
-      emit_indent(cg);
-      emit(cg, "enlng_native_roots = _gc_frame.prev;\n");
-      emit_indent(cg);
-      emit(cg, "return enlng_make_null();\n");
+      if (cg_fn_has_defer) {
+        emit_defer_epilogue(cg, false);
+      } else {
+        emit_indent(cg);
+        emit(cg, "enlng_trace_restore(_fn_trace_base);\n");
+        emit_indent(cg);
+        emit(cg, "enlng_native_roots = _gc_frame.prev;\n");
+        emit_indent(cg);
+        emit(cg, "return enlng_make_null();\n");
+      }
+      cg_fn_has_defer = false;
+      cg_ndefer = 0;
+      cg_ntry_resumes = 0;
       emit(cg, "}\n\n");
     }
   }
@@ -1963,6 +2302,7 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
 
   emit(cg, "static EnlngVal enlng_hook_call(EnlngVal f, int argc, EnlngVal *a) {\n");
   emit(cg, "    EnlngRootFrame *_saved_roots = enlng_native_roots;\n");
+  emit(cg, "    int _saved_trace = enlng_trace_depth();\n");
   emit(cg, "    int _base = enlng_try_stack.eg_depth;\n");
   emit(cg, "    if (_base < ENLNG_MAX_TRY) {\n");
   emit(cg, "        enlng_try_stack.eg_depth = _base + 1;\n");
@@ -1973,6 +2313,7 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
   emit(cg, "        }\n");
   emit(cg, "        enlng_try_stack.eg_depth = _base;\n");
   emit(cg, "        enlng_native_roots = _saved_roots;\n");
+  emit(cg, "        enlng_trace_restore(_saved_trace);\n");
   emit(cg, "        enlng_throw(enlng_try_stack.eg_msg);\n");
   emit(cg, "    }\n");
   emit(cg, "    return enlng_call_value(f, \"function\", argc, a);\n");
@@ -1980,6 +2321,10 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
 
   /* Emit main() */
   int main_slots = count_main_gc_slots(program);
+  cg_ndefer = 0;
+  cg_ntry_resumes = 0;
+  cg_collect_defers_block(program->as.program.statements, program->as.program.count);
+  cg_fn_has_defer = (cg_ndefer > 0);
   emit(cg, "int main(int argc, char* argv[]) {\n");
   emit(cg, "    enlng_console_utf8();\n");
   emit(cg, "    enlng_call_hook = enlng_hook_call;\n");
@@ -1991,16 +2336,29 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
   emit(cg, "    EnlngVal *_gc_slots[%d];\n", main_slots ? main_slots : 1);
   emit(cg, "    EnlngRootFrame _gc_frame = { enlng_native_roots, _gc_slots, 0 };\n");
   emit(cg, "    enlng_native_roots = &_gc_frame;\n");
+  emit(cg, "    int _fn_trace_base = enlng_trace_depth();\n");
+  emit(cg, "    enlng_trace_push(\"<main>\", 1);\n");
   cg_in_main = true;
   cg->indent_level = 1;
   scope_clear(cg);
   fn_global_count = 0;
+  if (cg_fn_has_defer) {
+    for (int i = 0; i < program->as.program.count; i++) {
+      ASTNode *stmt = program->as.program.statements[i];
+      if (stmt && stmt->type == AST_DECLARATION)
+        scope_add(cg, stmt->as.decl.name);
+    }
+    cg_hoist_locals(cg, program->as.program.statements, program->as.program.count, true);
+    emit_defer_prologue(cg);
+  }
 
   for (int i = 0; i < program->as.program.count; i++) {
     ASTNode *stmt = program->as.program.statements[i];
     if (stmt && stmt->type == AST_DECLARATION) {
       /* a top-level name is the file-level variable, not a local of main */
       scope_add(cg, stmt->as.decl.name);
+      emit_indent(cg);
+      emit(cg, "enlng_trace_set_line(%d);\n", stmt->line);
       emit_indent(cg);
       emit(cg, "%s = ", cn(stmt->as.decl.name));
       if (stmt->as.decl.is_frozen)
@@ -2014,10 +2372,19 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
     }
   }
 
-  emit_indent(cg);
-  emit(cg, "enlng_native_roots = _gc_frame.prev;\n");
-  emit_indent(cg);
-  emit(cg, "return 0;\n");
+  if (cg_fn_has_defer) {
+    emit_defer_epilogue(cg, true);
+  } else {
+    emit_indent(cg);
+    emit(cg, "enlng_trace_restore(_fn_trace_base);\n");
+    emit_indent(cg);
+    emit(cg, "enlng_native_roots = _gc_frame.prev;\n");
+    emit_indent(cg);
+    emit(cg, "return 0;\n");
+  }
+  cg_fn_has_defer = false;
+  cg_ndefer = 0;
+  cg_ntry_resumes = 0;
   emit(cg, "}\n");
 
   return cg->buffer;

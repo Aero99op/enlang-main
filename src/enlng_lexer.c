@@ -935,6 +935,10 @@ bool lexer_tokenize(Lexer *lexer) {
       add_token(lexer, ENLNG_TOKEN_USE, "use", start_line, start_col);
       continue;
     }
+    if (match_word(lexer, "defer")) {
+      add_token(lexer, ENLNG_TOKEN_DEFER, "defer", start_line, start_col);
+      continue;
+    }
 
     if (match_word(lexer, "swap")) {
       add_token(lexer, ENLNG_TOKEN_SWAP, "swap", start_line, start_col);

@@ -155,6 +155,8 @@ typedef enum {
   OP_CALL_GLOBAL_BI,  /* a = dst, imm = call_desc_id */
   OP_RETURN,          /* return reg[a] */
   OP_RETURN_NULL,     /* return null */
+  OP_DEFER_PUSH,      /* imm = handler_ip */
+  OP_DEFER_END,       /* finish current defer handler */
 
   /* Containers, Strings & Statements */
   OP_LIST_MAKE,    /* a = dst, b = elem_base, c = count */
@@ -311,6 +313,9 @@ typedef struct {
   bool sorted_flags[16];
   int sorted_sp;
   uint32_t global_mask;
+  int defer_base;
+  uint8_t defer_mode;
+  EnlngVal defer_ret;
 } VMFrame;
 
 typedef struct {
@@ -322,7 +327,20 @@ typedef struct {
   int clear_count;
   int sorted_sp;
   int try_desc_id;
+  int defer_sp;
+  int trace_depth;
 } VMTryEntry;
+
+typedef struct {
+  int fp;
+  int handler_ip;
+} VMDeferEntry;
+
+typedef struct {
+  VMTryEntry te;
+  char msg[512];
+  int active_fp;
+} VMUnwindEntry;
 
 typedef struct VM {
   ASTNode *prog;
@@ -390,6 +408,12 @@ typedef struct VM {
   int try_sp;
   int try_base;
 
+  VMDeferEntry *defer_stack;
+  int defer_sp;
+  int defer_cap;
+  VMUnwindEntry unwind_stack[ENLNG_MAX_TRY];
+  int unwind_sp;
+
   volatile int cur_line;
   bool failed;
   char err[512];
@@ -425,6 +449,10 @@ static void vm_gc_mark_val(EnlngVal v) {
 static void vm_gc_mark_one(VM *vm) {
   for (int i = 0; i < vm->sp; i++)
     vm_gc_mark_val(vm->stack[i]);
+  for (int i = 0; i <= vm->fp; i++) {
+    if (vm->frames[i].defer_mode != 0)
+      vm_gc_mark_val(vm->frames[i].defer_ret);
+  }
   if (vm->owns_globals) {
     for (int i = 0; i < vm->nglobals; i++)
       vm_gc_mark_val(vm->globals[i]);
@@ -465,6 +493,8 @@ static void vm_report(VM *vm) {
     fprintf(stderr, "  %3d | %.*s\n\n", vm->err_line, (int)(e - p), p);
   }
   fprintf(stderr, "What: %s\n", vm->err);
+  if (enlng_last_trace[0] != '\0')
+    fprintf(stderr, "Trace:\n%s", enlng_last_trace);
   fprintf(stderr, "------------------------------------------------------------------------\n\n");
 }
 
@@ -2526,6 +2556,16 @@ static void fc_compile_stmt(FnComp *fc, ASTNode *n) {
     break;
   }
 
+  case AST_DEFER: {
+    int jskip = fc_emit_imm(fc, OP_JMP, 0, 0);
+    int handler_ip = fc->fn->code_len;
+    fc_compile_block(fc, n->as.defer_stmt.body, n->as.defer_stmt.body_count);
+    fc_emit(fc, OP_DEFER_END, 0, 0, 0);
+    fc_patch_jmp(fc, jskip, fc->fn->code_len);
+    fc_emit_imm(fc, OP_DEFER_PUSH, 0, handler_ip);
+    break;
+  }
+
   default:
     break;
   }
@@ -2600,6 +2640,8 @@ done_fn:
     case OP_SORTED_LOOP_TOP:
     case OP_SORTED_POP:
     case OP_RETURN_NULL:
+    case OP_DEFER_PUSH:
+    case OP_DEFER_END:
     case OP_PRINT_NL:
     case OP_TRY_PUSH:
     case OP_TRY_POP:
@@ -2784,10 +2826,11 @@ static void vm_ensure_stack(VM *vm, int needed) {
   vm->stack_cap = nc;
 }
 
-static bool vm_unwind_try(VM *vm, const char *msg) {
-  if (vm->try_sp <= vm->try_base)
-    return false;
-  VMTryEntry te = vm->try_stack[--vm->try_sp];
+static void vm_finish_try_unwind(VM *vm, VMTryEntry te, const char *msg) {
+  for (int i = vm->fp; i > te.fp; i--) {
+    vm->frames[i].defer_mode = 0;
+    vm->frames[i].defer_ret = vm_uninit();
+  }
   vm->fp = te.fp;
   vm->sp = te.sp;
   VMFrame *frame = &vm->frames[vm->fp];
@@ -2802,7 +2845,36 @@ static bool vm_unwind_try(VM *vm, const char *msg) {
     regs[te.clear_from + i] = vm_uninit();
   }
   regs[te.err_reg] = enlng_make_string(msg ? msg : "error");
+  enlng_trace_restore(te.trace_depth);
   frame->ip = te.handler_ip;
+}
+
+static bool vm_unwind_try(VM *vm, const char *msg) {
+  if (vm->try_sp <= vm->try_base)
+    return false;
+  VMTryEntry te = vm->try_stack[--vm->try_sp];
+  while (vm->unwind_sp > 0 && vm->unwind_stack[vm->unwind_sp - 1].active_fp > te.fp)
+    vm->unwind_sp--;
+  if (vm->defer_sp > te.defer_sp) {
+    VMDeferEntry de = vm->defer_stack[--vm->defer_sp];
+    while (vm->fp > de.fp) {
+      vm->frames[vm->fp].defer_mode = 0;
+      vm->frames[vm->fp].defer_ret = vm_uninit();
+      vm->fp--;
+      enlng_trace_pop();
+    }
+    if (vm->unwind_sp < ENLNG_MAX_TRY) {
+      VMUnwindEntry *uw = &vm->unwind_stack[vm->unwind_sp++];
+      uw->te = te;
+      snprintf(uw->msg, sizeof(uw->msg), "%s", msg ? msg : "error");
+      uw->active_fp = de.fp;
+    }
+    VMFrame *df = &vm->frames[vm->fp];
+    vm->sp = df->base + vm->funcs[df->fn_id].nregs;
+    df->ip = de.handler_ip;
+    return true;
+  }
+  vm_finish_try_unwind(vm, te, msg);
   return true;
 }
 
@@ -2851,11 +2923,17 @@ static void vm_exec(VM *vm, int entry_fp) {
 #define VM_SAVE_IP() do { \
   vm->cur_line = lines[ip]; \
   frame->ip = ip; \
+  enlng_trace_set_line(lines[ip]); \
 } while (0)
 
 #define VM_FAIL_FMT(...) do { \
   char msg_[512]; \
   snprintf(msg_, sizeof(msg_), __VA_ARGS__); \
+  enlng_trace_set_line(lines[ip]); \
+  if (enlng_trace_stack.depth > 0) \
+    enlng_trace_format(enlng_last_trace, sizeof(enlng_last_trace)); \
+  else \
+    enlng_last_trace[0] = '\0'; \
   if (vm_unwind_try(vm, msg_)) { \
     VM_RELOAD_FRAME(); \
     DISPATCH_CUR(); \
@@ -2936,6 +3014,8 @@ static void vm_exec(VM *vm, int entry_fp) {
     [OP_CALL_GLOBAL_BI] = __extension__ &&L_OP_CALL_GLOBAL_BI,
     [OP_RETURN] = __extension__ &&L_OP_RETURN,
     [OP_RETURN_NULL] = __extension__ &&L_OP_RETURN_NULL,
+    [OP_DEFER_PUSH] = __extension__ &&L_OP_DEFER_PUSH,
+    [OP_DEFER_END] = __extension__ &&L_OP_DEFER_END,
     [OP_LIST_MAKE] = __extension__ &&L_OP_LIST_MAKE,
     [OP_LIST_EMPTY] = __extension__ &&L_OP_LIST_EMPTY,
     [OP_LIST_PUSH] = __extension__ &&L_OP_LIST_PUSH,
@@ -2999,6 +3079,12 @@ static void vm_exec(VM *vm, int entry_fp) {
     DISPATCH_NEXT();
 
   TARGET(OP_HALT)
+    if (vm->defer_sp > frame->defer_base) {
+      frame->defer_mode = 1;
+      frame->defer_ret = enlng_make_null();
+      ip = vm->defer_stack[--vm->defer_sp].handler_ip;
+      DISPATCH_CUR();
+    }
     enlng_try_stack.eg_depth = jb_idx;
     vm->try_base = saved_try_base;
     return;
@@ -3607,6 +3693,8 @@ static void vm_exec(VM *vm, int entry_fp) {
       c_regs[i] = vm_uninit();
 
     frame->ip = ip + 1;
+    enlng_trace_set_line(lines[ip]);
+    enlng_trace_push(callee->shown ? callee->shown : callee->name, callee->line);
     vm->fp++;
     VMFrame *nf = &vm->frames[vm->fp];
     nf->fn_id = callee_id;
@@ -3617,6 +3705,9 @@ static void vm_exec(VM *vm, int entry_fp) {
     nf->sorted_sp = 0;
     nf->ncap = 0;
     nf->global_mask = 0;
+    nf->defer_base = vm->defer_sp;
+    nf->defer_mode = 0;
+    nf->defer_ret = vm_uninit();
     vm->sp = need_sp;
 
     frame = nf;
@@ -3714,6 +3805,8 @@ static void vm_exec(VM *vm, int entry_fp) {
       c_regs[i] = vm_uninit();
 
     frame->ip = ip + 1;
+    enlng_trace_set_line(lines[ip]);
+    enlng_trace_push(callee->shown ? callee->shown : callee->name, callee->line);
     vm->fp++;
     VMFrame *nf = &vm->frames[vm->fp];
     nf->fn_id = callee_id;
@@ -3724,6 +3817,9 @@ static void vm_exec(VM *vm, int entry_fp) {
     nf->sorted_sp = 0;
     nf->ncap = h->ncap;
     nf->global_mask = 0;
+    nf->defer_base = vm->defer_sp;
+    nf->defer_mode = 0;
+    nf->defer_ret = vm_uninit();
     vm->sp = need_sp;
 
     frame = nf;
@@ -3802,6 +3898,8 @@ static void vm_exec(VM *vm, int entry_fp) {
           c_regs[i] = vm_uninit();
 
         frame->ip = ip + 1;
+        enlng_trace_set_line(lines[ip]);
+        enlng_trace_push(callee->shown ? callee->shown : callee->name, callee->line);
         vm->fp++;
         VMFrame *nf = &vm->frames[vm->fp];
         nf->fn_id = callee_id;
@@ -3812,6 +3910,9 @@ static void vm_exec(VM *vm, int entry_fp) {
         nf->sorted_sp = 0;
         nf->ncap = h->ncap;
         nf->global_mask = 0;
+        nf->defer_base = vm->defer_sp;
+        nf->defer_mode = 0;
+        nf->defer_ret = vm_uninit();
         vm->sp = need_sp;
 
         frame = nf;
@@ -3839,6 +3940,12 @@ static void vm_exec(VM *vm, int entry_fp) {
 
   TARGET(OP_RETURN) {
     EnlngVal rv = regs[code[ip].a];
+    if (vm->defer_sp > frame->defer_base) {
+      frame->defer_mode = 1;
+      frame->defer_ret = rv;
+      ip = vm->defer_stack[--vm->defer_sp].handler_ip;
+      DISPATCH_CUR();
+    }
     if (vm->fp <= entry_fp) {
       vm->ret = rv;
       vm->sp = frame->base;
@@ -3847,6 +3954,7 @@ static void vm_exec(VM *vm, int entry_fp) {
       return;
     }
     int ret_reg = frame->ret_reg;
+    enlng_trace_pop();
     vm->fp--;
     VM_RELOAD_FRAME();
     vm->sp = frame->base + fn->nregs;
@@ -3856,6 +3964,12 @@ static void vm_exec(VM *vm, int entry_fp) {
 
   TARGET(OP_RETURN_NULL) {
     EnlngVal rv = enlng_make_null();
+    if (vm->defer_sp > frame->defer_base) {
+      frame->defer_mode = 1;
+      frame->defer_ret = rv;
+      ip = vm->defer_stack[--vm->defer_sp].handler_ip;
+      DISPATCH_CUR();
+    }
     if (vm->fp <= entry_fp) {
       vm->ret = rv;
       vm->sp = frame->base;
@@ -3864,11 +3978,80 @@ static void vm_exec(VM *vm, int entry_fp) {
       return;
     }
     int ret_reg = frame->ret_reg;
+    enlng_trace_pop();
     vm->fp--;
     VM_RELOAD_FRAME();
     vm->sp = frame->base + fn->nregs;
     regs[ret_reg] = rv;
     DISPATCH_CUR();
+  }
+
+  TARGET(OP_DEFER_PUSH) {
+    if (vm->defer_sp >= vm->defer_cap) {
+      int ncap = vm->defer_cap ? vm->defer_cap * 2 : 32;
+      vm->defer_stack = (VMDeferEntry *)realloc(
+          vm->defer_stack, sizeof(VMDeferEntry) * (size_t)ncap);
+      vm->defer_cap = ncap;
+    }
+    vm->defer_stack[vm->defer_sp].fp = vm->fp;
+    vm->defer_stack[vm->defer_sp].handler_ip = code[ip].u.imm;
+    vm->defer_sp++;
+    DISPATCH_NEXT();
+  }
+
+  TARGET(OP_DEFER_END) {
+    if (frame->defer_mode == 1) {
+      if (vm->defer_sp > frame->defer_base) {
+        ip = vm->defer_stack[--vm->defer_sp].handler_ip;
+        DISPATCH_CUR();
+      }
+      frame->defer_mode = 0;
+      if (vm->fp == 0 && frame->fn_id == 0) {
+        frame->defer_ret = vm_uninit();
+        enlng_try_stack.eg_depth = jb_idx;
+        vm->try_base = saved_try_base;
+        return;
+      }
+      EnlngVal rv = frame->defer_ret;
+      frame->defer_ret = vm_uninit();
+      if (vm->fp <= entry_fp) {
+        vm->ret = rv;
+        vm->sp = frame->base;
+        enlng_try_stack.eg_depth = jb_idx;
+        vm->try_base = saved_try_base;
+        return;
+      }
+      int ret_reg = frame->ret_reg;
+      enlng_trace_pop();
+      vm->fp--;
+      VM_RELOAD_FRAME();
+      vm->sp = frame->base + fn->nregs;
+      regs[ret_reg] = rv;
+      DISPATCH_CUR();
+    }
+    if (vm->unwind_sp > 0 &&
+        vm->unwind_stack[vm->unwind_sp - 1].active_fp == vm->fp) {
+      VMUnwindEntry *uw = &vm->unwind_stack[vm->unwind_sp - 1];
+      if (vm->defer_sp > uw->te.defer_sp) {
+        VMDeferEntry de = vm->defer_stack[--vm->defer_sp];
+        while (vm->fp > de.fp) {
+          vm->frames[vm->fp].defer_mode = 0;
+          vm->frames[vm->fp].defer_ret = vm_uninit();
+          vm->fp--;
+          enlng_trace_pop();
+        }
+        uw->active_fp = de.fp;
+        VM_RELOAD_FRAME();
+        vm->sp = frame->base + fn->nregs;
+        ip = de.handler_ip;
+        DISPATCH_CUR();
+      }
+      VMUnwindEntry done = vm->unwind_stack[--vm->unwind_sp];
+      vm_finish_try_unwind(vm, done.te, done.msg);
+      VM_RELOAD_FRAME();
+      DISPATCH_CUR();
+    }
+    DISPATCH_NEXT();
   }
 
   TARGET(OP_LIST_MAKE) {
@@ -4079,6 +4262,8 @@ static void vm_exec(VM *vm, int entry_fp) {
     te->clear_count = td->clear_count;
     te->sorted_sp = td->sorted_sp;
     te->try_desc_id = td_id;
+    te->defer_sp = vm->defer_sp;
+    te->trace_depth = enlng_trace_depth();
     DISPATCH_NEXT();
   }
 
@@ -4199,12 +4384,19 @@ static EnlngVal vm_call_value(VM *vm, EnlngFunc *h, EnlngVal *args, int argc, in
   nf->sorted_sp = 0;
   nf->ncap = h->ncap;
   nf->global_mask = 0;
+  nf->defer_base = vm->defer_sp;
+  nf->defer_mode = 0;
+  nf->defer_ret = vm_uninit();
 
   int saved_sp = vm->sp;
+  int saved_trace = enlng_trace_depth();
+  enlng_trace_set_line(line);
+  enlng_trace_push(callee->shown ? callee->shown : callee->name, callee->line);
   vm->sp = need_sp;
   vm->cur_line = line;
   vm->ret = enlng_make_null();
   vm_exec(vm, entry_fp);
+  enlng_trace_restore(saved_trace);
   EnlngVal r = vm->ret;
   vm->fp = entry_fp - 1;
   vm->sp = saved_sp;
@@ -4256,6 +4448,8 @@ static EnlngVal vm_thread_call_hook(EnlngVal f, char *err, size_t errsz, int *fa
   vm_live_add(t);
 
   int saved_eg = enlng_try_stack.eg_depth;
+  int saved_trace = enlng_trace_depth();
+  enlng_trace_restore(0);
   EnlngVal r = enlng_make_null();
   if (saved_eg >= ENLNG_MAX_TRY) {
     vm_set_err(t, t->cur_line, "Too many 'try' blocks inside each other.");
@@ -4268,6 +4462,7 @@ static EnlngVal vm_thread_call_hook(EnlngVal f, char *err, size_t errsz, int *fa
     }
     enlng_try_stack.eg_depth = saved_eg;
   }
+  enlng_trace_restore(saved_trace);
 
   if (t->failed) {
     *failed = 1;
@@ -4276,6 +4471,7 @@ static EnlngVal vm_thread_call_hook(EnlngVal f, char *err, size_t errsz, int *fa
   }
   vm_live_remove(t);
   g_hook_vm = prev_hook;
+  free(t->defer_stack);
   free(t->stack);
   free(t);
   return r;
@@ -4310,6 +4506,7 @@ static void vm_free(VM *vm) {
   free(vm->globals);
   free((void *)vm->global_names);
   free(vm->global_read_by_func);
+  free(vm->defer_stack);
   free(vm->stack);
   free(vm);
 }
@@ -4317,6 +4514,8 @@ static void vm_free(VM *vm) {
 int enlng_vm_run(ASTNode *prog, const char *file, const char *source) {
   enlng_console_utf8();
   (void)enlng_gc_due();
+  enlng_trace_restore(0);
+  enlng_trace_push("<main>", 1);
 
   VM *vm = (VM *)calloc(1, sizeof(VM));
   vm->file = file;
@@ -4344,6 +4543,9 @@ int enlng_vm_run(ASTNode *prog, const char *file, const char *source) {
   vm->frames[0].sorted_sp = 0;
   vm->frames[0].ncap = 0;
   vm->frames[0].global_mask = 0;
+  vm->frames[0].defer_base = 0;
+  vm->frames[0].defer_mode = 0;
+  vm->frames[0].defer_ret = vm_uninit();
   vm->sp = entry_regs;
 
   g_hook_vm = vm;
@@ -4358,6 +4560,7 @@ int enlng_vm_run(ASTNode *prog, const char *file, const char *source) {
   g_hook_vm = NULL;
   g_main_vm = NULL;
   enlng_try_stack.eg_depth = 0;
+  enlng_trace_restore(0);
   fflush(stdout);
 
   int rc = 0;

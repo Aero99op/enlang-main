@@ -45,6 +45,8 @@ typedef struct {
   bool owned; /* v was malloc'd here (a call starts on a stack buffer) */
   const char *gl[32]; /* names this function declared with `global` */
   int gln;
+  ASTNode **defers;
+  int defer_n, defer_cap;
 } IFrame;
 
 typedef struct {
@@ -138,10 +140,41 @@ static void ifail(Interp *it, int line, const char *fmt, ...) {
     return;
   it->failed = true;
   it->err_line = line;
+  enlng_trace_set_line(line);
+  if (enlng_trace_stack.depth > 0)
+    enlng_trace_format(enlng_last_trace, sizeof(enlng_last_trace));
+  else
+    enlng_last_trace[0] = '\0';
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(it->err, sizeof(it->err), fmt, ap);
   va_end(ap);
+}
+
+static void ipush_defer(IFrame *f, ASTNode *n) {
+  if (f->defer_n >= f->defer_cap) {
+    int ncap = f->defer_cap ? f->defer_cap * 2 : 8;
+    f->defers = (ASTNode **)realloc(f->defers, sizeof(ASTNode *) * (size_t)ncap);
+    f->defer_cap = ncap;
+  }
+  f->defers[f->defer_n++] = n;
+}
+
+static void idrain_defers(Interp *it, IFrame *f, int target_n) {
+  while (f->defer_n > target_n) {
+    ASTNode *d = f->defers[--f->defer_n];
+    int saved_scope = f->scope;
+    f->scope = f->n;
+    for (int i = 0; i < d->as.defer_stmt.body_count && !it->failed; i++) {
+      int rc = iexec(it, f, d->as.defer_stmt.body[i]);
+      if (rc != EX_OK)
+        break;
+    }
+    f->n = f->scope;
+    f->scope = saved_scope;
+    if (it->failed)
+      break;
+  }
 }
 
 static IVar *ilookup(IFrame *f, const char *name) {
@@ -544,7 +577,10 @@ static EnlngVal irun_func(Interp *it, ASTNode *fn, const char *name,
                           fn->as.func_def.ffi_ret_type, args);
   }
   IVar stackv[16];
-  IFrame nf = {stackv, 0, 16, 0, false};
+  IFrame nf;
+  memset(&nf, 0, sizeof(nf));
+  nf.v = stackv;
+  nf.cap = 16;
   for (int p = 0; p < own; p++)
     idefine(&nf, fn->as.func_def.params[p], p < nargs ? args[p] : enlng_make_null());
   for (int c = 0; c < ncap; c++)
@@ -552,6 +588,10 @@ static EnlngVal irun_func(Interp *it, ASTNode *fn, const char *name,
   bool *saved_sorted = it->sorted;
   it->sorted = NULL;
   it->depth++;
+  int saved_trace = enlng_trace_depth();
+  const char *trace_name = fn->as.func_def.shown ? fn->as.func_def.shown : fn->as.func_def.name;
+  enlng_trace_set_line(line);
+  enlng_trace_push(trace_name, fn->line);
   bool dbg_tracked = g_dbg.on && it == g_main_interp;
   if (dbg_tracked) {
     if (g_dbg.ncalls < 256) {
@@ -576,6 +616,26 @@ static EnlngVal irun_func(Interp *it, ASTNode *fn, const char *name,
       break;
     }
   }
+  if (nf.defer_n > 0) {
+    int tmp_base = it->ntmp;
+    iroot(it, result);
+    if (!it->failed) {
+      idrain_defers(it, &nf, 0);
+    } else {
+      char saved_err[512];
+      int saved_err_line = it->err_line;
+      snprintf(saved_err, sizeof(saved_err), "%s", it->err);
+      it->failed = false;
+      idrain_defers(it, &nf, 0);
+      if (!it->failed) {
+        it->failed = true;
+        it->err_line = saved_err_line;
+        snprintf(it->err, sizeof(it->err), "%s", saved_err);
+      }
+    }
+    it->ntmp = tmp_base;
+  }
+  enlng_trace_restore(saved_trace);
   it->depth--;
   if (dbg_tracked) {
     g_dbg.ncalls--;
@@ -584,6 +644,7 @@ static EnlngVal irun_func(Interp *it, ASTNode *fn, const char *name,
   }
   it->sorted = saved_sorted;
   it->nframes = frame_base;
+  free(nf.defers);
   if (nf.owned)
     free(nf.v);
   return result;
@@ -928,6 +989,8 @@ static int itry_run(Interp *it, IFrame *f, ASTNode *n, int *code, char *msg,
   int saved_depth = it->depth;
   bool *saved_sorted = it->sorted;
   int saved_tmp = it->ntmp, saved_frames = it->nframes;
+  int saved_trace = enlng_trace_depth();
+  int saved_defers = f->defer_n;
   if (base >= ENLNG_MAX_TRY) {
     ifail(it, n->line, "Too many 'try' blocks inside each other.");
     return 0;
@@ -939,18 +1002,45 @@ static int itry_run(Interp *it, IFrame *f, ASTNode *n, int *code, char *msg,
     if (it->failed) {
       snprintf(msg, msgsz, "%s", it->err);
       it->failed = false;
+      idrain_defers(it, f, saved_defers);
+      if (it->failed) {
+        snprintf(msg, msgsz, "%s", it->err);
+        it->failed = false;
+      }
       it->ntmp = saved_tmp;
       it->nframes = saved_frames;
+      enlng_trace_restore(saved_trace);
       return 1;
     }
     return 0;
   }
   enlng_try_stack.eg_depth = base;
+  snprintf(msg, msgsz, "%s", enlng_try_stack.eg_msg);
+  for (int fi = it->nframes - 1; fi >= saved_frames; fi--) {
+    IFrame *uf = it->frames[fi];
+    idrain_defers(it, uf, 0);
+    if (it->failed) {
+      snprintf(msg, msgsz, "%s", it->err);
+      it->failed = false;
+    }
+    free(uf->defers);
+    uf->defers = NULL;
+    if (uf->owned) {
+      free(uf->v);
+      uf->v = NULL;
+      uf->owned = false;
+    }
+  }
+  it->nframes = saved_frames;
+  idrain_defers(it, f, saved_defers);
+  if (it->failed) {
+    snprintf(msg, msgsz, "%s", it->err);
+    it->failed = false;
+  }
   it->depth = saved_depth;
   it->sorted = saved_sorted;
   it->ntmp = saved_tmp;
-  it->nframes = saved_frames;
-  snprintf(msg, msgsz, "%s", enlng_try_stack.eg_msg);
+  enlng_trace_restore(saved_trace);
   return 1;
 }
 
@@ -958,6 +1048,7 @@ static int iexec(Interp *it, IFrame *f, ASTNode *n) {
   if (!n || it->failed)
     return EX_OK;
   it->line = n->line;
+  enlng_trace_set_line(n->line);
   if (g_dbg.on)
     dbg_check(it, f, n);
   if (enlng_gc_due())
@@ -1290,6 +1381,10 @@ static int iexec(Interp *it, IFrame *f, ASTNode *n) {
     (void)ieval(it, f, n->as.expr_stmt.expr);
     return EX_OK;
 
+  case AST_DEFER:
+    ipush_defer(f, n);
+    return EX_OK;
+
   default: /* AST_USE is already merged by the parser; functions are collected up front */
     return EX_OK;
   }
@@ -1315,6 +1410,8 @@ static void interp_report(Interp *it) {
     fprintf(stderr, "  %3d | %.*s\n\n", it->err_line, (int)(e - p), p);
   }
   fprintf(stderr, "What: %s\n", it->err);
+  if (enlng_last_trace[0] != '\0')
+    fprintf(stderr, "Trace:\n%s", enlng_last_trace);
   fprintf(stderr, "------------------------------------------------------------------------\n\n");
 }
 
@@ -1343,12 +1440,15 @@ static EnlngVal interp_thread_call(EnlngVal f, char *err, size_t errsz, int *fai
   g_hook_interp = &t;
   ilive_add(&t);
   EnlngVal r = enlng_make_null();
+  int saved_trace = enlng_trace_depth();
+  enlng_trace_restore(0);
   enlng_try_stack.eg_depth = 1;
   if (setjmp(enlng_try_stack.eg_jb[0]) == 0)
     r = icall_value(&t, f.as.fn, NULL, 0, t.line);
   else
     ifail(&t, t.line, "%s", enlng_try_stack.eg_msg);
   enlng_try_stack.eg_depth = 0;
+  enlng_trace_restore(saved_trace);
   if (t.failed) {
     *failed = 1;
     snprintf(err, errsz, "%s", t.err);
@@ -1382,6 +1482,8 @@ static int interp_main(InterpJob *job) {
   it.source = job->source;
 
   enlng_console_utf8();
+  enlng_trace_restore(0);
+  enlng_trace_push("<main>", 1);
   IFrame top = {0};
   it.globals = &top;
   ipush_frame(&it, &top);
@@ -1401,6 +1503,19 @@ static int interp_main(InterpJob *job) {
     ifail(&it, it.line, "%s", enlng_try_stack.eg_msg);
   }
   enlng_try_stack.eg_depth = 0;
+  if (top.defer_n > 0) {
+    bool saved_failed = it.failed;
+    it.failed = false;
+    if (setjmp(enlng_try_stack.eg_jb[0]) == 0) {
+      enlng_try_stack.eg_depth = 1;
+      idrain_defers(&it, &top, 0);
+    }
+    enlng_try_stack.eg_depth = 0;
+    if (!it.failed)
+      it.failed = saved_failed;
+  }
+  enlng_trace_restore(0);
+  free(top.defers);
   free(top.v);
   fflush(stdout);
   if (it.failed) {

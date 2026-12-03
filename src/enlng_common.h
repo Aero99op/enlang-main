@@ -161,6 +161,7 @@ typedef enum {
   ENLNG_TOKEN_OF,       /* 'of' */
   ENLNG_TOKEN_ON,       /* 'on' */
   ENLNG_TOKEN_SLC,      /* 'slc' */
+  ENLNG_TOKEN_DEFER,    /* 'defer' */
   ENLNG_TOKEN_LONE_AT,  /* '@' not followed by a name */
   ENLNG_TOKEN_BAD_CHAR  /* a character that is not part of the language */
 } EnlngTokenType;
@@ -234,7 +235,8 @@ typedef enum {
   AST_USE,               /* use "file.enlng" */
   AST_GLOBAL,            /* global total, count: these names are the top-level ones */
   AST_EXPR_LAMBDA,       /* function with x: x times 2, or an inner function */
-  AST_EXPR_TERNARY       /* "adult" if age >= 18 otherwise "child" */
+  AST_EXPR_TERNARY,      /* "adult" if age >= 18 otherwise "child" */
+  AST_DEFER              /* defer stmt / defer: block / always do: block */
 } ASTNodeType;
 
 /* Forward declaration */
@@ -515,6 +517,12 @@ struct ASTNode {
       ASTNode *yes;
       ASTNode *no;
     } ternary;
+
+    /* AST_DEFER: LIFO cleanup block or single statement */
+    struct {
+      ASTNode **body;
+      int body_count;
+    } defer_stmt;
   } as;
 };
 

@@ -542,12 +542,88 @@ static ENLNG_TLS struct {
   char eg_msg[512];
 } enlng_try_stack;
 
+typedef struct {
+  const char *func;
+  int line;
+} EnlngTraceFrame;
+
+#define ENLNG_MAX_TRACE 256
+static ENLNG_TLS struct {
+  EnlngTraceFrame frames[ENLNG_MAX_TRACE];
+  int depth;
+} enlng_trace_stack;
+
+static ENLNG_TLS char enlng_last_trace[2048];
+
+static inline void enlng_trace_push(const char *func, int line) {
+  if (enlng_trace_stack.depth < ENLNG_MAX_TRACE) {
+    enlng_trace_stack.frames[enlng_trace_stack.depth].func =
+        func ? func : "<unknown>";
+    enlng_trace_stack.frames[enlng_trace_stack.depth].line = line;
+  }
+  enlng_trace_stack.depth++;
+}
+
+static inline void enlng_trace_pop(void) {
+  if (enlng_trace_stack.depth > 0)
+    enlng_trace_stack.depth--;
+}
+
+static inline int enlng_trace_depth(void) {
+  return enlng_trace_stack.depth;
+}
+
+static inline void enlng_trace_restore(int d) {
+  if (d < 0)
+    d = 0;
+  enlng_trace_stack.depth = d;
+}
+
+static inline void enlng_trace_set_line(int line) {
+  if (enlng_trace_stack.depth > 0 &&
+      enlng_trace_stack.depth <= ENLNG_MAX_TRACE) {
+    enlng_trace_stack.frames[enlng_trace_stack.depth - 1].line = line;
+  }
+}
+
+static inline void enlng_trace_format(char *out, size_t sz) {
+  if (!out || sz == 0)
+    return;
+  out[0] = '\0';
+  int n = enlng_trace_stack.depth;
+  if (n > ENLNG_MAX_TRACE)
+    n = ENLNG_MAX_TRACE;
+  size_t off = 0;
+  for (int i = n - 1; i >= 0; i--) {
+    const char *fn = enlng_trace_stack.frames[i].func
+                         ? enlng_trace_stack.frames[i].func
+                         : "<unknown>";
+    int ln = enlng_trace_stack.frames[i].line;
+    int wrote = snprintf(out + off, sz - off, "  at %s (line %d)\n", fn, ln);
+    if (wrote < 0)
+      break;
+    if ((size_t)wrote >= sz - off) {
+      off = sz - 1u;
+      break;
+    }
+    off += (size_t)wrote;
+  }
+  out[off] = '\0';
+}
+
 static inline void enlng_throw(const char *msg) {
   if (!msg)
     msg = "error";
+  bool is_rethrow = (msg >= enlng_try_stack.eg_msg &&
+                     msg < enlng_try_stack.eg_msg + sizeof(enlng_try_stack.eg_msg));
+  if (!is_rethrow || enlng_last_trace[0] == '\0') {
+    if (enlng_trace_stack.depth > 0)
+      enlng_trace_format(enlng_last_trace, sizeof(enlng_last_trace));
+    else if (!is_rethrow)
+      enlng_last_trace[0] = '\0';
+  }
   if (enlng_try_stack.eg_depth > 0) {
-    if (msg < enlng_try_stack.eg_msg ||
-        msg >= enlng_try_stack.eg_msg + sizeof(enlng_try_stack.eg_msg)) {
+    if (!is_rethrow) {
       snprintf(enlng_try_stack.eg_msg, sizeof(enlng_try_stack.eg_msg), "%s", msg);
     }
     longjmp(enlng_try_stack.eg_jb[enlng_try_stack.eg_depth - 1], 1);
@@ -555,9 +631,12 @@ static inline void enlng_throw(const char *msg) {
   fflush(stdout);
   fprintf(stderr,
           "\n-- Enlang RuntimeError --------------------------------------------------\n"
-          "What: %s\n"
-          "------------------------------------------------------------------------\n\n",
+          "What: %s\n",
           msg);
+  if (enlng_last_trace[0] != '\0')
+    fprintf(stderr, "Trace:\n%s", enlng_last_trace);
+  fprintf(stderr,
+          "------------------------------------------------------------------------\n\n");
   exit(1);
 }
 
@@ -3161,6 +3240,10 @@ static inline EnlngVal enlng_builtin_check(EnlngVal cond, EnlngVal message) {
     enlng_throw(msg);
   }
   return enlng_make_bool(true);
+}
+
+static inline EnlngVal enlng_builtin_error_trace(void) {
+  return enlng_make_string(enlng_last_trace);
 }
 
 /* --- JSON: to_json(value), to_json_pretty(value), from_json(text) --- */
@@ -9080,7 +9163,7 @@ static inline EnlngVal enlng_builtin_run_together(EnlngVal fns) {
   X(string_set_at, 3) X(string_replace, 3) X(slc, 3) X(to_number, 1)          \
   X(to_text, 1) X(arguments, 0) X(env, 1) X(type_of, 1) X(char_code, 1)       \
   X(char_of, 1) X(unique, 1) X(remove_key, 2) X(insert_at, 3)                 \
-  X(remove_at, 2) X(time_ms, 0) X(check, 2) ENLNG_MORE_BUILTINS(X)
+  X(remove_at, 2) X(time_ms, 0) X(check, 2) X(error_trace, 0) ENLNG_MORE_BUILTINS(X)
 
 #define ENLNG_BI_ARITY(nm, n)                                                 \
   if (strcmp(name, #nm) == 0)                                                 \

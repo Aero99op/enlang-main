@@ -1,0 +1,9 @@
+type enlng
+
+remember TAG as "BETA"
+
+function make_tag with x:
+    give TAG + ":" + to_text(x)
+
+function compute with x:
+    give make_tag(x times 2)
