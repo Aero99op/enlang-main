@@ -81,7 +81,7 @@ static inline void enlng_console_utf8(void) {}
    ones the program can no longer reach (enlng_gc_* below); a program built
    with --native never collects, and the header only costs a few bytes. */
 #define ENLNG_GC_MAGIC 0xE61C
-enum { ENLNG_OBJ_STRING = 1, ENLNG_OBJ_LIST, ENLNG_OBJ_MAP, ENLNG_OBJ_FUNC };
+enum { ENLNG_OBJ_STRING = 1, ENLNG_OBJ_LIST, ENLNG_OBJ_MAP, ENLNG_OBJ_FUNC, ENLNG_OBJ_BYTES };
 
 typedef struct EnlngObj {
   struct EnlngObj *next;
@@ -89,6 +89,15 @@ typedef struct EnlngObj {
   unsigned char kind;
   unsigned char mark;
 } EnlngObj;
+
+#define ENLNG_BYTES_MAX_CAP ((size_t)256u * 1024u * 1024u)
+
+typedef struct EnlngBytes {
+  EnlngObj gc;
+  uint8_t *data;
+  size_t len, cap;
+  bool frozen;
+} EnlngBytes;
 
 static EnlngObj *enlng_gc_all = NULL;  /* every live object */
 static size_t enlng_gc_count = 0;      /* how many there are */
@@ -130,7 +139,8 @@ typedef enum {
   ENLNG_VAL_MAP,
   ENLNG_VAL_NULL,
   ENLNG_VAL_FUNC, /* a function used as a value; as.fn says which */
-  ENLNG_VAL_BIG   /* a whole number too big for 64 bits; as.s holds its digits */
+  ENLNG_VAL_BIG,  /* a whole number too big for 64 bits; as.s holds its digits */
+  ENLNG_VAL_BYTES /* a compact GC-managed binary byte buffer */
 } EnlngValType;
 
 struct EnlngVal {
@@ -143,6 +153,7 @@ struct EnlngVal {
     EnlngList *l;
     EnlngMap *m;
     EnlngFunc *fn;
+    EnlngBytes *bytes;
   } as;
 };
 
@@ -469,12 +480,43 @@ static inline EnlngVal enlng_make_map(EnlngMap *m) {
   return val;
 }
 
-/* --- freeze: a frozen list or map refuses every change --- */
+static inline EnlngBytes *enlng_bytes_create(size_t len) {
+  if (len > ENLNG_BYTES_MAX_CAP)
+    enlng_throw("Byte buffer exceeds the 256 MB size limit.");
+  EnlngBytes *b = (EnlngBytes *)malloc(sizeof(EnlngBytes));
+  if (!b)
+    enlng_out_of_memory(sizeof(EnlngBytes));
+  b->data = NULL;
+  if (len > 0) {
+    b->data = (uint8_t *)calloc(len, 1);
+    if (!b->data) {
+      free(b);
+      enlng_out_of_memory(len);
+    }
+  }
+  b->len = len;
+  b->cap = len;
+  b->frozen = false;
+  enlng_gc_link(&b->gc, ENLNG_OBJ_BYTES);
+  enlng_gc_bytes_new += b->cap;
+  return b;
+}
+
+static inline EnlngVal enlng_make_bytes(EnlngBytes *b) {
+  EnlngVal val;
+  val.type = ENLNG_VAL_BYTES;
+  val.as.bytes = b;
+  return val;
+}
+
+/* --- freeze: a frozen list, map, or bytes refuses every change --- */
 static inline bool enlng_is_frozen(EnlngVal v) {
   if (v.type == ENLNG_VAL_LIST && v.as.l)
     return v.as.l->frozen;
   if (v.type == ENLNG_VAL_MAP && v.as.m)
     return v.as.m->frozen;
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes)
+    return v.as.bytes->frozen;
   return false;
 }
 
@@ -1002,6 +1044,14 @@ static inline EnlngVal enlng_freeze_val(EnlngVal v) {
     out.as.m->frozen = true;
     return out;
   }
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes) {
+    EnlngBytes *src = v.as.bytes;
+    EnlngBytes *c = enlng_bytes_create(src->len);
+    if (src->len > 0 && src->data)
+      memcpy(c->data, src->data, src->len);
+    c->frozen = true;
+    return enlng_make_bytes(c);
+  }
   return v;
 }
 
@@ -1043,6 +1093,8 @@ static inline EnlngObj *enlng_gc_obj_of(EnlngVal v) {
     return &v.as.m->gc;
   if (v.type == ENLNG_VAL_FUNC && v.as.fn)
     return &v.as.fn->gc;
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes)
+    return &v.as.bytes->gc;
   return NULL;
 }
 
@@ -1051,7 +1103,7 @@ static inline void enlng_gc_push(EnlngVal v) {
   if (!o || o->mark)
     return;
   o->mark = 1;
-  if (o->kind == ENLNG_OBJ_STRING)
+  if (o->kind == ENLNG_OBJ_STRING || o->kind == ENLNG_OBJ_BYTES)
     return;
   if (enlng_gc_sp >= enlng_gc_cap) {
     enlng_gc_cap = enlng_gc_cap ? enlng_gc_cap * 2 : 256;
@@ -1098,6 +1150,11 @@ static inline void enlng_gc_free_obj(EnlngObj *o) {
     free(m->entries);
   } else if (o->kind == ENLNG_OBJ_FUNC) {
     free(((EnlngFunc *)o)->caps);
+  } else if (o->kind == ENLNG_OBJ_BYTES) {
+    EnlngBytes *b = (EnlngBytes *)o;
+    if (junk && b->data && b->cap > 0)
+      memset(b->data, 0xDD, b->cap);
+    free(b->data);
   } else if (junk && o->kind == ENLNG_OBJ_STRING) {
     EnlngStrHdr *h = (EnlngStrHdr *)o;
     memset((char *)(h + 1), 0xDD, (size_t)h->len);
@@ -1118,6 +1175,8 @@ static inline void enlng_gc_sweep(void) {
       alive++;
       if (o->kind == ENLNG_OBJ_STRING)
         alive_bytes += (size_t)((EnlngStrHdr *)o)->cap + 1;
+      else if (o->kind == ENLNG_OBJ_BYTES)
+        alive_bytes += ((EnlngBytes *)o)->cap;
       link = &o->next;
     } else {
       *link = o->next;
@@ -1192,6 +1251,8 @@ static inline int64_t enlng_count_of(EnlngVal v) {
     return enlng_u8_count(v.as.s);
   if (v.type == ENLNG_VAL_MAP && v.as.m)
     return (int64_t)v.as.m->count;
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes)
+    return (int64_t)v.as.bytes->len;
   return 0;
 }
 
@@ -1213,6 +1274,11 @@ static inline EnlngVal enlng_list_get(EnlngVal v, int64_t idx) {
     memcpy(buf, p, (size_t)k);
     buf[k] = '\0';
     return enlng_make_string(buf);
+  }
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes) {
+    if (idx < 0 || (uint64_t)idx >= (uint64_t)v.as.bytes->len)
+      return enlng_make_null();
+    return enlng_make_int((int64_t)v.as.bytes->data[idx]);
   }
   return enlng_make_null();
 }
@@ -1238,7 +1304,7 @@ static inline EnlngVal enlng_container_get(EnlngVal c, EnlngVal key) {
     const char *ks = enlng_i64_to_str(enlng_val_to_int(key), buf, &kl);
     return enlng_map_get_len(c, ks, kl);
   }
-  if (c.type == ENLNG_VAL_LIST || c.type == ENLNG_VAL_STRING) {
+  if (c.type == ENLNG_VAL_LIST || c.type == ENLNG_VAL_STRING || c.type == ENLNG_VAL_BYTES) {
     if (key.type == ENLNG_VAL_STRING && key.as.s) {
       if (strcmp(key.as.s, "at_last") == 0) {
         int64_t cnt = enlng_count_of(c);
@@ -1276,6 +1342,19 @@ static inline void enlng_container_set(EnlngVal c, EnlngVal key, EnlngVal val) {
     if (idx < 0)
       idx += cnt;
     enlng_list_set(c, idx, val);
+    return;
+  }
+  if (c.type == ENLNG_VAL_BYTES && c.as.bytes) {
+    ENLNG_NOT_FROZEN(c);
+    int64_t idx = enlng_val_to_int(key);
+    int64_t cnt = (int64_t)c.as.bytes->len;
+    if (idx < 0)
+      idx += cnt;
+    if (idx < 0 || idx >= cnt)
+      enlng_throw("Byte index out of range.");
+    if (val.type != ENLNG_VAL_INT || val.as.i < 0 || val.as.i > 255)
+      enlng_throw("Byte value must be a whole number from 0 to 255.");
+    c.as.bytes->data[idx] = (uint8_t)val.as.i;
     return;
   }
 }
@@ -1409,6 +1488,8 @@ static inline bool enlng_is_truthy(EnlngVal v) {
     return v.as.l && v.as.l->count > 0;
   if (v.type == ENLNG_VAL_MAP)
     return v.as.m && v.as.m->count > 0;
+  if (v.type == ENLNG_VAL_BYTES)
+    return v.as.bytes && v.as.bytes->len > 0;
   if (v.type == ENLNG_VAL_FUNC)
     return true;
   return false;
@@ -1471,6 +1552,15 @@ static inline bool enlng_vals_equal(EnlngVal a, EnlngVal b) {
       }
     }
     return true;
+  }
+  if (a.type == ENLNG_VAL_BYTES && b.type == ENLNG_VAL_BYTES) {
+    if (a.as.bytes == b.as.bytes)
+      return true;
+    if (!a.as.bytes || !b.as.bytes || a.as.bytes->len != b.as.bytes->len)
+      return false;
+    if (a.as.bytes->len == 0)
+      return true;
+    return memcmp(a.as.bytes->data, b.as.bytes->data, a.as.bytes->len) == 0;
   }
   return false;
 }
@@ -1574,6 +1664,11 @@ static inline const char *enlng_val_to_str_buf(EnlngVal v, char *buf,
     snprintf(buf, sz, "<function %s>", v.as.fn->shown);
     return buf;
   }
+  if (v.type == ENLNG_VAL_BYTES) {
+    snprintf(buf, sz, "<bytes len=%lu>",
+             (unsigned long)(v.as.bytes ? v.as.bytes->len : 0));
+    return buf;
+  }
   return "";
 }
 
@@ -1640,6 +1735,7 @@ static inline const char *enlng_kind(EnlngVal v) {
   case ENLNG_VAL_LIST: return "a list";
   case ENLNG_VAL_MAP: return "a map";
   case ENLNG_VAL_FUNC: return "a function";
+  case ENLNG_VAL_BYTES: return "bytes";
   default: return "null";
   }
 }
@@ -1900,6 +1996,10 @@ static inline void enlng_print_val(EnlngVal v) {
     break;
   case ENLNG_VAL_FUNC:
     printf("<function %s>", v.as.fn->shown);
+    break;
+  case ENLNG_VAL_BYTES:
+    printf("<bytes len=%lu>",
+           (unsigned long)(v.as.bytes ? v.as.bytes->len : 0));
     break;
   }
 }
@@ -2197,6 +2297,11 @@ static inline void enlng_buf_val(EnlngBuf *b, EnlngVal v) {
     snprintf(tmp, sizeof(tmp), "<function %.40s>", v.as.fn->shown);
     enlng_buf_add(b, tmp);
     break;
+  case ENLNG_VAL_BYTES:
+    snprintf(tmp, sizeof(tmp), "<bytes len=%lu>",
+             (unsigned long)(v.as.bytes ? v.as.bytes->len : 0));
+    enlng_buf_add(b, tmp);
+    break;
   default:
     enlng_buf_add(b, "null");
   }
@@ -2299,6 +2404,13 @@ static inline EnlngVal enlng_builtin_slc(EnlngVal v, EnlngVal from, EnlngVal to)
     EnlngVal res = enlng_make_string(buf);
     free(buf);
     return res;
+  }
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes) {
+    size_t n = (size_t)(b - a);
+    EnlngBytes *res = enlng_bytes_create(n);
+    if (n > 0 && v.as.bytes->data)
+      memcpy(res->data, v.as.bytes->data + a, n);
+    return enlng_make_bytes(res);
   }
   return enlng_make_null();
 }
@@ -2836,6 +2948,7 @@ static inline EnlngVal enlng_builtin_type_of(EnlngVal v) {
   case ENLNG_VAL_LIST: return enlng_make_string("list");
   case ENLNG_VAL_MAP: return enlng_make_string("map");
   case ENLNG_VAL_FUNC: return enlng_make_string("function");
+  case ENLNG_VAL_BYTES: return enlng_make_string("bytes");
   default: return enlng_make_string("null");
   }
 }
@@ -3138,6 +3251,9 @@ static inline void enlng_json_val(EnlngBuf *b, EnlngVal v, int pretty, int depth
   }
   case ENLNG_VAL_FUNC:
     enlng_throw("A function cannot be turned into JSON.");
+    break;
+  case ENLNG_VAL_BYTES:
+    enlng_throw("Bytes cannot be turned into JSON.");
     break;
   default:
     enlng_buf_add(b, "null");
@@ -4519,6 +4635,13 @@ static inline EnlngVal enlng_copy_val(EnlngVal v, bool deep, int depth) {
     }
     return m;
   }
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes) {
+    EnlngBytes *src = v.as.bytes;
+    EnlngBytes *c = enlng_bytes_create(src->len);
+    if (src->len > 0 && src->data)
+      memcpy(c->data, src->data, src->len);
+    return enlng_make_bytes(c);
+  }
   return v;
 }
 static inline EnlngVal enlng_builtin_copy(EnlngVal v) { return enlng_copy_val(v, false, 0); }
@@ -5149,6 +5272,8 @@ static inline EnlngVal enlng_builtin_is_kind(EnlngVal v, EnlngVal kind) {
     r = v.type == ENLNG_VAL_MAP;
   else if (strcmp(k, "function") == 0)
     r = v.type == ENLNG_VAL_FUNC;
+  else if (strcmp(k, "bytes") == 0)
+    r = v.type == ENLNG_VAL_BYTES;
   return enlng_make_bool(r);
 }
 
@@ -5760,6 +5885,327 @@ static inline EnlngVal enlng_builtin_write_data(EnlngVal data, EnlngVal path) {
   return enlng_make_null();
 }
 
+static inline EnlngBytes *enlng_need_bytes(const char *fn, EnlngVal v) {
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes)
+    return v.as.bytes;
+  char msg[200];
+  snprintf(msg, sizeof(msg), "'%s' needs bytes, but got %s.", fn, enlng_kind(v));
+  enlng_throw(msg);
+  return NULL;
+}
+
+static inline EnlngVal enlng_builtin_bytes_new(EnlngVal n_val) {
+  int64_t n = enlng_need_whole("bytes_new", n_val);
+  if (n < 0)
+    enlng_throw("bytes_new: length cannot be negative.");
+  if ((uint64_t)n > (uint64_t)ENLNG_BYTES_MAX_CAP)
+    enlng_throw("bytes_new: length exceeds the 256 MB size limit.");
+  return enlng_make_bytes(enlng_bytes_create((size_t)n));
+}
+
+static inline EnlngVal enlng_builtin_bytes_from_text(EnlngVal text) {
+  const char *s = enlng_need_text("bytes_from_text", text);
+  size_t len = enlng_str_len(s);
+  if (len > ENLNG_BYTES_MAX_CAP)
+    enlng_throw("bytes_from_text: text exceeds the 256 MB size limit.");
+  EnlngBytes *b = enlng_bytes_create(len);
+  if (len > 0 && s)
+    memcpy(b->data, s, len);
+  return enlng_make_bytes(b);
+}
+
+static inline EnlngVal enlng_builtin_bytes_to_text(EnlngVal buf) {
+  EnlngBytes *b = enlng_need_bytes("bytes_to_text", buf);
+  return enlng_make_string_len((const char *)b->data, b->len);
+}
+
+static inline EnlngVal enlng_builtin_bytes_len(EnlngVal buf) {
+  EnlngBytes *b = enlng_need_bytes("bytes_len", buf);
+  return enlng_make_int((int64_t)b->len);
+}
+
+static inline EnlngVal enlng_builtin_bytes_get(EnlngVal buf, EnlngVal idx_val) {
+  EnlngBytes *b = enlng_need_bytes("bytes_get", buf);
+  int64_t idx = enlng_need_whole("bytes_get", idx_val);
+  if (idx < 0 || (uint64_t)idx >= (uint64_t)b->len)
+    enlng_throw("bytes_get: index out of range.");
+  return enlng_make_int((int64_t)b->data[idx]);
+}
+
+static inline EnlngVal enlng_builtin_bytes_set(EnlngVal buf, EnlngVal idx_val,
+                                               EnlngVal byte_val) {
+  EnlngBytes *b = enlng_need_bytes("bytes_set", buf);
+  if (b->frozen)
+    enlng_frozen_refuse();
+  int64_t idx = enlng_need_whole("bytes_set", idx_val);
+  if (idx < 0 || (uint64_t)idx >= (uint64_t)b->len)
+    enlng_throw("bytes_set: index out of range.");
+  int64_t v = enlng_need_whole("bytes_set", byte_val);
+  if (v < 0 || v > 255)
+    enlng_throw("bytes_set: byte value must be a whole number from 0 to 255.");
+  b->data[idx] = (uint8_t)v;
+  return buf;
+}
+
+static inline EnlngVal enlng_builtin_bytes_slice(EnlngVal buf, EnlngVal start_val,
+                                                 EnlngVal end_val) {
+  EnlngBytes *b = enlng_need_bytes("bytes_slice", buf);
+  int64_t start = enlng_need_whole("bytes_slice", start_val);
+  int64_t end = enlng_need_whole("bytes_slice", end_val);
+  if (start < 0 || end < start || (uint64_t)end > (uint64_t)b->len)
+    enlng_throw("bytes_slice: slice bounds out of range.");
+  size_t n = (size_t)(end - start);
+  EnlngBytes *out = enlng_bytes_create(n);
+  if (n > 0 && b->data)
+    memcpy(out->data, b->data + start, n);
+  return enlng_make_bytes(out);
+}
+
+static inline EnlngVal enlng_builtin_bytes_concat(EnlngVal a_val, EnlngVal b_val) {
+  EnlngBytes *a = enlng_need_bytes("bytes_concat", a_val);
+  EnlngBytes *b = enlng_need_bytes("bytes_concat", b_val);
+  if (a->len > ENLNG_BYTES_MAX_CAP || b->len > ENLNG_BYTES_MAX_CAP - a->len)
+    enlng_throw("bytes_concat: combined length exceeds the 256 MB size limit.");
+  size_t total = a->len + b->len;
+  EnlngBytes *out = enlng_bytes_create(total);
+  if (a->len > 0 && a->data)
+    memcpy(out->data, a->data, a->len);
+  if (b->len > 0 && b->data)
+    memcpy(out->data + a->len, b->data, b->len);
+  return enlng_make_bytes(out);
+}
+
+static inline EnlngVal enlng_builtin_bytes_read_file(EnlngVal path) {
+  char msg[300];
+  const char *p = enlng_need_text("bytes_read_file", path);
+  FILE *f = fopen(p, "rb");
+  if (!f) {
+    snprintf(msg, sizeof(msg), "Could not open the file '%s'.", p);
+    enlng_throw(msg);
+  }
+  if (fseek(f, 0, SEEK_END) == 0) {
+    long sz = ftell(f);
+    if (sz >= 0 && fseek(f, 0, SEEK_SET) == 0) {
+      if ((uint64_t)sz > (uint64_t)ENLNG_BYTES_MAX_CAP) {
+        fclose(f);
+        enlng_throw("bytes_read_file: file exceeds the 256 MB size limit.");
+      }
+      size_t want = (size_t)sz;
+      EnlngBytes *out = enlng_bytes_create(want);
+      size_t got = 0;
+      while (got < want) {
+        size_t n = fread(out->data + got, 1, want - got, f);
+        if (n == 0)
+          break;
+        got += n;
+      }
+      if (ferror(f)) {
+        fclose(f);
+        enlng_throw("bytes_read_file: error reading file.");
+      }
+      out->len = got;
+      fclose(f);
+      return enlng_make_bytes(out);
+    }
+  }
+  rewind(f);
+  size_t cap = 0, len = 0;
+  uint8_t *buf = NULL;
+  uint8_t chunk[4096];
+  size_t n;
+  while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+    if (len > ENLNG_BYTES_MAX_CAP || n > ENLNG_BYTES_MAX_CAP - len) {
+      free(buf);
+      fclose(f);
+      enlng_throw("bytes_read_file: file exceeds the 256 MB size limit.");
+    }
+    if (len + n > cap) {
+      size_t ncap = cap ? cap * 2 : 4096;
+      if (ncap < len + n)
+        ncap = len + n;
+      if (ncap > ENLNG_BYTES_MAX_CAP)
+        ncap = ENLNG_BYTES_MAX_CAP;
+      uint8_t *nb = (uint8_t *)realloc(buf, ncap);
+      if (!nb) {
+        free(buf);
+        fclose(f);
+        enlng_out_of_memory(ncap);
+      }
+      buf = nb;
+      cap = ncap;
+    }
+    memcpy(buf + len, chunk, n);
+    len += n;
+  }
+  if (ferror(f)) {
+    free(buf);
+    fclose(f);
+    enlng_throw("bytes_read_file: error reading file.");
+  }
+  fclose(f);
+  EnlngBytes *out = enlng_bytes_create(len);
+  if (len > 0 && buf)
+    memcpy(out->data, buf, len);
+  free(buf);
+  return enlng_make_bytes(out);
+}
+
+static inline EnlngVal enlng_builtin_bytes_write_file(EnlngVal buf_val,
+                                                      EnlngVal path_val) {
+  char msg[300];
+  EnlngBytes *b = enlng_need_bytes("bytes_write_file", buf_val);
+  const char *p = enlng_need_text("bytes_write_file", path_val);
+  FILE *f = fopen(p, "wb");
+  if (!f) {
+    snprintf(msg, sizeof(msg), "Could not write the file '%s'.", p);
+    enlng_throw(msg);
+  }
+  if (b->len > 0 && b->data) {
+    size_t written = 0;
+    while (written < b->len) {
+      size_t n = fwrite(b->data + written, 1, b->len - written, f);
+      if (n == 0) {
+        fclose(f);
+        enlng_throw("bytes_write_file: write error.");
+      }
+      written += n;
+    }
+  }
+  if (fclose(f) != 0)
+    enlng_throw("bytes_write_file: close error.");
+  return enlng_make_bool(true);
+}
+
+static inline EnlngVal enlng_builtin_bytes_to_hex(EnlngVal buf) {
+  static const char hex[] = "0123456789abcdef";
+  EnlngBytes *b = enlng_need_bytes("bytes_to_hex", buf);
+  if (b->len == 0)
+    return enlng_make_string("");
+  EnlngVal out = enlng_alloc_string(b->len * 2u);
+  for (size_t i = 0; i < b->len; i++) {
+    uint8_t byte = b->data[i];
+    out.as.s[i * 2u] = hex[(byte >> 4) & 0x0Fu];
+    out.as.s[i * 2u + 1u] = hex[byte & 0x0Fu];
+  }
+  return out;
+}
+
+static inline int enlng_hex_nibble(unsigned char c) {
+  if (c >= '0' && c <= '9') return (int)(c - '0');
+  if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+  if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+  return -1;
+}
+
+static inline EnlngVal enlng_builtin_bytes_from_hex(EnlngVal text) {
+  const char *s = enlng_need_text("bytes_from_hex", text);
+  size_t slen = enlng_str_len(s);
+  if (slen == 0)
+    return enlng_make_bytes(enlng_bytes_create(0));
+  if (strlen(s) != slen || (slen & 1u) != 0)
+    enlng_throw("bytes_from_hex: hex text must have an even number of characters.");
+  size_t out_len = slen / 2u;
+  if (out_len > ENLNG_BYTES_MAX_CAP)
+    enlng_throw("bytes_from_hex: decoded length exceeds 256 MB limit.");
+  for (size_t i = 0; i < slen; i++) {
+    if (enlng_hex_nibble((unsigned char)s[i]) < 0)
+      enlng_throw("bytes_from_hex: invalid hex character.");
+  }
+  EnlngBytes *out = enlng_bytes_create(out_len);
+  for (size_t i = 0; i < out_len; i++) {
+    int hi = enlng_hex_nibble((unsigned char)s[i * 2u]);
+    int lo = enlng_hex_nibble((unsigned char)s[i * 2u + 1u]);
+    out->data[i] = (uint8_t)((hi << 4) | lo);
+  }
+  return enlng_make_bytes(out);
+}
+
+static inline EnlngVal enlng_builtin_bytes_to_base64(EnlngVal buf) {
+  static const char tb[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  EnlngBytes *b = enlng_need_bytes("bytes_to_base64", buf);
+  if (b->len == 0)
+    return enlng_make_string("");
+  size_t out_len = ((b->len + 2u) / 3u) * 4u;
+  EnlngVal out = enlng_alloc_string(out_len);
+  size_t o = 0;
+  for (size_t i = 0; i < b->len; i += 3u) {
+    uint32_t v = (uint32_t)b->data[i] << 16;
+    if (i + 1u < b->len) v |= (uint32_t)b->data[i + 1u] << 8;
+    if (i + 2u < b->len) v |= (uint32_t)b->data[i + 2u];
+    out.as.s[o++] = tb[(v >> 18) & 63u];
+    out.as.s[o++] = tb[(v >> 12) & 63u];
+    out.as.s[o++] = (i + 1u < b->len) ? tb[(v >> 6) & 63u] : '=';
+    out.as.s[o++] = (i + 2u < b->len) ? tb[v & 63u] : '=';
+  }
+  return out;
+}
+
+static inline int enlng_b64_val(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+  if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+  if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+static inline EnlngVal enlng_builtin_bytes_from_base64(EnlngVal text) {
+  const char *s = enlng_need_text("bytes_from_base64", text);
+  size_t n = enlng_str_len(s);
+  if (n == 0)
+    return enlng_make_bytes(enlng_bytes_create(0));
+  if (strlen(s) != n || (n % 4u) != 0)
+    enlng_throw("bytes_from_base64: invalid base64 length.");
+  size_t pad = 0;
+  if (s[n - 1u] == '=') {
+    pad++;
+    if (s[n - 2u] == '=')
+      pad++;
+  }
+  size_t out_len = (n / 4u) * 3u - pad;
+  if (out_len > ENLNG_BYTES_MAX_CAP)
+    enlng_throw("bytes_from_base64: decoded length exceeds 256 MB limit.");
+  for (size_t i = 0; i < n; i += 4u) {
+    int v0 = enlng_b64_val((unsigned char)s[i]);
+    int v1 = enlng_b64_val((unsigned char)s[i + 1u]);
+    if (v0 < 0 || v1 < 0)
+      enlng_throw("bytes_from_base64: invalid base64 character.");
+    unsigned char c2 = (unsigned char)s[i + 2u];
+    unsigned char c3 = (unsigned char)s[i + 3u];
+    if (c2 == '=') {
+      if (c3 != '=' || i + 4u != n)
+        enlng_throw("bytes_from_base64: invalid base64 padding.");
+    } else {
+      if (enlng_b64_val(c2) < 0)
+        enlng_throw("bytes_from_base64: invalid base64 character.");
+      if (c3 == '=') {
+        if (i + 4u != n)
+          enlng_throw("bytes_from_base64: invalid base64 padding.");
+      } else if (enlng_b64_val(c3) < 0) {
+        enlng_throw("bytes_from_base64: invalid base64 character.");
+      }
+    }
+  }
+  EnlngBytes *out = enlng_bytes_create(out_len);
+  size_t o = 0;
+  for (size_t i = 0; i < n; i += 4u) {
+    uint32_t v0 = (uint32_t)enlng_b64_val((unsigned char)s[i]);
+    uint32_t v1 = (uint32_t)enlng_b64_val((unsigned char)s[i + 1u]);
+    unsigned char c2 = (unsigned char)s[i + 2u];
+    unsigned char c3 = (unsigned char)s[i + 3u];
+    uint32_t v2 = (c2 == '=') ? 0u : (uint32_t)enlng_b64_val(c2);
+    uint32_t v3 = (c3 == '=') ? 0u : (uint32_t)enlng_b64_val(c3);
+    uint32_t acc = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    out->data[o++] = (uint8_t)((acc >> 16) & 0xFFu);
+    if (c2 != '=')
+      out->data[o++] = (uint8_t)((acc >> 8) & 0xFFu);
+    if (c3 != '=')
+      out->data[o++] = (uint8_t)(acc & 0xFFu);
+  }
+  return enlng_make_bytes(out);
+}
+
 /* --- Network ----------------------------------------------------------- */
 #if defined(__EMSCRIPTEN__)
 static inline int64_t enlng_net_unavailable(void) {
@@ -6230,6 +6676,10 @@ static inline EnlngVal enlng_builtin_run_together(EnlngVal fns) {
 #define ENLNG_MORE_BUILTINS3(X)                                               \
   X(power, 2) X(test_result, 3) X(stop_program, 0) X(take_part, 3)            \
   X(pairs_of, 1) X(is_kind, 2) X(read_bytes, 1) X(write_data, 2)              \
+  X(bytes_new, 1) X(bytes_from_text, 1) X(bytes_to_text, 1) X(bytes_len, 1)   \
+  X(bytes_get, 2) X(bytes_set, 3) X(bytes_slice, 3) X(bytes_concat, 2)        \
+  X(bytes_read_file, 1) X(bytes_write_file, 2) X(bytes_to_hex, 1)             \
+  X(bytes_from_hex, 1) X(bytes_to_base64, 1) X(bytes_from_base64, 1)          \
   X(net_listen, 1) X(net_accept, 1) X(net_connect, 2) X(net_send, 2)          \
   X(net_receive, 1) X(net_close, 1) X(serve, 2) X(run_together, 1)
 
@@ -6287,6 +6737,8 @@ static inline int enlng_builtin_arity(const char *name) {
 #define ENLNG_BI_ARGS1 a[0]
 #define ENLNG_BI_ARGS2 a[0], a[1]
 #define ENLNG_BI_ARGS3 a[0], a[1], a[2]
+#define ENLNG_BI_ARGS4 a[0], a[1], a[2], a[3]
+#define ENLNG_BI_ARGS5 a[0], a[1], a[2], a[3], a[4]
 #define ENLNG_BI_CALL(nm, n)                                                  \
   if (strcmp(name, #nm) == 0)                                                 \
     return enlng_builtin_##nm(ENLNG_BI_ARGS##n);

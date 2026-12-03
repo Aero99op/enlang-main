@@ -39,6 +39,7 @@ STDLIB_FILES := \
 	lib_db.enlng \
 	lib_concurrency.enlng \
 	lib_std.enlng \
+	lib_time.enlng \
 	lib_enlngdb.enlng
 
 .PHONY: all check-cc stage install uninstall clean

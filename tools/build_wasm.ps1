@@ -21,7 +21,7 @@ try {
         -o website\enlngdb_engine.js "-sEXPORT_NAME=EnlngdbEngine" "-sSTACK_SIZE=5242880" @common
     # the standard library files the playground offers to `use`
     $lib = [ordered]@{}
-    foreach ($n in "lib_math","lib_strings","lib_ds","lib_file","lib_fs","lib_ml","lib_net","lib_db","lib_concurrency","lib_std","lib_enlngdb") {
+    foreach ($n in "lib_math","lib_strings","lib_ds","lib_file","lib_fs","lib_ml","lib_net","lib_db","lib_concurrency","lib_std","lib_time","lib_enlngdb") {
         $lib["$n.enlng"] = [IO.File]::ReadAllText("$root\$n.enlng")
     }
     [IO.File]::WriteAllText("$root\website\enlng_stdlib.json", ($lib | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false))

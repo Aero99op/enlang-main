@@ -63,6 +63,8 @@ static int vm_find_builtin(const char *name) {
 #define VM_BI_ARGS1 a[0]
 #define VM_BI_ARGS2 a[0], a[1]
 #define VM_BI_ARGS3 a[0], a[1], a[2]
+#define VM_BI_ARGS4 a[0], a[1], a[2], a[3]
+#define VM_BI_ARGS5 a[0], a[1], a[2], a[3], a[4]
 #define VM_BI_CASE(nm, n) case BI_##nm: return enlng_builtin_##nm(VM_BI_ARGS##n);
 
 static inline EnlngVal vm_call_builtin_id(int id, EnlngVal *a) {
