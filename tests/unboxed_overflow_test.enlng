@@ -1,0 +1,96 @@
+type enlng
+
+# Milestone 6 Verification Suite: Sound Unboxed Numeric Fast-Path & Loop Parity
+
+function fib with n:
+    when n <= 1:
+        give n
+    give fib(n minus 1) plus fib(n minus 2)
+
+function sum_range with n:
+    remember acc as 0
+    for i from 1 to n:
+        acc increases by i
+    give acc
+
+function nested_arith with a, b, c:
+    remember x as (a plus b) times c
+    remember y as (x minus a) divided by 2
+    remember z as x mod 7
+    give x plus y plus z
+
+function add_any with x, y:
+    give x plus y
+
+function mod_pair with a, b:
+    give a mod b
+
+function loop_overflow_from with start_val, count_n:
+    remember acc as start_val
+    for i from 1 to count_n:
+        acc increases by i
+    give acc
+
+test "pure integer recursion, tight range loop, and nested arithmetic":
+    check that fib(0) is 0
+    check that fib(1) is 1
+    check that fib(10) is 55
+    check that fib(20) is 6765
+
+    check that sum_range(0) is 0
+    check that sum_range(100) is 5050
+    check that sum_range(10000) is 50005000
+
+    check that nested_arith(3, 5, 4) is 50
+
+test "int64 boundary and BigInt overflow promotion":
+    remember max64 as 9223372036854775807
+    remember min64 as -9223372036854775807 minus 1
+
+    remember over_max as max64 plus 1
+    check that over_max is 9223372036854775808
+    check that over_max minus 1 is max64
+    check that add_any(max64, 1) is 9223372036854775808
+
+    remember under_min as min64 minus 1
+    check that under_min is -9223372036854775809
+    check that under_min plus 1 is min64
+    check that add_any(min64, -1) is -9223372036854775809
+
+    remember neg_min as -min64
+    check that neg_min is 9223372036854775808
+    check that 0 minus min64 is 9223372036854775808
+
+    remember mul_over as max64 times 2
+    check that mul_over is 18446744073709551614
+    check that mul_over divided by 2 is max64
+
+test "mid-iteration overflow inside tight for-range loop":
+    # 9223372036854775804 + (1 + 2 + 3 + ... + 10) = 9223372036854775804 + 55 = 9223372036854775859
+    remember near_max as 9223372036854775804
+    remember res as loop_overflow_from(near_max, 10)
+    check that res is 9223372036854775859
+    check that res minus 55 is near_max
+
+    # Also test inline for-range loop overflowing in place
+    remember inline_acc as 9223372036854775805
+    for k from 1 to 6:
+        inline_acc increases by k
+    check that inline_acc is 9223372036854775826
+
+test "modulo by zero error parity and float fallback in integer-looking functions":
+    remember mod0_err as false
+    try:
+        remember bad as mod_pair(10, 0)
+    on error as err:
+        mod0_err = true
+    check that mod0_err is true
+
+    remember f1 as add_any(1.5, 2.5)
+    check that f1 is 4.0
+    remember f2 as add_any(2, 2.5)
+    check that f2 is 4.5
+    remember f3 as add_any("hi ", "enlng")
+    check that f3 is "hi enlng"
+
+show "unboxed_overflow_test.enlng complete"

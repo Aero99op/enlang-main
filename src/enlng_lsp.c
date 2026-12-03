@@ -420,12 +420,19 @@ static const char *LSP_BUILTINS[] = {
     "to_number", "to_text", "append", "length", "upper", "lower", "split", "join", "replace",
     "read_file", "write_file", "delete_file", "sleep", "time_now", "random_number", "json_parse",
     "json_text", "run_together", "map", "filter", "range", "reduce", "keys", "values",
-    "http_get", "http_post", "run_command", "check", "is_kind", "print", "type_of"};
+    "http_get", "http_post", "http_request", "run_command", "exec_process", "check", "is_kind",
+    "print", "type_of", "bytes_new", "bytes_from_text", "bytes_to_text", "bytes_len", "bytes_get",
+    "bytes_set", "bytes_slice", "bytes_concat", "bytes_read_file", "bytes_write_file",
+    "bytes_to_hex", "bytes_from_hex", "bytes_to_base64", "bytes_from_base64",
+    "random_bytes", "hmac_sha256", "pbkdf2_sha256", "secure_equal", "crc32",
+    "net_set_timeout", "net_poll", "udp_open", "udp_send", "udp_recv", "udp_close",
+    "error_trace"};
 
 static const char *LSP_KEYWORDS[] = {
     "remember", "freeze", "show", "display", "when", "otherwise", "for each", "for", "repeat",
     "function", "from", "give", "check that", "test", "try", "on error as", "fail", "use", "stop the program",
     "run together:", "ask", "swap", "sort", "serve", "blueprint", "class", "method", "global",
+    "defer", "always do:",
     "is a number", "is a whole number", "is a small number", "is a text", "is a list", "is a map",
     "is a pointer", "is in", "contains", "every", "true",
     "false", "null", "and", "or", "not", "plus", "minus", "times", "divided by", "type enlng"};
@@ -892,16 +899,506 @@ static void lsp_symbols(JV *id, JV *params) {
   free(b.s);
 }
 
+static void lsp_range_span(LspBuf *b, const char *l, int line0, int sb, int eb) {
+  lb_add(b, "{\"start\":{\"line\":");
+  lb_int(b, line0);
+  lb_add(b, ",\"character\":");
+  lb_int(b, lsp_byte_to_col(l, sb));
+  lb_add(b, "},\"end\":{\"line\":");
+  lb_int(b, line0);
+  lb_add(b, ",\"character\":");
+  lb_int(b, lsp_byte_to_col(l, eb));
+  lb_add(b, "}}");
+}
+
+static bool lsp_tok_span(const char *text, const Token *t, const char **line_ptr,
+                         int *line0_out, int *sb_out, int *eb_out) {
+  if (!t || t->type != ENLNG_TOKEN_IDENTIFIER || !t->text || !t->text[0])
+    return false;
+  int line0 = t->line - 1;
+  if (line0 < 0)
+    return false;
+  int llen = 0;
+  const char *l = lsp_line(text, line0, &llen);
+  int sb = (t->col - 1) + (t->from_at ? 1 : 0);
+  int idlen = (int)strlen(t->text);
+  if (sb < 0 || sb + idlen > llen)
+    return false;
+  if (strncmp(l + sb, t->text, (size_t)idlen) != 0)
+    return false;
+  if (t->from_at && (t->col < 2 || l[t->col - 2] != '@'))
+    return false;
+  *line_ptr = l;
+  *line0_out = line0;
+  *sb_out = sb;
+  *eb_out = sb + idlen;
+  return true;
+}
+
+static bool lsp_ident_at(const char *text, int line0, int char0, char *out,
+                         size_t sz) {
+  int llen = 0;
+  const char *l = lsp_line(text, line0, &llen);
+  int b_pos = lsp_col_to_byte(l, llen, char0);
+  Lexer lx;
+  lexer_init(&lx, text);
+  lexer_tokenize(&lx);
+  bool found = false;
+  for (int i = 0; i < lx.token_count; i++) {
+    const Token *t = &lx.tokens[i];
+    if (t->line != line0 + 1)
+      continue;
+    const char *lp = NULL;
+    int l0 = 0, sb = 0, eb = 0;
+    if (!lsp_tok_span(text, t, &lp, &l0, &sb, &eb))
+      continue;
+    int hit_start = t->from_at ? (sb - 1) : sb;
+    if (b_pos >= hit_start && b_pos <= eb) {
+      if (strlen(t->text) < sz) {
+        snprintf(out, sz, "%s", t->text);
+        found = true;
+      }
+      break;
+    }
+  }
+  lexer_free(&lx);
+  return found;
+}
+
+static bool lsp_is_decl_site(const Lexer *lx, int idx, const LspDef *defs, int nd,
+                             const char *target, int line0, int sb) {
+  for (int k = 0; k < nd; k++) {
+    if (!strcmp(defs[k].name, target) && defs[k].line == line0 && defs[k].col == sb)
+      return true;
+  }
+  if (idx > 0 && (lx->tokens[idx - 1].type == ENLNG_TOKEN_REMEMBER ||
+                  lx->tokens[idx - 1].type == ENLNG_TOKEN_FREEZE))
+    return true;
+  /* Check function parameter declaration on the same line */
+  int line = lx->tokens[idx].line;
+  int fn_idx = -1;
+  for (int j = idx; j >= 0 && lx->tokens[j].line == line; j--) {
+    if (lx->tokens[j].type == ENLNG_TOKEN_FUNCTION) {
+      fn_idx = j;
+      break;
+    }
+  }
+  if (fn_idx >= 0 && idx > fn_idx + 1) {
+    bool in_params = false;
+    for (int j = fn_idx + 2; j < idx; j++) {
+      if (lx->tokens[j].type == ENLNG_TOKEN_COLON ||
+          lx->tokens[j].type == ENLNG_TOKEN_FROM) {
+        in_params = false;
+        break;
+      }
+      if (lx->tokens[j].type == ENLNG_TOKEN_WITH ||
+          lx->tokens[j].type == ENLNG_TOKEN_LPAREN)
+        in_params = true;
+    }
+    if (in_params && (lx->tokens[idx - 1].type == ENLNG_TOKEN_WITH ||
+                      lx->tokens[idx - 1].type == ENLNG_TOKEN_LPAREN ||
+                      lx->tokens[idx - 1].type == ENLNG_TOKEN_COMMA))
+      return true;
+  }
+  return false;
+}
+
+static void lsp_references(JV *id, JV *params) {
+  JV *td = js_get(params, "textDocument"), *pos = js_get(params, "position");
+  JV *ctx = js_get(params, "context");
+  JV *inc = js_get(ctx, "includeDeclaration");
+  bool include_decl = !(inc && inc->t == 1 && inc->num == 0);
+  LspDoc *d = lsp_doc(js_str(td, "uri") ? js_str(td, "uri") : "");
+  char target[96];
+  if (!d || !lsp_ident_at(d->text, js_int(pos, "line", 0),
+                          js_int(pos, "character", 0), target, sizeof(target))) {
+    lsp_reply(id, "[]");
+    return;
+  }
+  LspDef defs[512];
+  int nd = lsp_defs(d->text, defs, 512);
+  Lexer lx;
+  lexer_init(&lx, d->text);
+  lexer_tokenize(&lx);
+
+  LspBuf b = {0};
+  lb_add(&b, "[");
+  int first = 1;
+  for (int i = 0; i < lx.token_count; i++) {
+    const Token *t = &lx.tokens[i];
+    if (t->type != ENLNG_TOKEN_IDENTIFIER || !t->text || strcmp(t->text, target) != 0)
+      continue;
+    const char *l = NULL;
+    int line0 = 0, sb = 0, eb = 0;
+    if (!lsp_tok_span(d->text, t, &l, &line0, &sb, &eb))
+      continue;
+    if (!include_decl && lsp_is_decl_site(&lx, i, defs, nd, target, line0, sb))
+      continue;
+    if (!first) lb_add(&b, ",");
+    first = 0;
+    lb_add(&b, "{\"uri\":");
+    lb_quote(&b, d->uri);
+    lb_add(&b, ",\"range\":");
+    lsp_range_span(&b, l, line0, sb, eb);
+    lb_add(&b, "}");
+  }
+  lb_add(&b, "]");
+  lexer_free(&lx);
+  lsp_reply(id, b.s);
+  free(b.s);
+}
+
+static bool lsp_valid_rename_ident(const char *name) {
+  if (!name || !name[0] || strlen(name) >= 96)
+    return false;
+  if (!isalpha((unsigned char)name[0]) && name[0] != '_')
+    return false;
+  for (const char *p = name + 1; *p; p++) {
+    if (!isalnum((unsigned char)*p) && *p != '_')
+      return false;
+  }
+  Lexer lx;
+  lexer_init(&lx, name);
+  lexer_tokenize(&lx);
+  bool ok = (lx.token_count == 2 &&
+             lx.tokens[0].type == ENLNG_TOKEN_IDENTIFIER &&
+             lx.tokens[1].type == ENLNG_TOKEN_EOF &&
+             lx.tokens[0].text && strcmp(lx.tokens[0].text, name) == 0);
+  lexer_free(&lx);
+  return ok;
+}
+
+static void lsp_rename(JV *id, JV *params) {
+  JV *td = js_get(params, "textDocument"), *pos = js_get(params, "position");
+  const char *new_name = js_str(params, "newName");
+  if (!lsp_valid_rename_ident(new_name)) {
+    lsp_error(id, -32602, "Invalid identifier or reserved keyword for rename.");
+    return;
+  }
+  LspDoc *d = lsp_doc(js_str(td, "uri") ? js_str(td, "uri") : "");
+  char target[96];
+  if (!d || !lsp_ident_at(d->text, js_int(pos, "line", 0),
+                          js_int(pos, "character", 0), target, sizeof(target))) {
+    lsp_reply(id, "null");
+    return;
+  }
+  Lexer lx;
+  lexer_init(&lx, d->text);
+  lexer_tokenize(&lx);
+
+  LspBuf b = {0};
+  lb_add(&b, "{\"changes\":{");
+  lb_quote(&b, d->uri);
+  lb_add(&b, ":[");
+  int first = 1;
+  for (int i = 0; i < lx.token_count; i++) {
+    const Token *t = &lx.tokens[i];
+    if (t->type != ENLNG_TOKEN_IDENTIFIER || !t->text || strcmp(t->text, target) != 0)
+      continue;
+    const char *l = NULL;
+    int line0 = 0, sb = 0, eb = 0;
+    if (!lsp_tok_span(d->text, t, &l, &line0, &sb, &eb))
+      continue;
+    if (!first) lb_add(&b, ",");
+    first = 0;
+    lb_add(&b, "{\"range\":");
+    lsp_range_span(&b, l, line0, sb, eb);
+    lb_add(&b, ",\"newText\":");
+    lb_quote(&b, new_name);
+    lb_add(&b, "}");
+  }
+  lb_add(&b, "]}}");
+  lexer_free(&lx);
+  lsp_reply(id, b.s);
+  free(b.s);
+}
+
+static bool lsp_find_user_fn_sig(const char *text, const char *callee,
+                                 char params_out[16][64], int *pcount_out) {
+  Lexer lx;
+  lexer_init(&lx, text);
+  lexer_tokenize(&lx);
+  bool found = false;
+  for (int i = 0; i + 1 < lx.token_count; i++) {
+    if (lx.tokens[i].type == ENLNG_TOKEN_FUNCTION &&
+        lx.tokens[i + 1].type == ENLNG_TOKEN_IDENTIFIER &&
+        lx.tokens[i + 1].text && strcmp(lx.tokens[i + 1].text, callee) == 0) {
+      int j = i + 2;
+      int cnt = 0;
+      if (j < lx.token_count &&
+          (lx.tokens[j].type == ENLNG_TOKEN_WITH ||
+           lx.tokens[j].type == ENLNG_TOKEN_LPAREN)) {
+        bool parens = (lx.tokens[j].type == ENLNG_TOKEN_LPAREN);
+        j++;
+        while (j < lx.token_count) {
+          EnlngTokenType tt = lx.tokens[j].type;
+          if (tt == ENLNG_TOKEN_COLON || tt == ENLNG_TOKEN_FROM ||
+              tt == ENLNG_TOKEN_NEWLINE || tt == ENLNG_TOKEN_EOF ||
+              (parens && tt == ENLNG_TOKEN_RPAREN))
+            break;
+          if (tt == ENLNG_TOKEN_IDENTIFIER && lx.tokens[j].text) {
+            if (cnt < 16) {
+              snprintf(params_out[cnt], 64, "%s", lx.tokens[j].text);
+              cnt++;
+            }
+            j++;
+            /* Skip optional default value `as <expr>` or `= <expr>` */
+            if (j < lx.token_count &&
+                (lx.tokens[j].type == ENLNG_TOKEN_AS ||
+                 lx.tokens[j].type == ENLNG_TOKEN_ASSIGN)) {
+              int pd = 0;
+              j++;
+              while (j < lx.token_count) {
+                EnlngTokenType dt = lx.tokens[j].type;
+                if (dt == ENLNG_TOKEN_LPAREN || dt == ENLNG_TOKEN_LBRACKET ||
+                    dt == ENLNG_TOKEN_LBRACE)
+                  pd++;
+                else if ((dt == ENLNG_TOKEN_RPAREN || dt == ENLNG_TOKEN_RBRACKET ||
+                          dt == ENLNG_TOKEN_RBRACE) &&
+                         pd > 0)
+                  pd--;
+                else if (pd == 0 &&
+                         (dt == ENLNG_TOKEN_COMMA || dt == ENLNG_TOKEN_COLON ||
+                          dt == ENLNG_TOKEN_FROM || dt == ENLNG_TOKEN_NEWLINE ||
+                          dt == ENLNG_TOKEN_EOF ||
+                          (parens && dt == ENLNG_TOKEN_RPAREN)))
+                  break;
+                j++;
+              }
+            }
+            if (j < lx.token_count && lx.tokens[j].type == ENLNG_TOKEN_COMMA)
+              j++;
+          } else {
+            j++;
+          }
+        }
+      }
+      *pcount_out = cnt;
+      found = true;
+      break;
+    }
+  }
+  lexer_free(&lx);
+  return found;
+}
+
+static bool lsp_builtin_sig(const char *callee, char params_out[16][64],
+                            int *pcount_out) {
+  static const struct {
+    const char *name;
+    const char *p[6];
+    int n;
+  } tbl[] = {
+      {"bytes_new", {"length"}, 1},
+      {"bytes_from_text", {"text"}, 1},
+      {"bytes_to_text", {"bytes"}, 1},
+      {"bytes_len", {"bytes"}, 1},
+      {"bytes_get", {"bytes", "index"}, 2},
+      {"bytes_set", {"bytes", "index", "byte"}, 3},
+      {"bytes_slice", {"bytes", "start", "end"}, 3},
+      {"bytes_concat", {"a", "b"}, 2},
+      {"bytes_read_file", {"path"}, 1},
+      {"bytes_write_file", {"bytes", "path"}, 2},
+      {"bytes_to_hex", {"bytes"}, 1},
+      {"bytes_from_hex", {"hex"}, 1},
+      {"bytes_to_base64", {"bytes"}, 1},
+      {"bytes_from_base64", {"base64"}, 1},
+      {"random_bytes", {"count"}, 1},
+      {"hmac_sha256", {"key", "message"}, 2},
+      {"pbkdf2_sha256", {"password", "salt", "iterations", "dk_len"}, 4},
+      {"secure_equal", {"a", "b"}, 2},
+      {"crc32", {"data"}, 1},
+      {"exec_process", {"argv_list", "stdin_text"}, 2},
+      {"net_set_timeout", {"conn", "timeout_ms"}, 2},
+      {"net_poll", {"sockets", "timeout_ms"}, 2},
+      {"udp_open", {"port"}, 1},
+      {"udp_send", {"sock", "host", "port", "data"}, 4},
+      {"udp_recv", {"sock", "max_bytes"}, 2},
+      {"udp_close", {"sock"}, 1},
+      {"http_request", {"method", "url", "headers", "body", "timeout_ms"}, 5},
+      {"error_trace", {NULL}, 0},
+      {"read_file", {"path"}, 1},
+      {"write_file", {"path", "text"}, 2},
+      {"append_file", {"path", "text"}, 2},
+      {"replace", {"text", "old", "new"}, 3},
+      {"split", {"text", "sep"}, 2},
+      {"join", {"list", "sep"}, 2},
+      {"contains", {"container", "item"}, 2},
+      {"append", {"list", "item"}, 2},
+      {"slc", {"container", "start", "end"}, 3},
+      {"check", {"condition", "message"}, 2},
+      {"type_of", {"value"}, 1},
+      {"to_text", {"value"}, 1},
+      {"to_number", {"value"}, 1},
+      {"pow", {"base", "exp"}, 2},
+      {"min", {"a", "b"}, 2},
+      {"max", {"a", "b"}, 2},
+      {"random_number", {"low", "high"}, 2},
+  };
+  for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
+    if (strcmp(tbl[i].name, callee) == 0) {
+      for (int k = 0; k < tbl[i].n && k < 16; k++)
+        snprintf(params_out[k], 64, "%s", tbl[i].p[k]);
+      *pcount_out = tbl[i].n;
+      return true;
+    }
+  }
+  int arity = enlng_builtin_arity(callee);
+  if (arity >= 0) {
+    if (arity > 16)
+      arity = 16;
+    for (int k = 0; k < arity; k++)
+      snprintf(params_out[k], 64, "arg%d", k + 1);
+    *pcount_out = arity;
+    return true;
+  }
+  return false;
+}
+
+static void lsp_signature_help(JV *id, JV *params) {
+  JV *td = js_get(params, "textDocument"), *pos = js_get(params, "position");
+  LspDoc *d = lsp_doc(js_str(td, "uri") ? js_str(td, "uri") : "");
+  if (!d) {
+    lsp_reply(id, "null");
+    return;
+  }
+  int line0 = js_int(pos, "line", 0);
+  int char0 = js_int(pos, "character", 0);
+  int llen = 0;
+  const char *l = lsp_line(d->text, line0, &llen);
+  int b_pos = lsp_col_to_byte(l, llen, char0);
+
+  typedef struct {
+    char callee[96];
+    int param_idx;
+    int inner_br;
+  } SigFrame;
+  SigFrame stk[32];
+  int depth = 0;
+  char in_q = '\0';
+
+  for (int i = 0; i < b_pos; i++) {
+    char c = l[i];
+    if (in_q) {
+      if (c == '\\' && i + 1 < b_pos) {
+        i++;
+        continue;
+      }
+      if (c == in_q)
+        in_q = '\0';
+      continue;
+    }
+    if (c == '#') {
+      depth = 0;
+      break;
+    }
+    if (c == '"' || c == '\'') {
+      in_q = c;
+      continue;
+    }
+    if (c == '(') {
+      if (depth < 32) {
+        int e = i;
+        while (e > 0 && (l[e - 1] == ' ' || l[e - 1] == '\t'))
+          e--;
+        int s = e;
+        while (s > 0 && lsp_word_char(l[s - 1]))
+          s--;
+        stk[depth].callee[0] = '\0';
+        if (e > s && (size_t)(e - s) < sizeof(stk[depth].callee) &&
+            (isalpha((unsigned char)l[s]) || l[s] == '_')) {
+          memcpy(stk[depth].callee, l + s, (size_t)(e - s));
+          stk[depth].callee[e - s] = '\0';
+        }
+        stk[depth].param_idx = 0;
+        stk[depth].inner_br = 0;
+        depth++;
+      }
+    } else if (c == ')') {
+      if (depth > 0)
+        depth--;
+    } else if (c == '[' || c == '{') {
+      if (depth > 0)
+        stk[depth - 1].inner_br++;
+    } else if (c == ']' || c == '}') {
+      if (depth > 0 && stk[depth - 1].inner_br > 0)
+        stk[depth - 1].inner_br--;
+    } else if (c == ',') {
+      if (depth > 0 && stk[depth - 1].inner_br == 0)
+        stk[depth - 1].param_idx++;
+    }
+  }
+
+  int chosen = -1;
+  for (int k = depth - 1; k >= 0; k--) {
+    if (stk[k].callee[0] != '\0') {
+      chosen = k;
+      break;
+    }
+  }
+  if (chosen < 0) {
+    lsp_reply(id, "null");
+    return;
+  }
+
+  const char *callee = stk[chosen].callee;
+  char sig_params[16][64];
+  int pcount = 0;
+  bool resolved = lsp_find_user_fn_sig(d->text, callee, sig_params, &pcount);
+  if (!resolved)
+    resolved = lsp_builtin_sig(callee, sig_params, &pcount);
+  if (!resolved) {
+    lsp_reply(id, "null");
+    return;
+  }
+
+  int active_param = stk[chosen].param_idx;
+  if (pcount == 0)
+    active_param = 0;
+  else if (active_param >= pcount)
+    active_param = pcount - 1;
+
+  LspBuf lbl = {0};
+  lb_add(&lbl, callee);
+  lb_add(&lbl, "(");
+  for (int p = 0; p < pcount; p++) {
+    if (p > 0)
+      lb_add(&lbl, ", ");
+    lb_add(&lbl, sig_params[p]);
+  }
+  lb_add(&lbl, ")");
+
+  LspBuf b = {0};
+  lb_add(&b, "{\"signatures\":[{\"label\":");
+  lb_quote(&b, lbl.s);
+  lb_add(&b, ",\"parameters\":[");
+  for (int p = 0; p < pcount; p++) {
+    if (p > 0)
+      lb_add(&b, ",");
+    lb_add(&b, "{\"label\":");
+    lb_quote(&b, sig_params[p]);
+    lb_add(&b, "}");
+  }
+  lb_add(&b, "]}],\"activeSignature\":0,\"activeParameter\":");
+  lb_int(&b, active_param);
+  lb_add(&b, "}");
+  free(lbl.s);
+  lsp_reply(id, b.s);
+  free(b.s);
+}
+
 static void lsp_handle(JV *msg) {
   const char *method = js_str(msg, "method");
   JV *id = js_get(msg, "id");
   JV *params = js_get(msg, "params");
   if (!method) return;
   if (!strcmp(method, "initialize")) {
-    char reply[600];
+    char reply[1024];
     snprintf(reply, sizeof(reply),
              "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,"
-             "\"completionProvider\":{},\"definitionProvider\":true,\"documentSymbolProvider\":true},"
+             "\"completionProvider\":{},\"definitionProvider\":true,\"documentSymbolProvider\":true,"
+             "\"referencesProvider\":true,\"renameProvider\":true,"
+             "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\",\" \"]}},"
              "\"serverInfo\":{\"name\":\"enlng\",\"version\":\"%s\"}}",
              ENLNG_VERSION);
     lsp_reply(id, reply);
@@ -963,6 +1460,12 @@ static void lsp_handle(JV *msg) {
     lsp_definition(id, params);
   } else if (!strcmp(method, "textDocument/documentSymbol")) {
     lsp_symbols(id, params);
+  } else if (!strcmp(method, "textDocument/references")) {
+    lsp_references(id, params);
+  } else if (!strcmp(method, "textDocument/rename")) {
+    lsp_rename(id, params);
+  } else if (!strcmp(method, "textDocument/signatureHelp")) {
+    lsp_signature_help(id, params);
   } else if (id) {
     lsp_error(id, -32601, "This request is not supported.");
   }

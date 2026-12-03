@@ -120,6 +120,36 @@ jobs:
                   shutil.rmtree(work, ignore_errors=True)
           print(f"ASAN+UBSAN gauntlet100 VM: {len(files)}/100 passed")
           PY
+      - name: Run 2026.2 core suites (VM + --native) and enlng fmt smoke under ASan + UBSan
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+          ENLNG_BIN: /tmp/asan-stage/bin/enlng
+        run: |
+          set -euo pipefail
+          export PATH="/tmp/asan-stage/bin:$PATH"
+          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng; do
+            echo "=== ASan VM: $t ==="
+            /tmp/asan-stage/bin/enlng test "$t"
+            echo "=== ASan --native: $t ==="
+            /tmp/asan-stage/bin/enlng run --native "$t"
+          done
+          FMT_DIR="$(mktemp -d)"
+          trap 'rm -rf "$FMT_DIR"' EXIT
+          cp examples/log_sentinel.enlng "$FMT_DIR/log_sentinel.enlng"
+          /tmp/asan-stage/bin/enlng fmt "$FMT_DIR/log_sentinel.enlng"
+          /tmp/asan-stage/bin/enlng fmt --check "$FMT_DIR/log_sentinel.enlng"
+          printf 'type enlng\nremember   x   as   1+2\nwhen x==3:\n  show x\n' > "$FMT_DIR/messy.enlng"
+          if /tmp/asan-stage/bin/enlng fmt --check "$FMT_DIR/messy.enlng"; then
+            echo "Expected enlng fmt --check to return non-zero on unformatted file"
+            exit 1
+          fi
+          /tmp/asan-stage/bin/enlng fmt "$FMT_DIR/messy.enlng"
+          cp "$FMT_DIR/messy.enlng" "$FMT_DIR/messy1.enlng"
+          /tmp/asan-stage/bin/enlng fmt --check "$FMT_DIR/messy.enlng"
+          /tmp/asan-stage/bin/enlng fmt "$FMT_DIR/messy.enlng"
+          cmp -s "$FMT_DIR/messy1.enlng" "$FMT_DIR/messy.enlng"
+          /tmp/asan-stage/bin/enlng run "$FMT_DIR/messy.enlng" | grep -qx "3"
 
   # website/install.sh, as a user runs it when there is no prebuilt archive: it builds the seven tools from source
   test-install-from-source:
@@ -174,7 +204,7 @@ jobs:
           chmod 0755 "$PKG_ROOT/bin/"*
           cp lib_math.enlng lib_strings.enlng lib_ds.enlng lib_file.enlng \
              lib_fs.enlng lib_ml.enlng lib_net.enlng lib_db.enlng \
-             lib_concurrency.enlng lib_std.enlng lib_enlngdb.enlng "$PKG_ROOT/lib/"
+             lib_concurrency.enlng lib_std.enlng lib_time.enlng lib_enlngdb.enlng "$PKG_ROOT/lib/"
           cp src/enlng_runtime.h "$PKG_ROOT/include/"
           cp enlng/c/enlng_mem.h "$PKG_ROOT/include/"
           cp LICENSE README.md "$PKG_ROOT/"
@@ -274,7 +304,22 @@ jobs:
           res=$(env -i PATH=/nonexistent "$PAR/bin/enlng" run "$PAR/smoke.enlng")
           echo "no-compiler run -> $res"
           [ "$res" = "144" ]
+          export ENLNG_BIN="$PAR/bin/enlng"
+          export PATH="$PAR/bin:$PATH"
           python3 tests/test_interp_parity.py "$PAR/bin/enlng"
+          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng; do
+            echo "=== 2026.2 VM: $t ==="
+            "$PAR/bin/enlng" test "$t"
+            echo "=== 2026.2 --native: $t ==="
+            "$PAR/bin/enlng" run --native "$t"
+          done
+          FMT_DIR="$(mktemp -d)"
+          printf 'type enlng\nremember   x   as   1+2\nwhen x==3:\n  show x\n' > "$FMT_DIR/messy.enlng"
+          ! "$PAR/bin/enlng" fmt --check "$FMT_DIR/messy.enlng"
+          "$PAR/bin/enlng" fmt "$FMT_DIR/messy.enlng"
+          "$PAR/bin/enlng" fmt --check "$FMT_DIR/messy.enlng"
+          "$PAR/bin/enlng" run "$FMT_DIR/messy.enlng" | grep -qx "3"
+          rm -rf "$FMT_DIR"
 
       - name: Upload Linux x86_64 Artifact
         uses: actions/upload-artifact@v4
@@ -417,7 +462,7 @@ jobs:
           chmod 0755 "$PKG_ROOT/bin/"*
           cp lib_math.enlng lib_strings.enlng lib_ds.enlng lib_file.enlng \
              lib_fs.enlng lib_ml.enlng lib_net.enlng lib_db.enlng \
-             lib_concurrency.enlng lib_std.enlng lib_enlngdb.enlng "$PKG_ROOT/lib/"
+             lib_concurrency.enlng lib_std.enlng lib_time.enlng lib_enlngdb.enlng "$PKG_ROOT/lib/"
           cp src/enlng_runtime.h "$PKG_ROOT/include/"
           cp enlng/c/enlng_mem.h "$PKG_ROOT/include/"
           cp LICENSE README.md "$PKG_ROOT/"
@@ -474,7 +519,7 @@ jobs:
 
           cp lib_math.enlng lib_strings.enlng lib_ds.enlng lib_file.enlng \
              lib_fs.enlng lib_ml.enlng lib_net.enlng lib_db.enlng \
-             lib_concurrency.enlng lib_std.enlng lib_enlngdb.enlng "$PKG_ROOT/lib/"
+             lib_concurrency.enlng lib_std.enlng lib_time.enlng lib_enlngdb.enlng "$PKG_ROOT/lib/"
           cp src/enlng_runtime.h "$PKG_ROOT/include/"
           cp enlng/c/enlng_mem.h "$PKG_ROOT/include/"
           cp LICENSE README.md "$PKG_ROOT/"
@@ -528,7 +573,22 @@ jobs:
           res=$(env -i PATH=/nonexistent "$PAR/bin/enlng" run "$PAR/smoke.enlng")
           echo "no-compiler run -> $res"
           [ "$res" = "144" ]
+          export ENLNG_BIN="$PAR/bin/enlng"
+          export PATH="$PAR/bin:$PATH"
           python3 tests/test_interp_parity.py "$PAR/bin/enlng"
+          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng; do
+            echo "=== 2026.2 VM: $t ==="
+            "$PAR/bin/enlng" test "$t"
+            echo "=== 2026.2 --native: $t ==="
+            "$PAR/bin/enlng" run --native "$t"
+          done
+          FMT_DIR="$(mktemp -d)"
+          printf 'type enlng\nremember   x   as   1+2\nwhen x==3:\n  show x\n' > "$FMT_DIR/messy.enlng"
+          ! "$PAR/bin/enlng" fmt --check "$FMT_DIR/messy.enlng"
+          "$PAR/bin/enlng" fmt "$FMT_DIR/messy.enlng"
+          "$PAR/bin/enlng" fmt --check "$FMT_DIR/messy.enlng"
+          "$PAR/bin/enlng" run "$FMT_DIR/messy.enlng" | grep -qx "3"
+          rm -rf "$FMT_DIR"
 
       - name: Upload macOS Artifact
         uses: actions/upload-artifact@v4
@@ -552,7 +612,7 @@ jobs:
              enlangg.c enlng.c enlngf.c enlngd.c enlngs.c enlngm.c \
              lib_math.enlng lib_strings.enlng lib_ds.enlng lib_file.enlng \
              lib_fs.enlng lib_ml.enlng lib_net.enlng lib_db.enlng \
-             lib_concurrency.enlng lib_std.enlng lib_enlngdb.enlng \
+             lib_concurrency.enlng lib_std.enlng lib_time.enlng lib_enlngdb.enlng \
              "$SRC_STAGE/"
 
           cp -r src enlng enlngdb enlngf enlngd enlngs enlngm "$SRC_STAGE/"

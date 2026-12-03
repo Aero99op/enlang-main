@@ -1,0 +1,142 @@
+type enlng
+
+# Milestone 5 Verification Suite: defer/always do, error_trace, and use-as module maps
+
+use "mod_alpha_fixture.enlng" as alpha
+use "mod_beta_fixture.enlng" as beta
+
+remember TAG as "MAIN"
+
+function compute with x:
+    give "MAIN:" + to_text(x)
+
+function run_lifo_defers with log:
+    defer append(log, "first")
+    defer append(log, "second")
+    defer:
+        append(log, "block-1")
+        append(log, "block-2")
+    append(log, "body")
+
+function run_always_do with log:
+    always do:
+        append(log, "always-a")
+        append(log, "always-b")
+    defer append(log, "single-defer")
+    append(log, "work")
+
+function run_branch_defers with flag, log:
+    when flag:
+        defer append(log, "taken-branch")
+    otherwise:
+        defer append(log, "untaken-branch")
+    append(log, "after-when")
+
+function inner_fail_with_defer with log:
+    defer append(log, "inner-defer")
+    append(log, "before-fail")
+    fail "unwind_error_msg"
+
+function run_gc_defer_return with log:
+    remember out as {"prefix": "ok", "items": [10, 20, 30]}
+    defer:
+        remember scratch as []
+        for i from 1 to 200:
+            append(scratch, "gc_item_" + to_text(i))
+        append(log, "gc-defer-ran:" + to_text(len(scratch)))
+    give out
+
+function trace_level3:
+    fail "deep_root_cause"
+
+function trace_level2:
+    trace_level3()
+
+function trace_level1:
+    trace_level2()
+
+test "LIFO defer order (single-line and block)":
+    remember log as []
+    run_lifo_defers(log)
+    check that log is ["body", "block-1", "block-2", "second", "first"]
+
+test "always do block syntax":
+    remember log as []
+    run_always_do(log)
+    check that log is ["work", "single-defer", "always-a", "always-b"]
+
+test "defer skipped in untaken branch":
+    remember log1 as []
+    run_branch_defers(true, log1)
+    check that log1 is ["after-when", "taken-branch"]
+
+    remember log2 as []
+    run_branch_defers(false, log2)
+    check that log2 is ["after-when", "untaken-branch"]
+
+test "defer runs during try/on error unwind":
+    remember log as []
+    remember caught_msg as ""
+    try:
+        defer append(log, "try-defer")
+        inner_fail_with_defer(log)
+        append(log, "unreachable")
+    on error as err:
+        caught_msg = err
+        append(log, "on-error")
+    check that caught_msg is "unwind_error_msg"
+    check that log is ["before-fail", "inner-defer", "try-defer", "on-error"]
+
+test "GC safety with defer on function returning allocated value":
+    remember log as []
+    remember val as run_gc_defer_return(log)
+    check that val is a map
+    check that val["prefix"] is "ok"
+    check that val["items"] is [10, 20, 30]
+    check that log is ["gc-defer-ran:200"]
+
+test "3-level nested call error_trace preserves err message":
+    remember caught as ""
+    remember tr_text as ""
+    try:
+        trace_level1()
+    on error as err:
+        caught = err
+        remember tr as error_trace()
+        check that len(tr) > 0
+        tr_text = to_text(tr)
+    check that caught is "deep_root_cause"
+    check that contains(tr_text, "trace_level1") is true
+    check that contains(tr_text, "trace_level2") is true
+    check that contains(tr_text, "trace_level3") is true
+
+test "use as module map isolation and colliding names":
+    check that compute(5) is "MAIN:5"
+    check that TAG is "MAIN"
+
+    check that alpha.compute(5) is "ALPHA:15"
+    check that beta.compute(5) is "BETA:10"
+    check that alpha.TAG is "ALPHA"
+    check that beta.TAG is "BETA"
+
+    check that alpha is a map
+    check that beta is a map
+    check that has_key(alpha, "compute") is true
+    check that has_key(alpha, "TAG") is true
+    check that has_key(alpha, "make_tag") is true
+    check that has_key(beta, "compute") is true
+    check that has_key(beta, "TAG") is true
+
+    remember ak as keys(alpha)
+    check that contains(ak, "compute") is true
+    check that contains(ak, "TAG") is true
+
+    check that alpha["TAG"] is "ALPHA"
+    check that beta["TAG"] is "BETA"
+
+    remember af as alpha["compute"]
+    remember bf as beta["compute"]
+    check that af(7) is "ALPHA:17"
+    check that bf(7) is "BETA:14"
+
+show "ergonomics_test.enlng complete"

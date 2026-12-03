@@ -1,0 +1,287 @@
+type enlng
+
+# Milestone 1 Verification Suite: Compact Binary Buffer Type (ENLNG_VAL_BYTES)
+
+function get_temp_root:
+    remember t as env("TEMP")
+    when t is null or len(t) is 0:
+        t = env("TMPDIR")
+    when t is null or len(t) is 0:
+        t = "."
+    give t
+
+function try_mutate_frozen with buf:
+    bytes_set(buf, 0, 99)
+
+test "bytes_new, len, type_of, get, and set":
+    remember empty_b as bytes_new(0)
+    check that type_of(empty_b) is "bytes"
+    check that bytes_len(empty_b) is 0
+    check that len(empty_b) is 0
+
+    remember b as bytes_new(4)
+    check that type_of(b) is "bytes"
+    check that bytes_len(b) is 4
+    check that len(b) is 4
+    check that bytes_get(b, 0) is 0
+    check that bytes_get(b, 3) is 0
+
+    bytes_set(b, 0, 0)
+    bytes_set(b, 1, 65)
+    bytes_set(b, 2, 127)
+    bytes_set(b, 3, 255)
+    check that bytes_get(b, 0) is 0
+    check that bytes_get(b, 1) is 65
+    check that bytes_get(b, 2) is 127
+    check that bytes_get(b, 3) is 255
+
+    remember neg_len_err as false
+    try:
+        remember bad as bytes_new(-1)
+    on error as err:
+        neg_len_err = true
+    check that neg_len_err is true
+
+test "bytes_from_text and bytes_to_text with empty, UTF-8, and embedded NUL":
+    remember b_empty as bytes_from_text("")
+    check that bytes_len(b_empty) is 0
+    check that bytes_to_text(b_empty) is ""
+
+    remember ascii_b as bytes_from_text("hello")
+    check that bytes_len(ascii_b) is 5
+    check that bytes_get(ascii_b, 0) is 104
+    check that bytes_get(ascii_b, 4) is 111
+    check that bytes_to_text(ascii_b) is "hello"
+
+    remember utf8_src as "café 🚀 नमस्ते"
+    remember utf8_b as bytes_from_text(utf8_src)
+    check that bytes_len(utf8_b) > len(utf8_src)
+    check that bytes_to_text(utf8_b) is utf8_src
+
+    remember nul_b as bytes_new(3)
+    bytes_set(nul_b, 0, 65)
+    bytes_set(nul_b, 1, 0)
+    bytes_set(nul_b, 2, 66)
+    remember nul_txt as bytes_to_text(nul_b)
+    remember nul_round as bytes_from_text(nul_txt)
+    check that bytes_len(nul_round) is 3
+    check that bytes_get(nul_round, 0) is 65
+    check that bytes_get(nul_round, 1) is 0
+    check that bytes_get(nul_round, 2) is 66
+    check that nul_round is nul_b
+
+test "bytes_slice and bytes_concat":
+    remember a as bytes_from_text("abcdef")
+    remember s1 as bytes_slice(a, 1, 4)
+    check that bytes_to_text(s1) is "bcd"
+    check that bytes_len(s1) is 3
+
+    remember s_empty as bytes_slice(a, 2, 2)
+    check that bytes_len(s_empty) is 0
+    check that bytes_to_text(s_empty) is ""
+
+    remember s_full as bytes_slice(a, 0, 6)
+    check that s_full is a
+
+    remember empty0 as bytes_new(0)
+    remember c1 as bytes_concat(bytes_from_text("foo"), bytes_from_text("bar"))
+    check that bytes_to_text(c1) is "foobar"
+    check that bytes_to_text(bytes_concat(empty0, c1)) is "foobar"
+    check that bytes_to_text(bytes_concat(c1, empty0)) is "foobar"
+    check that bytes_len(bytes_concat(empty0, empty0)) is 0
+
+test "bytes_to_hex and bytes_from_hex":
+    remember empty0 as bytes_new(0)
+    check that bytes_to_hex(empty0) is ""
+    check that bytes_len(bytes_from_hex("")) is 0
+
+    remember raw as bytes_new(4)
+    bytes_set(raw, 0, 0)
+    bytes_set(raw, 1, 15)
+    bytes_set(raw, 2, 171)
+    bytes_set(raw, 3, 255)
+    remember hex_out as bytes_to_hex(raw)
+    check that lower(hex_out) is "000fabff"
+
+    remember from_lower as bytes_from_hex("deadbeef00")
+    remember from_upper as bytes_from_hex("DEADBEEF00")
+    check that from_lower is from_upper
+    check that bytes_len(from_lower) is 5
+    check that bytes_get(from_lower, 0) is 222
+    check that bytes_get(from_lower, 3) is 239
+    check that bytes_get(from_lower, 4) is 0
+
+    remember odd_hex_err as false
+    try:
+        remember h1 as bytes_from_hex("abc")
+    on error as err:
+        odd_hex_err = true
+    check that odd_hex_err is true
+
+    remember bad_hex_err as false
+    try:
+        remember h2 as bytes_from_hex("zzzz")
+    on error as err:
+        bad_hex_err = true
+    check that bad_hex_err is true
+
+test "bytes_to_base64 and bytes_from_base64":
+    remember empty0 as bytes_new(0)
+    check that bytes_to_base64(empty0) is ""
+    check that bytes_len(bytes_from_base64("")) is 0
+
+    remember hello_b as bytes_from_text("hello")
+    check that bytes_to_base64(hello_b) is "aGVsbG8="
+    check that bytes_to_text(bytes_from_base64("aGVsbG8=")) is "hello"
+
+    remember all256 as bytes_new(256)
+    for i from 0 to 255:
+        bytes_set(all256, i, i)
+    remember b64 as bytes_to_base64(all256)
+    remember decoded256 as bytes_from_base64(b64)
+    check that bytes_len(decoded256) is 256
+    check that decoded256 is all256
+    check that bytes_get(decoded256, 0) is 0
+    check that bytes_get(decoded256, 255) is 255
+
+    remember bad_b64_char as false
+    try:
+        remember x1 as bytes_from_base64("!!!!")
+    on error as err:
+        bad_b64_char = true
+    check that bad_b64_char is true
+
+    remember bad_b64_len as false
+    try:
+        remember x2 as bytes_from_base64("a")
+    on error as err:
+        bad_b64_len = true
+    check that bad_b64_len is true
+
+test "1 MB binary file write and read round-trip":
+    remember blk as bytes_new(256)
+    for i from 0 to 255:
+        bytes_set(blk, i, i)
+
+    remember big as blk
+    repeat 12 times:
+        big = bytes_concat(big, big)
+    check that bytes_len(big) is 1048576
+
+    bytes_set(big, 0, 0)
+    bytes_set(big, 524288, 255)
+    bytes_set(big, 1048575, 42)
+
+    remember tmp_path as path_join(get_temp_root(), "enlng_bytes_1mb_" + uuid() + ".bin")
+    try:
+        remember bad_arg_err as false
+        try:
+            bytes_write_file(tmp_path, big)
+        on error as err:
+            bad_arg_err = true
+        check that bad_arg_err is true
+
+        bytes_write_file(big, tmp_path)
+        check that file_exists(tmp_path) is true
+        check that file_size(tmp_path) is 1048576
+
+        remember loaded as bytes_read_file(tmp_path)
+        check that type_of(loaded) is "bytes"
+        check that bytes_len(loaded) is 1048576
+        check that bytes_get(loaded, 0) is 0
+        check that bytes_get(loaded, 524288) is 255
+        check that bytes_get(loaded, 1048575) is 42
+        check that loaded is big
+    on error as io_err:
+        when file_exists(tmp_path):
+            delete_file(tmp_path)
+        fail io_err
+
+    when file_exists(tmp_path):
+        delete_file(tmp_path)
+    check that file_exists(tmp_path) is false
+
+test "bounds checks, invalid byte values, and freeze immutability":
+    remember buf as bytes_from_hex("10203040")
+
+    remember get_neg_err as false
+    try:
+        remember g1 as bytes_get(buf, -1)
+    on error as err:
+        get_neg_err = true
+    check that get_neg_err is true
+
+    remember get_oob_err as false
+    try:
+        remember g2 as bytes_get(buf, 4)
+    on error as err:
+        get_oob_err = true
+    check that get_oob_err is true
+
+    remember set_neg_err as false
+    try:
+        bytes_set(buf, -1, 1)
+    on error as err:
+        set_neg_err = true
+    check that set_neg_err is true
+
+    remember set_oob_err as false
+    try:
+        bytes_set(buf, 4, 1)
+    on error as err:
+        set_oob_err = true
+    check that set_oob_err is true
+
+    remember val_neg_err as false
+    try:
+        bytes_set(buf, 0, -1)
+    on error as err:
+        val_neg_err = true
+    check that val_neg_err is true
+
+    remember val_256_err as false
+    try:
+        bytes_set(buf, 0, 256)
+    on error as err:
+        val_256_err = true
+    check that val_256_err is true
+
+    remember slice_neg_err as false
+    try:
+        remember sl1 as bytes_slice(buf, -1, 2)
+    on error as err:
+        slice_neg_err = true
+    check that slice_neg_err is true
+
+    remember slice_oob_err as false
+    try:
+        remember sl2 as bytes_slice(buf, 0, 5)
+    on error as err:
+        slice_oob_err = true
+    check that slice_oob_err is true
+
+    remember slice_rev_err as false
+    try:
+        remember sl3 as bytes_slice(buf, 3, 1)
+    on error as err:
+        slice_rev_err = true
+    check that slice_rev_err is true
+
+    freeze fb as bytes_from_hex("01020304")
+    remember freeze_direct_err as false
+    try:
+        bytes_set(fb, 0, 99)
+    on error as err:
+        freeze_direct_err = true
+    check that freeze_direct_err is true
+    check that bytes_get(fb, 0) is 1
+
+    remember freeze_fn_err as false
+    try:
+        try_mutate_frozen(fb)
+    on error as err:
+        freeze_fn_err = true
+    check that freeze_fn_err is true
+    check that bytes_get(fb, 0) is 1
+
+show "bytes_test.enlng complete"

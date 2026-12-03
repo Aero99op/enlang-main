@@ -1,0 +1,210 @@
+type enlng
+
+# Milestone 4 Verification Suite: Networking Upgrade (TCP, Poll, Timeout, UDP, HTTP/1.1)
+
+function listen_free_port with start_port:
+    remember p as start_port
+    repeat 50 times:
+        try:
+            remember s as net_listen(p)
+            give [s, p]
+        on error as err:
+            p increases by 1
+    fail "Could not find a free TCP port"
+
+function udp_open_free_port with start_port:
+    remember p as start_port
+    repeat 50 times:
+        try:
+            remember s as udp_open(p)
+            give [s, p]
+        on error as err:
+            p increases by 1
+    fail "Could not find a free UDP port"
+
+function tcp_echo_once with srv:
+    remember ready as net_poll([srv], 3000)
+    check that len(ready) is 1
+    remember conn as net_accept(srv)
+    net_set_timeout(conn, 3000)
+    remember msg as net_receive(conn)
+    net_send("echo:" + msg, conn)
+    net_close(conn)
+    give msg
+
+function tcp_client_once with port:
+    remember cli as net_connect("127.0.0.1", port)
+    net_set_timeout(cli, 3000)
+    net_send("hello-tcp", cli)
+    remember rdy as net_poll([cli], 3000)
+    check that len(rdy) is 1
+    remember reply as net_receive(cli)
+    net_close(cli)
+    give reply
+
+function recv_http_request with conn:
+    net_set_timeout(conn, 3000)
+    remember buf as ""
+    repeat 20 times:
+        remember chunk as net_receive(conn)
+        when len(chunk) is 0:
+            stop
+        buf = buf + chunk
+        when contains(buf, "\r\n\r\n"):
+            when contains(lower(buf), "content-length: 9"):
+                when contains(buf, "ping-body"):
+                    stop
+            otherwise:
+                stop
+    give buf
+
+function run_http_server with srv:
+    remember seen_custom as false
+    remember seen_body as false
+    repeat 3 times:
+        remember rdy as net_poll([srv], 3000)
+        when len(rdy) is 0:
+            fail "HTTP test server timed out waiting for client"
+        remember conn as net_accept(srv)
+        remember req as recv_http_request(conn)
+        when contains(req, "GET /hello "):
+            net_send("HTTP/1.1 200 OK\r\nContent-Length: 11\r\nX-Server: enlng\r\nConnection: close\r\n\r\nhello world", conn)
+        otherwise when contains(req, "POST /echo "):
+            when contains(lower(req), "x-custom: abc123"):
+                seen_custom = true
+            when contains(req, "ping-body"):
+                seen_body = true
+            net_send("HTTP/1.1 201 Created\r\nContent-Length: 9\r\nConnection: close\r\n\r\nping-body", conn)
+        otherwise when contains(req, "GET /chunked "):
+            net_send("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", conn)
+        otherwise:
+            net_send("HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\nConnection: close\r\n\r\n404", conn)
+        net_close(conn)
+    give [seen_custom, seen_body]
+
+function run_http_client with port:
+    remember base as "http://127.0.0.1:" + to_text(port)
+    remember r_get as http_request("GET", base + "/hello", {}, "", 3000)
+    remember r_post as http_request("POST", base + "/echo", {"X-Custom": "abc123"}, "ping-body", 3000)
+    remember r_chunk as http_request("GET", base + "/chunked", {}, "", 3000)
+    give [r_get, r_post, r_chunk]
+
+test "localhost TCP round-trip, net_poll, and net_set_timeout":
+    remember pair_s as listen_free_port(19100)
+    remember srv as pair_s[0]
+    remember port as pair_s[1]
+
+    try:
+        # Idle poll must return empty list within ~50ms
+        remember idle_rdy as net_poll([srv], 50)
+        check that idle_rdy is []
+
+        run together:
+            remember srv_got as tcp_echo_once(srv)
+            remember cli_got as tcp_client_once(port)
+
+        check that srv_got is "hello-tcp"
+        check that cli_got is "echo:hello-tcp"
+    on error as err:
+        net_close(srv)
+        fail err
+    net_close(srv)
+
+    # Timeout check on connected idle socket
+    remember pair_t as listen_free_port(19150)
+    remember tsrv as pair_t[0]
+    remember tport as pair_t[1]
+    remember tcli as net_connect("127.0.0.1", tport)
+    remember tacc as net_accept(tsrv)
+    try:
+        net_set_timeout(tcli, 100)
+        remember t0 as time_ms()
+        remember got_to as ""
+        remember timed_out as false
+        try:
+            got_to = net_receive(tcli)
+            when got_to is "":
+                timed_out = true
+        on error as to_err:
+            timed_out = true
+        remember dt as time_ms() minus t0
+        check that timed_out is true
+        check that dt >= 50
+        check that dt < 2000
+    on error as err:
+        net_close(tcli)
+        net_close(tacc)
+        net_close(tsrv)
+        fail err
+    net_close(tcli)
+    net_close(tacc)
+    net_close(tsrv)
+
+test "localhost UDP open, poll, send, recv, and close":
+    remember u_srv_pair as udp_open_free_port(19200)
+    remember u_srv as u_srv_pair[0]
+    remember u_srv_port as u_srv_pair[1]
+
+    remember u_cli_pair as udp_open_free_port(19250)
+    remember u_cli as u_cli_pair[0]
+    remember u_cli_port as u_cli_pair[1]
+
+    try:
+        net_set_timeout(u_srv, 1000)
+        check that net_poll([u_srv], 30) is []
+
+        udp_send(u_cli, "127.0.0.1", u_srv_port, "udp-ping")
+        remember rdy as net_poll([u_srv], 1000)
+        check that len(rdy) is 1
+
+        remember pkt as udp_recv(u_srv, 4096)
+        check that pkt is a map
+        check that pkt["data"] is "udp-ping"
+        check that pkt["port"] is u_cli_port
+
+        # Reply back from server to client
+        udp_send(u_srv, pkt["host"], pkt["port"], "udp-pong")
+        remember rdy2 as net_poll([u_cli], 1000)
+        check that len(rdy2) is 1
+        remember pkt2 as udp_recv(u_cli, 4096)
+        check that pkt2["data"] is "udp-pong"
+    on error as err:
+        udp_close(u_cli)
+        udp_close(u_srv)
+        fail err
+
+    udp_close(u_cli)
+    udp_close(u_srv)
+
+test "http_request GET, POST with custom header+body, and chunked transfer":
+    remember h_pair as listen_free_port(19300)
+    remember h_srv as h_pair[0]
+    remember h_port as h_pair[1]
+
+    try:
+        run together:
+            remember srv_flags as run_http_server(h_srv)
+            remember cli_resps as run_http_client(h_port)
+
+        check that srv_flags[0] is true
+        check that srv_flags[1] is true
+
+        remember r_get as cli_resps[0]
+        check that r_get["status"] is 200
+        check that r_get["body"] is "hello world"
+        check that r_get["headers"] is a map
+
+        remember r_post as cli_resps[1]
+        check that r_post["status"] is 201
+        check that r_post["body"] is "ping-body"
+
+        remember r_chunk as cli_resps[2]
+        check that r_chunk["status"] is 200
+        check that r_chunk["body"] is "hello world"
+    on error as err:
+        net_close(h_srv)
+        fail err
+
+    net_close(h_srv)
+
+show "net_upgrade_test.enlng complete"

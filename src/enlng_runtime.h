@@ -36,13 +36,21 @@
 
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #ifndef __EMSCRIPTEN__
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #if !defined(ENLNG_NO_DLOPEN)
 #include <dlfcn.h>
 #endif
@@ -81,7 +89,7 @@ static inline void enlng_console_utf8(void) {}
    ones the program can no longer reach (enlng_gc_* below); a program built
    with --native never collects, and the header only costs a few bytes. */
 #define ENLNG_GC_MAGIC 0xE61C
-enum { ENLNG_OBJ_STRING = 1, ENLNG_OBJ_LIST, ENLNG_OBJ_MAP, ENLNG_OBJ_FUNC };
+enum { ENLNG_OBJ_STRING = 1, ENLNG_OBJ_LIST, ENLNG_OBJ_MAP, ENLNG_OBJ_FUNC, ENLNG_OBJ_BYTES };
 
 typedef struct EnlngObj {
   struct EnlngObj *next;
@@ -89,6 +97,15 @@ typedef struct EnlngObj {
   unsigned char kind;
   unsigned char mark;
 } EnlngObj;
+
+#define ENLNG_BYTES_MAX_CAP ((size_t)256u * 1024u * 1024u)
+
+typedef struct EnlngBytes {
+  EnlngObj gc;
+  uint8_t *data;
+  size_t len, cap;
+  bool frozen;
+} EnlngBytes;
 
 static EnlngObj *enlng_gc_all = NULL;  /* every live object */
 static size_t enlng_gc_count = 0;      /* how many there are */
@@ -130,7 +147,8 @@ typedef enum {
   ENLNG_VAL_MAP,
   ENLNG_VAL_NULL,
   ENLNG_VAL_FUNC, /* a function used as a value; as.fn says which */
-  ENLNG_VAL_BIG   /* a whole number too big for 64 bits; as.s holds its digits */
+  ENLNG_VAL_BIG,  /* a whole number too big for 64 bits; as.s holds its digits */
+  ENLNG_VAL_BYTES /* a compact GC-managed binary byte buffer */
 } EnlngValType;
 
 struct EnlngVal {
@@ -143,6 +161,7 @@ struct EnlngVal {
     EnlngList *l;
     EnlngMap *m;
     EnlngFunc *fn;
+    EnlngBytes *bytes;
   } as;
 };
 
@@ -469,12 +488,43 @@ static inline EnlngVal enlng_make_map(EnlngMap *m) {
   return val;
 }
 
-/* --- freeze: a frozen list or map refuses every change --- */
+static inline EnlngBytes *enlng_bytes_create(size_t len) {
+  if (len > ENLNG_BYTES_MAX_CAP)
+    enlng_throw("Byte buffer exceeds the 256 MB size limit.");
+  EnlngBytes *b = (EnlngBytes *)malloc(sizeof(EnlngBytes));
+  if (!b)
+    enlng_out_of_memory(sizeof(EnlngBytes));
+  b->data = NULL;
+  if (len > 0) {
+    b->data = (uint8_t *)calloc(len, 1);
+    if (!b->data) {
+      free(b);
+      enlng_out_of_memory(len);
+    }
+  }
+  b->len = len;
+  b->cap = len;
+  b->frozen = false;
+  enlng_gc_link(&b->gc, ENLNG_OBJ_BYTES);
+  enlng_gc_bytes_new += b->cap;
+  return b;
+}
+
+static inline EnlngVal enlng_make_bytes(EnlngBytes *b) {
+  EnlngVal val;
+  val.type = ENLNG_VAL_BYTES;
+  val.as.bytes = b;
+  return val;
+}
+
+/* --- freeze: a frozen list, map, or bytes refuses every change --- */
 static inline bool enlng_is_frozen(EnlngVal v) {
   if (v.type == ENLNG_VAL_LIST && v.as.l)
     return v.as.l->frozen;
   if (v.type == ENLNG_VAL_MAP && v.as.m)
     return v.as.m->frozen;
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes)
+    return v.as.bytes->frozen;
   return false;
 }
 
@@ -492,12 +542,88 @@ static ENLNG_TLS struct {
   char eg_msg[512];
 } enlng_try_stack;
 
+typedef struct {
+  const char *func;
+  int line;
+} EnlngTraceFrame;
+
+#define ENLNG_MAX_TRACE 256
+static ENLNG_TLS struct {
+  EnlngTraceFrame frames[ENLNG_MAX_TRACE];
+  int depth;
+} enlng_trace_stack;
+
+static ENLNG_TLS char enlng_last_trace[2048];
+
+static inline void enlng_trace_push(const char *func, int line) {
+  if (enlng_trace_stack.depth < ENLNG_MAX_TRACE) {
+    enlng_trace_stack.frames[enlng_trace_stack.depth].func =
+        func ? func : "<unknown>";
+    enlng_trace_stack.frames[enlng_trace_stack.depth].line = line;
+  }
+  enlng_trace_stack.depth++;
+}
+
+static inline void enlng_trace_pop(void) {
+  if (enlng_trace_stack.depth > 0)
+    enlng_trace_stack.depth--;
+}
+
+static inline int enlng_trace_depth(void) {
+  return enlng_trace_stack.depth;
+}
+
+static inline void enlng_trace_restore(int d) {
+  if (d < 0)
+    d = 0;
+  enlng_trace_stack.depth = d;
+}
+
+static inline void enlng_trace_set_line(int line) {
+  if (enlng_trace_stack.depth > 0 &&
+      enlng_trace_stack.depth <= ENLNG_MAX_TRACE) {
+    enlng_trace_stack.frames[enlng_trace_stack.depth - 1].line = line;
+  }
+}
+
+static inline void enlng_trace_format(char *out, size_t sz) {
+  if (!out || sz == 0)
+    return;
+  out[0] = '\0';
+  int n = enlng_trace_stack.depth;
+  if (n > ENLNG_MAX_TRACE)
+    n = ENLNG_MAX_TRACE;
+  size_t off = 0;
+  for (int i = n - 1; i >= 0; i--) {
+    const char *fn = enlng_trace_stack.frames[i].func
+                         ? enlng_trace_stack.frames[i].func
+                         : "<unknown>";
+    int ln = enlng_trace_stack.frames[i].line;
+    int wrote = snprintf(out + off, sz - off, "  at %s (line %d)\n", fn, ln);
+    if (wrote < 0)
+      break;
+    if ((size_t)wrote >= sz - off) {
+      off = sz - 1u;
+      break;
+    }
+    off += (size_t)wrote;
+  }
+  out[off] = '\0';
+}
+
 static inline void enlng_throw(const char *msg) {
   if (!msg)
     msg = "error";
+  bool is_rethrow = (msg >= enlng_try_stack.eg_msg &&
+                     msg < enlng_try_stack.eg_msg + sizeof(enlng_try_stack.eg_msg));
+  if (!is_rethrow || enlng_last_trace[0] == '\0') {
+    if (enlng_trace_stack.depth > 0)
+      enlng_trace_format(enlng_last_trace, sizeof(enlng_last_trace));
+    else if (!is_rethrow)
+      enlng_last_trace[0] = '\0';
+  }
   if (enlng_try_stack.eg_depth > 0) {
-    if (msg < enlng_try_stack.eg_msg ||
-        msg >= enlng_try_stack.eg_msg + sizeof(enlng_try_stack.eg_msg)) {
+    if (!is_rethrow) {
       snprintf(enlng_try_stack.eg_msg, sizeof(enlng_try_stack.eg_msg), "%s", msg);
     }
     longjmp(enlng_try_stack.eg_jb[enlng_try_stack.eg_depth - 1], 1);
@@ -505,9 +631,12 @@ static inline void enlng_throw(const char *msg) {
   fflush(stdout);
   fprintf(stderr,
           "\n-- Enlang RuntimeError --------------------------------------------------\n"
-          "What: %s\n"
-          "------------------------------------------------------------------------\n\n",
+          "What: %s\n",
           msg);
+  if (enlng_last_trace[0] != '\0')
+    fprintf(stderr, "Trace:\n%s", enlng_last_trace);
+  fprintf(stderr,
+          "------------------------------------------------------------------------\n\n");
   exit(1);
 }
 
@@ -1002,6 +1131,14 @@ static inline EnlngVal enlng_freeze_val(EnlngVal v) {
     out.as.m->frozen = true;
     return out;
   }
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes) {
+    EnlngBytes *src = v.as.bytes;
+    EnlngBytes *c = enlng_bytes_create(src->len);
+    if (src->len > 0 && src->data)
+      memcpy(c->data, src->data, src->len);
+    c->frozen = true;
+    return enlng_make_bytes(c);
+  }
   return v;
 }
 
@@ -1043,6 +1180,8 @@ static inline EnlngObj *enlng_gc_obj_of(EnlngVal v) {
     return &v.as.m->gc;
   if (v.type == ENLNG_VAL_FUNC && v.as.fn)
     return &v.as.fn->gc;
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes)
+    return &v.as.bytes->gc;
   return NULL;
 }
 
@@ -1051,7 +1190,7 @@ static inline void enlng_gc_push(EnlngVal v) {
   if (!o || o->mark)
     return;
   o->mark = 1;
-  if (o->kind == ENLNG_OBJ_STRING)
+  if (o->kind == ENLNG_OBJ_STRING || o->kind == ENLNG_OBJ_BYTES)
     return;
   if (enlng_gc_sp >= enlng_gc_cap) {
     enlng_gc_cap = enlng_gc_cap ? enlng_gc_cap * 2 : 256;
@@ -1098,6 +1237,11 @@ static inline void enlng_gc_free_obj(EnlngObj *o) {
     free(m->entries);
   } else if (o->kind == ENLNG_OBJ_FUNC) {
     free(((EnlngFunc *)o)->caps);
+  } else if (o->kind == ENLNG_OBJ_BYTES) {
+    EnlngBytes *b = (EnlngBytes *)o;
+    if (junk && b->data && b->cap > 0)
+      memset(b->data, 0xDD, b->cap);
+    free(b->data);
   } else if (junk && o->kind == ENLNG_OBJ_STRING) {
     EnlngStrHdr *h = (EnlngStrHdr *)o;
     memset((char *)(h + 1), 0xDD, (size_t)h->len);
@@ -1118,6 +1262,8 @@ static inline void enlng_gc_sweep(void) {
       alive++;
       if (o->kind == ENLNG_OBJ_STRING)
         alive_bytes += (size_t)((EnlngStrHdr *)o)->cap + 1;
+      else if (o->kind == ENLNG_OBJ_BYTES)
+        alive_bytes += ((EnlngBytes *)o)->cap;
       link = &o->next;
     } else {
       *link = o->next;
@@ -1192,6 +1338,8 @@ static inline int64_t enlng_count_of(EnlngVal v) {
     return enlng_u8_count(v.as.s);
   if (v.type == ENLNG_VAL_MAP && v.as.m)
     return (int64_t)v.as.m->count;
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes)
+    return (int64_t)v.as.bytes->len;
   return 0;
 }
 
@@ -1213,6 +1361,11 @@ static inline EnlngVal enlng_list_get(EnlngVal v, int64_t idx) {
     memcpy(buf, p, (size_t)k);
     buf[k] = '\0';
     return enlng_make_string(buf);
+  }
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes) {
+    if (idx < 0 || (uint64_t)idx >= (uint64_t)v.as.bytes->len)
+      return enlng_make_null();
+    return enlng_make_int((int64_t)v.as.bytes->data[idx]);
   }
   return enlng_make_null();
 }
@@ -1238,7 +1391,7 @@ static inline EnlngVal enlng_container_get(EnlngVal c, EnlngVal key) {
     const char *ks = enlng_i64_to_str(enlng_val_to_int(key), buf, &kl);
     return enlng_map_get_len(c, ks, kl);
   }
-  if (c.type == ENLNG_VAL_LIST || c.type == ENLNG_VAL_STRING) {
+  if (c.type == ENLNG_VAL_LIST || c.type == ENLNG_VAL_STRING || c.type == ENLNG_VAL_BYTES) {
     if (key.type == ENLNG_VAL_STRING && key.as.s) {
       if (strcmp(key.as.s, "at_last") == 0) {
         int64_t cnt = enlng_count_of(c);
@@ -1276,6 +1429,19 @@ static inline void enlng_container_set(EnlngVal c, EnlngVal key, EnlngVal val) {
     if (idx < 0)
       idx += cnt;
     enlng_list_set(c, idx, val);
+    return;
+  }
+  if (c.type == ENLNG_VAL_BYTES && c.as.bytes) {
+    ENLNG_NOT_FROZEN(c);
+    int64_t idx = enlng_val_to_int(key);
+    int64_t cnt = (int64_t)c.as.bytes->len;
+    if (idx < 0)
+      idx += cnt;
+    if (idx < 0 || idx >= cnt)
+      enlng_throw("Byte index out of range.");
+    if (val.type != ENLNG_VAL_INT || val.as.i < 0 || val.as.i > 255)
+      enlng_throw("Byte value must be a whole number from 0 to 255.");
+    c.as.bytes->data[idx] = (uint8_t)val.as.i;
     return;
   }
 }
@@ -1409,6 +1575,8 @@ static inline bool enlng_is_truthy(EnlngVal v) {
     return v.as.l && v.as.l->count > 0;
   if (v.type == ENLNG_VAL_MAP)
     return v.as.m && v.as.m->count > 0;
+  if (v.type == ENLNG_VAL_BYTES)
+    return v.as.bytes && v.as.bytes->len > 0;
   if (v.type == ENLNG_VAL_FUNC)
     return true;
   return false;
@@ -1471,6 +1639,15 @@ static inline bool enlng_vals_equal(EnlngVal a, EnlngVal b) {
       }
     }
     return true;
+  }
+  if (a.type == ENLNG_VAL_BYTES && b.type == ENLNG_VAL_BYTES) {
+    if (a.as.bytes == b.as.bytes)
+      return true;
+    if (!a.as.bytes || !b.as.bytes || a.as.bytes->len != b.as.bytes->len)
+      return false;
+    if (a.as.bytes->len == 0)
+      return true;
+    return memcmp(a.as.bytes->data, b.as.bytes->data, a.as.bytes->len) == 0;
   }
   return false;
 }
@@ -1574,6 +1751,11 @@ static inline const char *enlng_val_to_str_buf(EnlngVal v, char *buf,
     snprintf(buf, sz, "<function %s>", v.as.fn->shown);
     return buf;
   }
+  if (v.type == ENLNG_VAL_BYTES) {
+    snprintf(buf, sz, "<bytes len=%lu>",
+             (unsigned long)(v.as.bytes ? v.as.bytes->len : 0));
+    return buf;
+  }
   return "";
 }
 
@@ -1640,6 +1822,7 @@ static inline const char *enlng_kind(EnlngVal v) {
   case ENLNG_VAL_LIST: return "a list";
   case ENLNG_VAL_MAP: return "a map";
   case ENLNG_VAL_FUNC: return "a function";
+  case ENLNG_VAL_BYTES: return "bytes";
   default: return "null";
   }
 }
@@ -1900,6 +2083,10 @@ static inline void enlng_print_val(EnlngVal v) {
     break;
   case ENLNG_VAL_FUNC:
     printf("<function %s>", v.as.fn->shown);
+    break;
+  case ENLNG_VAL_BYTES:
+    printf("<bytes len=%lu>",
+           (unsigned long)(v.as.bytes ? v.as.bytes->len : 0));
     break;
   }
 }
@@ -2197,6 +2384,11 @@ static inline void enlng_buf_val(EnlngBuf *b, EnlngVal v) {
     snprintf(tmp, sizeof(tmp), "<function %.40s>", v.as.fn->shown);
     enlng_buf_add(b, tmp);
     break;
+  case ENLNG_VAL_BYTES:
+    snprintf(tmp, sizeof(tmp), "<bytes len=%lu>",
+             (unsigned long)(v.as.bytes ? v.as.bytes->len : 0));
+    enlng_buf_add(b, tmp);
+    break;
   default:
     enlng_buf_add(b, "null");
   }
@@ -2299,6 +2491,13 @@ static inline EnlngVal enlng_builtin_slc(EnlngVal v, EnlngVal from, EnlngVal to)
     EnlngVal res = enlng_make_string(buf);
     free(buf);
     return res;
+  }
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes) {
+    size_t n = (size_t)(b - a);
+    EnlngBytes *res = enlng_bytes_create(n);
+    if (n > 0 && v.as.bytes->data)
+      memcpy(res->data, v.as.bytes->data + a, n);
+    return enlng_make_bytes(res);
   }
   return enlng_make_null();
 }
@@ -2836,6 +3035,7 @@ static inline EnlngVal enlng_builtin_type_of(EnlngVal v) {
   case ENLNG_VAL_LIST: return enlng_make_string("list");
   case ENLNG_VAL_MAP: return enlng_make_string("map");
   case ENLNG_VAL_FUNC: return enlng_make_string("function");
+  case ENLNG_VAL_BYTES: return enlng_make_string("bytes");
   default: return enlng_make_string("null");
   }
 }
@@ -3042,6 +3242,10 @@ static inline EnlngVal enlng_builtin_check(EnlngVal cond, EnlngVal message) {
   return enlng_make_bool(true);
 }
 
+static inline EnlngVal enlng_builtin_error_trace(void) {
+  return enlng_make_string(enlng_last_trace);
+}
+
 /* --- JSON: to_json(value), to_json_pretty(value), from_json(text) --- */
 static inline void enlng_json_str(EnlngBuf *b, const char *s) {
   enlng_buf_add(b, "\"");
@@ -3138,6 +3342,9 @@ static inline void enlng_json_val(EnlngBuf *b, EnlngVal v, int pretty, int depth
   }
   case ENLNG_VAL_FUNC:
     enlng_throw("A function cannot be turned into JSON.");
+    break;
+  case ENLNG_VAL_BYTES:
+    enlng_throw("Bytes cannot be turned into JSON.");
     break;
   default:
     enlng_buf_add(b, "null");
@@ -4195,6 +4402,587 @@ static inline EnlngVal enlng_builtin_run_command(EnlngVal command) {
   return m;
 }
 
+/* exec_process(argv_list, stdin_text) -> {"code": int, "stdout": text, "stderr": text} */
+#define ENLNG_PROC_MAX_CAP ((size_t)64u * 1024u * 1024u)
+
+#if defined(_WIN32)
+typedef struct {
+  HANDLE hRead;
+  char *buf;
+  size_t len;
+  size_t cap;
+  int err;
+} EnlngWinPipeReader;
+
+static DWORD WINAPI enlng_win_pipe_reader_thread(LPVOID arg) {
+  EnlngWinPipeReader *r = (EnlngWinPipeReader *)arg;
+  char tmp[4096];
+  for (;;) {
+    DWORD got = 0;
+    BOOL ok = ReadFile(r->hRead, tmp, (DWORD)sizeof(tmp), &got, NULL);
+    if (!ok || got == 0)
+      break;
+    if (r->len < ENLNG_PROC_MAX_CAP) {
+      size_t take = (size_t)got;
+      if (take > ENLNG_PROC_MAX_CAP - r->len)
+        take = ENLNG_PROC_MAX_CAP - r->len;
+      if (r->len + take > r->cap) {
+        size_t ncap = r->cap ? r->cap * 2u : 4096u;
+        while (ncap < r->len + take) {
+          if (ncap > ENLNG_PROC_MAX_CAP / 2u) {
+            ncap = ENLNG_PROC_MAX_CAP;
+            break;
+          }
+          ncap *= 2u;
+        }
+        if (ncap > ENLNG_PROC_MAX_CAP)
+          ncap = ENLNG_PROC_MAX_CAP;
+        char *nb = (char *)realloc(r->buf, ncap);
+        if (!nb) {
+          r->err = 1;
+          break;
+        }
+        r->buf = nb;
+        r->cap = ncap;
+      }
+      memcpy(r->buf + r->len, tmp, take);
+      r->len += take;
+    }
+  }
+  return 0;
+}
+
+static inline int enlng_win_buf_push(char **buf, size_t *len, size_t *cap, char ch) {
+  if (*len + 1u >= *cap) {
+    size_t ncap = *cap ? *cap * 2u : 256u;
+    char *nb = (char *)realloc(*buf, ncap);
+    if (!nb)
+      return -1;
+    *buf = nb;
+    *cap = ncap;
+  }
+  (*buf)[(*len)++] = ch;
+  return 0;
+}
+
+static inline char *enlng_win_build_cmdline(EnlngList *argv_list) {
+  char *cmd = NULL;
+  size_t len = 0, cap = 0;
+  for (int i = 0; i < argv_list->count; i++) {
+    if (i > 0 && enlng_win_buf_push(&cmd, &len, &cap, ' ') != 0) {
+      free(cmd);
+      return NULL;
+    }
+    const char *a = argv_list->items[i].as.s;
+    size_t alen = strlen(a);
+    bool quote = (alen == 0);
+    for (size_t j = 0; j < alen && !quote; j++) {
+      char c = a[j];
+      if (c == ' ' || c == '\t' || c == '"' || c == '&' || c == '|' ||
+          c == '<' || c == '>' || c == '^')
+        quote = true;
+    }
+    if (!quote) {
+      for (size_t j = 0; j < alen; j++) {
+        if (enlng_win_buf_push(&cmd, &len, &cap, a[j]) != 0) {
+          free(cmd);
+          return NULL;
+        }
+      }
+      continue;
+    }
+    if (enlng_win_buf_push(&cmd, &len, &cap, '"') != 0) {
+      free(cmd);
+      return NULL;
+    }
+    for (size_t j = 0; j < alen; ) {
+      size_t bs = 0;
+      while (j < alen && a[j] == '\\') {
+        bs++;
+        j++;
+      }
+      if (j == alen) {
+        for (size_t k = 0; k < bs * 2u; k++) {
+          if (enlng_win_buf_push(&cmd, &len, &cap, '\\') != 0) {
+            free(cmd);
+            return NULL;
+          }
+        }
+        break;
+      } else if (a[j] == '"') {
+        for (size_t k = 0; k < bs * 2u + 1u; k++) {
+          if (enlng_win_buf_push(&cmd, &len, &cap, '\\') != 0) {
+            free(cmd);
+            return NULL;
+          }
+        }
+        if (enlng_win_buf_push(&cmd, &len, &cap, '"') != 0) {
+          free(cmd);
+          return NULL;
+        }
+        j++;
+      } else {
+        for (size_t k = 0; k < bs; k++) {
+          if (enlng_win_buf_push(&cmd, &len, &cap, '\\') != 0) {
+            free(cmd);
+            return NULL;
+          }
+        }
+        if (enlng_win_buf_push(&cmd, &len, &cap, a[j]) != 0) {
+          free(cmd);
+          return NULL;
+        }
+        j++;
+      }
+    }
+    if (enlng_win_buf_push(&cmd, &len, &cap, '"') != 0) {
+      free(cmd);
+      return NULL;
+    }
+  }
+  if (enlng_win_buf_push(&cmd, &len, &cap, '\0') != 0) {
+    free(cmd);
+    return NULL;
+  }
+  cmd[len - 1u] = '\0';
+  return cmd;
+}
+#elif !defined(__EMSCRIPTEN__)
+static inline int enlng_posix_append_pipe(int fd, char **buf, size_t *len,
+                                          size_t *cap, bool *eof_hit) {
+  char tmp[4096];
+  for (;;) {
+    ssize_t r = read(fd, tmp, sizeof(tmp));
+    if (r > 0) {
+      if (*len < ENLNG_PROC_MAX_CAP) {
+        size_t take = (size_t)r;
+        if (take > ENLNG_PROC_MAX_CAP - *len)
+          take = ENLNG_PROC_MAX_CAP - *len;
+        if (*len + take > *cap) {
+          size_t ncap = *cap ? *cap * 2u : 4096u;
+          while (ncap < *len + take) {
+            if (ncap > ENLNG_PROC_MAX_CAP / 2u) {
+              ncap = ENLNG_PROC_MAX_CAP;
+              break;
+            }
+            ncap *= 2u;
+          }
+          if (ncap > ENLNG_PROC_MAX_CAP)
+            ncap = ENLNG_PROC_MAX_CAP;
+          char *nb = (char *)realloc(*buf, ncap);
+          if (!nb)
+            return -1;
+          *buf = nb;
+          *cap = ncap;
+        }
+        memcpy(*buf + *len, tmp, take);
+        *len += take;
+      }
+    } else if (r == 0) {
+      *eof_hit = true;
+      return 0;
+    } else if (errno == EINTR) {
+      continue;
+    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      return 0;
+    } else {
+      *eof_hit = true;
+      return 0;
+    }
+  }
+}
+#endif
+
+static inline EnlngVal enlng_builtin_exec_process(EnlngVal argv_val,
+                                                  EnlngVal stdin_val) {
+  if (argv_val.type != ENLNG_VAL_LIST || !argv_val.as.l ||
+      argv_val.as.l->count <= 0)
+    enlng_throw("exec_process: argv_list must be a non-empty list of text.");
+  EnlngList *argv_list = argv_val.as.l;
+  for (int i = 0; i < argv_list->count; i++) {
+    EnlngVal item = argv_list->items[i];
+    if (item.type != ENLNG_VAL_STRING || !item.as.s)
+      enlng_throw("exec_process: every argv element must be text.");
+    if (enlng_str_len(item.as.s) != strlen(item.as.s))
+      enlng_throw("exec_process: argv element cannot contain NUL bytes.");
+    if (i == 0 && item.as.s[0] == '\0')
+      enlng_throw("exec_process: program name cannot be empty.");
+  }
+
+  const uint8_t *stdin_ptr = NULL;
+  size_t stdin_len = 0;
+  if (stdin_val.type == ENLNG_VAL_NULL) {
+    stdin_ptr = NULL;
+    stdin_len = 0;
+  } else if (stdin_val.type == ENLNG_VAL_STRING && stdin_val.as.s) {
+    stdin_ptr = (const uint8_t *)stdin_val.as.s;
+    stdin_len = enlng_str_len(stdin_val.as.s);
+  } else if (stdin_val.type == ENLNG_VAL_BYTES && stdin_val.as.bytes) {
+    stdin_ptr = stdin_val.as.bytes->data;
+    stdin_len = stdin_val.as.bytes->len;
+  } else {
+    enlng_throw("exec_process: stdin must be text, bytes, or null.");
+  }
+
+#if defined(__EMSCRIPTEN__)
+  (void)stdin_ptr;
+  (void)stdin_len;
+  enlng_throw("Subprocess execution is not available in the browser version.");
+  return enlng_make_null();
+#elif defined(_WIN32)
+  char *cmdline = enlng_win_build_cmdline(argv_list);
+  if (!cmdline)
+    enlng_out_of_memory(256u);
+
+  SECURITY_ATTRIBUTES sa;
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = NULL;
+  sa.bInheritHandle = TRUE;
+
+  HANDLE hInRd = NULL, hInWr = NULL;
+  HANDLE hOutRd = NULL, hOutWr = NULL;
+  HANDLE hErrRd = NULL, hErrWr = NULL;
+
+  if (!CreatePipe(&hInRd, &hInWr, &sa, 0) ||
+      !SetHandleInformation(hInWr, HANDLE_FLAG_INHERIT, 0) ||
+      !CreatePipe(&hOutRd, &hOutWr, &sa, 0) ||
+      !SetHandleInformation(hOutRd, HANDLE_FLAG_INHERIT, 0) ||
+      !CreatePipe(&hErrRd, &hErrWr, &sa, 0) ||
+      !SetHandleInformation(hErrRd, HANDLE_FLAG_INHERIT, 0)) {
+    if (hInRd) CloseHandle(hInRd);
+    if (hInWr) CloseHandle(hInWr);
+    if (hOutRd) CloseHandle(hOutRd);
+    if (hOutWr) CloseHandle(hOutWr);
+    if (hErrRd) CloseHandle(hErrRd);
+    if (hErrWr) CloseHandle(hErrWr);
+    free(cmdline);
+    enlng_throw("exec_process: failed to create pipes.");
+  }
+
+  STARTUPINFOA si;
+  PROCESS_INFORMATION pi;
+  memset(&si, 0, sizeof(si));
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = hInRd;
+  si.hStdOutput = hOutWr;
+  si.hStdError = hErrWr;
+  memset(&pi, 0, sizeof(pi));
+
+  fflush(stdout);
+  fflush(stderr);
+  BOOL created = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE,
+                                CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+  DWORD create_err = created ? 0 : GetLastError();
+  CloseHandle(hInRd);
+  CloseHandle(hOutWr);
+  CloseHandle(hErrWr);
+  free(cmdline);
+
+  if (!created) {
+    CloseHandle(hInWr);
+    CloseHandle(hOutRd);
+    CloseHandle(hErrRd);
+    char msg[300];
+    snprintf(msg, sizeof(msg), "exec_process: failed to launch '%s' (error %lu).",
+             argv_list->items[0].as.s, (unsigned long)create_err);
+    enlng_throw(msg);
+  }
+
+  EnlngWinPipeReader out_pb = {hOutRd, NULL, 0, 0, 0};
+  EnlngWinPipeReader err_pb = {hErrRd, NULL, 0, 0, 0};
+  HANDLE th_out = CreateThread(NULL, 65536u, enlng_win_pipe_reader_thread,
+                               &out_pb, 0, NULL);
+  HANDLE th_err = CreateThread(NULL, 65536u, enlng_win_pipe_reader_thread,
+                               &err_pb, 0, NULL);
+
+  enlng_wait_begin();
+  size_t written = 0;
+  while (written < stdin_len && stdin_ptr) {
+    size_t chunk = stdin_len - written;
+    if (chunk > 65536u)
+      chunk = 65536u;
+    DWORD wrote = 0;
+    if (!WriteFile(hInWr, stdin_ptr + written, (DWORD)chunk, &wrote, NULL) ||
+        wrote == 0) {
+      break;
+    }
+    written += (size_t)wrote;
+  }
+  CloseHandle(hInWr);
+
+  if (th_out) {
+    WaitForSingleObject(th_out, INFINITE);
+    CloseHandle(th_out);
+  } else {
+    enlng_win_pipe_reader_thread(&out_pb);
+  }
+  if (th_err) {
+    WaitForSingleObject(th_err, INFINITE);
+    CloseHandle(th_err);
+  } else {
+    enlng_win_pipe_reader_thread(&err_pb);
+  }
+  WaitForSingleObject(pi.hProcess, INFINITE);
+  enlng_wait_end();
+
+  DWORD exit_code = 0;
+  if (!GetExitCodeProcess(pi.hProcess, &exit_code))
+    exit_code = 1;
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  CloseHandle(hOutRd);
+  CloseHandle(hErrRd);
+
+  if (out_pb.err || err_pb.err) {
+    free(out_pb.buf);
+    free(err_pb.buf);
+    enlng_out_of_memory(4096u);
+  }
+
+  enlng_gc_hold++;
+  EnlngVal out_str = enlng_make_string_len(out_pb.buf ? out_pb.buf : "", out_pb.len);
+  EnlngVal err_str = enlng_make_string_len(err_pb.buf ? err_pb.buf : "", err_pb.len);
+  free(out_pb.buf);
+  free(err_pb.buf);
+  EnlngVal m = enlng_make_map(enlng_map_create());
+  enlng_map_set(m, "code", enlng_make_int((int64_t)(int32_t)exit_code));
+  enlng_map_set(m, "stdout", out_str);
+  enlng_map_set(m, "stderr", err_str);
+  enlng_gc_hold--;
+  return m;
+#else
+  int in_pipe[2] = {-1, -1};
+  int out_pipe[2] = {-1, -1};
+  int err_pipe[2] = {-1, -1};
+  int exec_pipe[2] = {-1, -1};
+
+  if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 ||
+      pipe(err_pipe) != 0 || pipe(exec_pipe) != 0) {
+    if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
+    if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+    if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+    if (exec_pipe[0] >= 0) { close(exec_pipe[0]); close(exec_pipe[1]); }
+    enlng_throw("exec_process: failed to create pipes.");
+  }
+  (void)fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC);
+
+  char **c_argv = (char **)malloc(sizeof(char *) * (size_t)(argv_list->count + 1));
+  if (!c_argv) {
+    close(in_pipe[0]); close(in_pipe[1]);
+    close(out_pipe[0]); close(out_pipe[1]);
+    close(err_pipe[0]); close(err_pipe[1]);
+    close(exec_pipe[0]); close(exec_pipe[1]);
+    enlng_out_of_memory(sizeof(char *) * (size_t)(argv_list->count + 1));
+  }
+  for (int i = 0; i < argv_list->count; i++)
+    c_argv[i] = argv_list->items[i].as.s;
+  c_argv[argv_list->count] = NULL;
+
+  fflush(NULL);
+  pid_t pid = fork();
+  if (pid < 0) {
+    free(c_argv);
+    close(in_pipe[0]); close(in_pipe[1]);
+    close(out_pipe[0]); close(out_pipe[1]);
+    close(err_pipe[0]); close(err_pipe[1]);
+    close(exec_pipe[0]); close(exec_pipe[1]);
+    enlng_throw("exec_process: fork failed.");
+  }
+
+  if (pid == 0) {
+    signal(SIGPIPE, SIG_DFL);
+    while (dup2(in_pipe[0], STDIN_FILENO) < 0 && errno == EINTR) {}
+    while (dup2(out_pipe[1], STDOUT_FILENO) < 0 && errno == EINTR) {}
+    while (dup2(err_pipe[1], STDERR_FILENO) < 0 && errno == EINTR) {}
+    close(in_pipe[0]); close(in_pipe[1]);
+    close(out_pipe[0]); close(out_pipe[1]);
+    close(err_pipe[0]); close(err_pipe[1]);
+    close(exec_pipe[0]);
+    execvp(c_argv[0], c_argv);
+    int child_err = errno;
+    ssize_t unused = write(exec_pipe[1], &child_err, sizeof(child_err));
+    (void)unused;
+    _exit(127);
+  }
+
+  free(c_argv);
+  close(in_pipe[0]);
+  close(out_pipe[1]);
+  close(err_pipe[1]);
+  close(exec_pipe[1]);
+
+  int exec_errno = 0;
+  ssize_t er = 0;
+  do {
+    er = read(exec_pipe[0], &exec_errno, sizeof(exec_errno));
+  } while (er < 0 && errno == EINTR);
+  close(exec_pipe[0]);
+
+  if (er > 0) {
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    close(in_pipe[1]);
+    close(out_pipe[0]);
+    close(err_pipe[0]);
+    char msg[300];
+    snprintf(msg, sizeof(msg), "exec_process: failed to launch '%s': %s.",
+             argv_list->items[0].as.s, strerror(exec_errno));
+    enlng_throw(msg);
+  }
+
+  int fl;
+  if ((fl = fcntl(in_pipe[1], F_GETFL, 0)) >= 0)
+    (void)fcntl(in_pipe[1], F_SETFL, fl | O_NONBLOCK);
+  if ((fl = fcntl(out_pipe[0], F_GETFL, 0)) >= 0)
+    (void)fcntl(out_pipe[0], F_SETFL, fl | O_NONBLOCK);
+  if ((fl = fcntl(err_pipe[0], F_GETFL, 0)) >= 0)
+    (void)fcntl(err_pipe[0], F_SETFL, fl | O_NONBLOCK);
+
+  int in_fd = in_pipe[1];
+  int out_fd = out_pipe[0];
+  int err_fd = err_pipe[0];
+  if (stdin_len == 0 || !stdin_ptr) {
+    close(in_fd);
+    in_fd = -1;
+  }
+
+  sigset_t sp_set, old_set;
+  sigemptyset(&sp_set);
+  sigaddset(&sp_set, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &sp_set, &old_set);
+
+  char *out_buf = NULL, *err_buf = NULL;
+  size_t out_len = 0, out_cap = 0;
+  size_t err_len = 0, err_cap = 0;
+  size_t written = 0;
+  int oom = 0;
+
+  enlng_wait_begin();
+  while (in_fd >= 0 || out_fd >= 0 || err_fd >= 0) {
+    struct pollfd pfds[3];
+    nfds_t nfds = 0;
+    int idx_in = -1, idx_out = -1, idx_err = -1;
+    if (in_fd >= 0) {
+      idx_in = (int)nfds;
+      pfds[nfds].fd = in_fd;
+      pfds[nfds].events = POLLOUT;
+      pfds[nfds].revents = 0;
+      nfds++;
+    }
+    if (out_fd >= 0) {
+      idx_out = (int)nfds;
+      pfds[nfds].fd = out_fd;
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      nfds++;
+    }
+    if (err_fd >= 0) {
+      idx_err = (int)nfds;
+      pfds[nfds].fd = err_fd;
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      nfds++;
+    }
+    int pr = poll(pfds, nfds, -1);
+    if (pr < 0) {
+      if (errno == EINTR)
+        continue;
+      break;
+    }
+    if (idx_in >= 0 && pfds[idx_in].revents != 0) {
+      if (pfds[idx_in].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        close(in_fd);
+        in_fd = -1;
+      } else if (pfds[idx_in].revents & POLLOUT) {
+        while (written < stdin_len) {
+          ssize_t w = write(in_fd, stdin_ptr + written, stdin_len - written);
+          if (w > 0) {
+            written += (size_t)w;
+          } else if (w < 0 && errno == EINTR) {
+            continue;
+          } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+          } else {
+            close(in_fd);
+            in_fd = -1;
+            break;
+          }
+        }
+        if (in_fd >= 0 && written >= stdin_len) {
+          close(in_fd);
+          in_fd = -1;
+        }
+      }
+    }
+    if (idx_out >= 0 && pfds[idx_out].revents != 0) {
+      bool eof = false;
+      if (enlng_posix_append_pipe(out_fd, &out_buf, &out_len, &out_cap, &eof) != 0) {
+        oom = 1;
+        close(out_fd);
+        out_fd = -1;
+      } else if (eof || (pfds[idx_out].revents & (POLLHUP | POLLERR | POLLNVAL))) {
+        if (!eof) {
+          (void)enlng_posix_append_pipe(out_fd, &out_buf, &out_len, &out_cap, &eof);
+        }
+        close(out_fd);
+        out_fd = -1;
+      }
+    }
+    if (idx_err >= 0 && pfds[idx_err].revents != 0) {
+      bool eof = false;
+      if (enlng_posix_append_pipe(err_fd, &err_buf, &err_len, &err_cap, &eof) != 0) {
+        oom = 1;
+        close(err_fd);
+        err_fd = -1;
+      } else if (eof || (pfds[idx_err].revents & (POLLHUP | POLLERR | POLLNVAL))) {
+        if (!eof) {
+          (void)enlng_posix_append_pipe(err_fd, &err_buf, &err_len, &err_cap, &eof);
+        }
+        close(err_fd);
+        err_fd = -1;
+      }
+    }
+  }
+  if (in_fd >= 0) close(in_fd);
+  if (out_fd >= 0) close(out_fd);
+  if (err_fd >= 0) close(err_fd);
+
+  int st = 0;
+  while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+  enlng_wait_end();
+
+  sigset_t pending;
+  sigemptyset(&pending);
+  if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) &&
+      !sigismember(&old_set, SIGPIPE)) {
+    int sig = 0;
+    (void)sigwait(&sp_set, &sig);
+  }
+  pthread_sigmask(SIG_SETMASK, &old_set, NULL);
+
+  if (oom) {
+    free(out_buf);
+    free(err_buf);
+    enlng_out_of_memory(4096u);
+  }
+
+  int code = WIFEXITED(st) ? WEXITSTATUS(st)
+                           : (WIFSIGNALED(st) ? 128 + WTERMSIG(st) : -1);
+  enlng_gc_hold++;
+  EnlngVal out_str = enlng_make_string_len(out_buf ? out_buf : "", out_len);
+  EnlngVal err_str = enlng_make_string_len(err_buf ? err_buf : "", err_len);
+  free(out_buf);
+  free(err_buf);
+  EnlngVal m = enlng_make_map(enlng_map_create());
+  enlng_map_set(m, "code", enlng_make_int((int64_t)code));
+  enlng_map_set(m, "stdout", out_str);
+  enlng_map_set(m, "stderr", err_str);
+  enlng_gc_hold--;
+  return m;
+#endif
+}
+
 /* --- The web: http_get(url), http_post(url, body) ---
    These use the curl program, which comes with Windows 10 and later, macOS
    and most Linux systems. The result is {"status": 200, "body": "..."}. */
@@ -4519,6 +5307,13 @@ static inline EnlngVal enlng_copy_val(EnlngVal v, bool deep, int depth) {
     }
     return m;
   }
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes) {
+    EnlngBytes *src = v.as.bytes;
+    EnlngBytes *c = enlng_bytes_create(src->len);
+    if (src->len > 0 && src->data)
+      memcpy(c->data, src->data, src->len);
+    return enlng_make_bytes(c);
+  }
   return v;
 }
 static inline EnlngVal enlng_builtin_copy(EnlngVal v) { return enlng_copy_val(v, false, 0); }
@@ -4703,32 +5498,355 @@ static inline void enlng_sha_block(EnlngSha *s, const unsigned char *p) {
   s->h[4] += e; s->h[5] += f; s->h[6] += g; s->h[7] += h;
 }
 
-static inline EnlngVal enlng_builtin_sha256(EnlngVal text) {
-  const unsigned char *m = (const unsigned char *)enlng_need_text("sha256", text);
-  size_t len = strlen((const char *)m);
+static inline void enlng_zeroize(void *ptr, size_t len) {
+  volatile uint8_t *p = (volatile uint8_t *)ptr;
+  while (len-- > 0)
+    *p++ = 0;
+}
+
+static inline void enlng_as_byte_slice(const char *fn, EnlngVal v,
+                                       const uint8_t **ptr, size_t *len) {
+  if (v.type == ENLNG_VAL_STRING && v.as.s) {
+    *ptr = (const uint8_t *)v.as.s;
+    *len = enlng_str_len(v.as.s);
+    return;
+  }
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes) {
+    *ptr = v.as.bytes->data;
+    *len = v.as.bytes->len;
+    return;
+  }
+  char msg[200];
+  snprintf(msg, sizeof(msg), "'%s' needs text or bytes, but got %s.",
+           fn, enlng_kind(v));
+  enlng_throw(msg);
+}
+
+static inline EnlngVal enlng_hex_lower(const uint8_t *in, size_t len) {
+  static const char hex[] = "0123456789abcdef";
+  if (len == 0)
+    return enlng_make_string("");
+  EnlngVal out = enlng_alloc_string(len * 2u);
+  for (size_t i = 0; i < len; i++) {
+    uint8_t b = in[i];
+    out.as.s[i * 2u] = hex[(b >> 4) & 0x0Fu];
+    out.as.s[i * 2u + 1u] = hex[b & 0x0Fu];
+  }
+  return out;
+}
+
+static inline void enlng_sha_init(EnlngSha *s) {
+  static const uint32_t init[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u,
+                                   0xa54ff53au, 0x510e527fu, 0x9b05688cu,
+                                   0x1f83d9abu, 0x5be0cd19u};
+  memcpy(s->h, init, sizeof(init));
+  s->bits = 0;
+  s->n = 0;
+}
+
+static inline void enlng_sha_update(EnlngSha *s, const uint8_t *data, size_t len) {
+  if (len == 0 || !data)
+    return;
+  s->bits += (uint64_t)len * 8u;
+  size_t off = 0;
+  if (s->n > 0) {
+    size_t take = 64u - s->n;
+    if (take > len)
+      take = len;
+    memcpy(s->buf + s->n, data, take);
+    s->n += take;
+    off += take;
+    if (s->n == 64u) {
+      enlng_sha_block(s, s->buf);
+      s->n = 0;
+    }
+  }
+  while (off + 64u <= len) {
+    enlng_sha_block(s, (const unsigned char *)(data + off));
+    off += 64u;
+  }
+  if (off < len) {
+    size_t rem = len - off;
+    memcpy(s->buf, data + off, rem);
+    s->n = rem;
+  }
+}
+
+static inline void enlng_sha_final(EnlngSha *s, uint8_t out[32]) {
+  s->buf[s->n++] = 0x80u;
+  if (s->n > 56u) {
+    if (s->n < 64u)
+      memset(s->buf + s->n, 0, 64u - s->n);
+    enlng_sha_block(s, s->buf);
+    s->n = 0;
+  }
+  if (s->n < 56u)
+    memset(s->buf + s->n, 0, 56u - s->n);
+  for (int k = 0; k < 8; k++)
+    s->buf[63 - k] = (unsigned char)(s->bits >> (8 * k));
+  enlng_sha_block(s, s->buf);
+  for (int k = 0; k < 8; k++) {
+    out[k * 4 + 0] = (uint8_t)(s->h[k] >> 24);
+    out[k * 4 + 1] = (uint8_t)(s->h[k] >> 16);
+    out[k * 4 + 2] = (uint8_t)(s->h[k] >> 8);
+    out[k * 4 + 3] = (uint8_t)(s->h[k]);
+  }
+  enlng_zeroize(s, sizeof(*s));
+}
+
+static inline void enlng_sha256_raw(const uint8_t *data, size_t len, uint8_t out[32]) {
   EnlngSha s;
-  static const uint32_t init[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                                   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-  memcpy(s.h, init, sizeof(init));
-  size_t i = 0;
-  for (; i + 64 <= len; i += 64)
-    enlng_sha_block(&s, m + i);
-  unsigned char tail[128];
-  size_t rest = len - i;
-  memset(tail, 0, sizeof(tail));
-  memcpy(tail, m + i, rest);
-  tail[rest] = 0x80;
-  size_t total = rest + 9 <= 64 ? 64 : 128;
-  uint64_t bits = (uint64_t)len * 8;
-  for (int k = 0; k < 8; k++)
-    tail[total - 1 - k] = (unsigned char)(bits >> (8 * k));
-  enlng_sha_block(&s, tail);
-  if (total == 128)
-    enlng_sha_block(&s, tail + 64);
-  char out[65];
-  for (int k = 0; k < 8; k++)
-    snprintf(out + k * 8, 9, "%08x", s.h[k]);
-  return enlng_make_string(out);
+  enlng_sha_init(&s);
+  enlng_sha_update(&s, data, len);
+  enlng_sha_final(&s, out);
+}
+
+static inline void enlng_hmac_sha256_prep(const uint8_t *key, size_t klen,
+                                          EnlngSha *ipad_ctx, EnlngSha *opad_ctx) {
+  uint8_t kbuf[64];
+  uint8_t pad[64];
+  memset(kbuf, 0, sizeof(kbuf));
+  if (klen > 64u) {
+    enlng_sha256_raw(key, klen, kbuf);
+  } else if (klen > 0 && key) {
+    memcpy(kbuf, key, klen);
+  }
+  for (size_t i = 0; i < 64u; i++)
+    pad[i] = (uint8_t)(kbuf[i] ^ 0x36u);
+  enlng_sha_init(ipad_ctx);
+  enlng_sha_update(ipad_ctx, pad, 64u);
+  for (size_t i = 0; i < 64u; i++)
+    pad[i] = (uint8_t)(kbuf[i] ^ 0x5cu);
+  enlng_sha_init(opad_ctx);
+  enlng_sha_update(opad_ctx, pad, 64u);
+  enlng_zeroize(kbuf, sizeof(kbuf));
+  enlng_zeroize(pad, sizeof(pad));
+}
+
+static inline void enlng_hmac_sha256_raw(const uint8_t *key, size_t klen,
+                                         const uint8_t *msg, size_t mlen,
+                                         uint8_t out[32]) {
+  EnlngSha ictx, octx;
+  uint8_t inner[32];
+  enlng_hmac_sha256_prep(key, klen, &ictx, &octx);
+  enlng_sha_update(&ictx, msg, mlen);
+  enlng_sha_final(&ictx, inner);
+  enlng_sha_update(&octx, inner, 32u);
+  enlng_sha_final(&octx, out);
+  enlng_zeroize(inner, sizeof(inner));
+}
+
+static inline EnlngVal enlng_builtin_sha256(EnlngVal input) {
+  const uint8_t *m = NULL;
+  size_t len = 0;
+  enlng_as_byte_slice("sha256", input, &m, &len);
+  uint8_t digest[32];
+  enlng_sha256_raw(m, len, digest);
+  return enlng_hex_lower(digest, 32u);
+}
+
+static inline EnlngVal enlng_builtin_random_bytes(EnlngVal n_val) {
+  int64_t n = enlng_need_whole("random_bytes", n_val);
+  if (n < 0 || (uint64_t)n > (uint64_t)(16u * 1024u * 1024u))
+    enlng_throw("random_bytes: length must be between 0 and 16777216.");
+  if (n == 0)
+    return enlng_make_bytes(enlng_bytes_create(0));
+  EnlngBytes *out = enlng_bytes_create((size_t)n);
+#if defined(_WIN32)
+  typedef LONG (WINAPI *EnlngBCryptGenRandomFn)(void *, unsigned char *,
+                                                unsigned long, unsigned long);
+  typedef BOOLEAN (WINAPI *EnlngRtlGenRandomFn)(void *, unsigned long);
+  static EnlngBCryptGenRandomFn fn_bcrypt = NULL;
+  static EnlngRtlGenRandomFn fn_rtl = NULL;
+  static int rng_init = 0;
+  if (!rng_init) {
+    HMODULE hb = GetModuleHandleA("bcrypt.dll");
+    if (!hb)
+      hb = LoadLibraryA("bcrypt.dll");
+    if (hb) {
+      union { FARPROC fp; EnlngBCryptGenRandomFn fn; } u;
+      u.fp = GetProcAddress(hb, "BCryptGenRandom");
+      fn_bcrypt = u.fn;
+    }
+    if (!fn_bcrypt) {
+      HMODULE ha = GetModuleHandleA("advapi32.dll");
+      if (!ha)
+        ha = LoadLibraryA("advapi32.dll");
+      if (ha) {
+        union { FARPROC fp; EnlngRtlGenRandomFn fn; } u;
+        u.fp = GetProcAddress(ha, "SystemFunction036");
+        fn_rtl = u.fn;
+      }
+    }
+    rng_init = 1;
+  }
+  bool ok = false;
+  if (fn_bcrypt) {
+    ok = fn_bcrypt(NULL, (unsigned char *)out->data, (unsigned long)n, 0x00000002u) == 0;
+  } else if (fn_rtl) {
+    ok = fn_rtl(out->data, (unsigned long)n) != 0;
+  }
+  if (!ok)
+    enlng_throw("random_bytes: OS cryptographic RNG failed.");
+#elif defined(__EMSCRIPTEN__)
+  size_t off = 0;
+  while (off < (size_t)n) {
+    size_t chunk = (size_t)n - off;
+    if (chunk > 256u)
+      chunk = 256u;
+    if (getentropy(out->data + off, chunk) != 0)
+      enlng_throw("random_bytes: cryptographic RNG unavailable.");
+    off += chunk;
+  }
+#else
+  size_t off = 0;
+#if defined(__linux__) && defined(SYS_getrandom)
+  int use_urandom = 0;
+  while (off < (size_t)n) {
+    long r = syscall(SYS_getrandom, out->data + off, (size_t)n - off, 0u);
+    if (r > 0) {
+      off += (size_t)r;
+    } else if (r < 0 && errno == EINTR) {
+      continue;
+    } else if (r < 0 && errno == ENOSYS) {
+      use_urandom = 1;
+      break;
+    } else {
+      enlng_throw("random_bytes: getrandom failed.");
+    }
+  }
+  if (use_urandom) {
+#endif
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0)
+      enlng_throw("random_bytes: could not open /dev/urandom.");
+    while (off < (size_t)n) {
+      ssize_t r = read(fd, out->data + off, (size_t)n - off);
+      if (r > 0) {
+        off += (size_t)r;
+      } else if (r < 0 && errno == EINTR) {
+        continue;
+      } else {
+        close(fd);
+        enlng_throw("random_bytes: failed reading /dev/urandom.");
+      }
+    }
+    close(fd);
+#if defined(__linux__) && defined(SYS_getrandom)
+  }
+#endif
+#endif
+  return enlng_make_bytes(out);
+}
+
+static inline EnlngVal enlng_builtin_hmac_sha256(EnlngVal key_val, EnlngVal msg_val) {
+  const uint8_t *key = NULL, *msg = NULL;
+  size_t klen = 0, mlen = 0;
+  enlng_as_byte_slice("hmac_sha256", key_val, &key, &klen);
+  enlng_as_byte_slice("hmac_sha256", msg_val, &msg, &mlen);
+  uint8_t mac[32];
+  enlng_hmac_sha256_raw(key, klen, msg, mlen, mac);
+  EnlngVal res = enlng_hex_lower(mac, 32u);
+  enlng_zeroize(mac, sizeof(mac));
+  return res;
+}
+
+static inline EnlngVal enlng_builtin_pbkdf2_sha256(EnlngVal pass_val,
+                                                   EnlngVal salt_val,
+                                                   EnlngVal iter_val,
+                                                   EnlngVal dklen_val) {
+  const uint8_t *pass = NULL, *salt = NULL;
+  size_t pass_len = 0, salt_len = 0;
+  enlng_as_byte_slice("pbkdf2_sha256", pass_val, &pass, &pass_len);
+  enlng_as_byte_slice("pbkdf2_sha256", salt_val, &salt, &salt_len);
+  int64_t iters = enlng_need_whole("pbkdf2_sha256", iter_val);
+  int64_t dk_len_i = enlng_need_whole("pbkdf2_sha256", dklen_val);
+  if (iters < 1 || iters > 10000000)
+    enlng_throw("pbkdf2_sha256: iterations must be between 1 and 10000000.");
+  if (dk_len_i < 1 || dk_len_i > 65536)
+    enlng_throw("pbkdf2_sha256: dk_len must be between 1 and 65536.");
+  size_t dk_len = (size_t)dk_len_i;
+  uint8_t *dk = (uint8_t *)malloc(dk_len);
+  if (!dk)
+    enlng_out_of_memory(dk_len);
+  EnlngSha ictx_base, octx_base;
+  enlng_hmac_sha256_prep(pass, pass_len, &ictx_base, &octx_base);
+  size_t blocks = (dk_len + 31u) / 32u;
+  size_t pos = 0;
+  for (size_t blk = 1; blk <= blocks; blk++) {
+    uint8_t ctr[4];
+    ctr[0] = (uint8_t)((blk >> 24) & 0xFFu);
+    ctr[1] = (uint8_t)((blk >> 16) & 0xFFu);
+    ctr[2] = (uint8_t)((blk >> 8) & 0xFFu);
+    ctr[3] = (uint8_t)(blk & 0xFFu);
+    uint8_t u[32], t[32], inner[32];
+    EnlngSha ictx = ictx_base;
+    EnlngSha octx = octx_base;
+    if (salt_len > 0 && salt)
+      enlng_sha_update(&ictx, salt, salt_len);
+    enlng_sha_update(&ictx, ctr, 4u);
+    enlng_sha_final(&ictx, inner);
+    enlng_sha_update(&octx, inner, 32u);
+    enlng_sha_final(&octx, u);
+    memcpy(t, u, 32u);
+    for (int64_t j = 1; j < iters; j++) {
+      ictx = ictx_base;
+      octx = octx_base;
+      enlng_sha_update(&ictx, u, 32u);
+      enlng_sha_final(&ictx, inner);
+      enlng_sha_update(&octx, inner, 32u);
+      enlng_sha_final(&octx, u);
+      for (size_t k = 0; k < 32u; k++)
+        t[k] ^= u[k];
+    }
+    size_t take = dk_len - pos;
+    if (take > 32u)
+      take = 32u;
+    memcpy(dk + pos, t, take);
+    pos += take;
+    enlng_zeroize(u, sizeof(u));
+    enlng_zeroize(t, sizeof(t));
+    enlng_zeroize(inner, sizeof(inner));
+  }
+  enlng_zeroize(&ictx_base, sizeof(ictx_base));
+  enlng_zeroize(&octx_base, sizeof(octx_base));
+  EnlngVal res = enlng_hex_lower(dk, dk_len);
+  enlng_zeroize(dk, dk_len);
+  free(dk);
+  return res;
+}
+
+static inline EnlngVal enlng_builtin_secure_equal(EnlngVal a_val, EnlngVal b_val) {
+  const uint8_t *pa = NULL, *pb = NULL;
+  size_t la = 0, lb = 0;
+  enlng_as_byte_slice("secure_equal", a_val, &pa, &la);
+  enlng_as_byte_slice("secure_equal", b_val, &pb, &lb);
+  if (a_val.type != b_val.type)
+    return enlng_make_bool(false);
+  size_t n = la > lb ? la : lb;
+  volatile uint8_t diff = (uint8_t)(la != lb ? 1u : 0u);
+  for (size_t i = 0; i < n; i++) {
+    uint8_t ca = (i < la && pa) ? pa[i] : 0u;
+    uint8_t cb = (i < lb && pb) ? pb[i] : 0u;
+    diff |= (uint8_t)(ca ^ cb);
+  }
+  return enlng_make_bool(diff == 0);
+}
+
+static inline EnlngVal enlng_builtin_crc32(EnlngVal data_val) {
+  const uint8_t *p = NULL;
+  size_t len = 0;
+  enlng_as_byte_slice("crc32", data_val, &p, &len);
+  uint32_t crc = 0xFFFFFFFFu;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= (uint32_t)p[i];
+    for (int b = 0; b < 8; b++) {
+      uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
+      crc = (crc >> 1) ^ (0xEDB88320u & mask);
+    }
+  }
+  crc ^= 0xFFFFFFFFu;
+  return enlng_make_int((int64_t)crc);
 }
 
 static inline EnlngVal enlng_builtin_hex_encode(EnlngVal text) {
@@ -5149,6 +6267,8 @@ static inline EnlngVal enlng_builtin_is_kind(EnlngVal v, EnlngVal kind) {
     r = v.type == ENLNG_VAL_MAP;
   else if (strcmp(k, "function") == 0)
     r = v.type == ENLNG_VAL_FUNC;
+  else if (strcmp(k, "bytes") == 0)
+    r = v.type == ENLNG_VAL_BYTES;
   return enlng_make_bool(r);
 }
 
@@ -5760,6 +6880,327 @@ static inline EnlngVal enlng_builtin_write_data(EnlngVal data, EnlngVal path) {
   return enlng_make_null();
 }
 
+static inline EnlngBytes *enlng_need_bytes(const char *fn, EnlngVal v) {
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes)
+    return v.as.bytes;
+  char msg[200];
+  snprintf(msg, sizeof(msg), "'%s' needs bytes, but got %s.", fn, enlng_kind(v));
+  enlng_throw(msg);
+  return NULL;
+}
+
+static inline EnlngVal enlng_builtin_bytes_new(EnlngVal n_val) {
+  int64_t n = enlng_need_whole("bytes_new", n_val);
+  if (n < 0)
+    enlng_throw("bytes_new: length cannot be negative.");
+  if ((uint64_t)n > (uint64_t)ENLNG_BYTES_MAX_CAP)
+    enlng_throw("bytes_new: length exceeds the 256 MB size limit.");
+  return enlng_make_bytes(enlng_bytes_create((size_t)n));
+}
+
+static inline EnlngVal enlng_builtin_bytes_from_text(EnlngVal text) {
+  const char *s = enlng_need_text("bytes_from_text", text);
+  size_t len = enlng_str_len(s);
+  if (len > ENLNG_BYTES_MAX_CAP)
+    enlng_throw("bytes_from_text: text exceeds the 256 MB size limit.");
+  EnlngBytes *b = enlng_bytes_create(len);
+  if (len > 0 && s)
+    memcpy(b->data, s, len);
+  return enlng_make_bytes(b);
+}
+
+static inline EnlngVal enlng_builtin_bytes_to_text(EnlngVal buf) {
+  EnlngBytes *b = enlng_need_bytes("bytes_to_text", buf);
+  return enlng_make_string_len((const char *)b->data, b->len);
+}
+
+static inline EnlngVal enlng_builtin_bytes_len(EnlngVal buf) {
+  EnlngBytes *b = enlng_need_bytes("bytes_len", buf);
+  return enlng_make_int((int64_t)b->len);
+}
+
+static inline EnlngVal enlng_builtin_bytes_get(EnlngVal buf, EnlngVal idx_val) {
+  EnlngBytes *b = enlng_need_bytes("bytes_get", buf);
+  int64_t idx = enlng_need_whole("bytes_get", idx_val);
+  if (idx < 0 || (uint64_t)idx >= (uint64_t)b->len)
+    enlng_throw("bytes_get: index out of range.");
+  return enlng_make_int((int64_t)b->data[idx]);
+}
+
+static inline EnlngVal enlng_builtin_bytes_set(EnlngVal buf, EnlngVal idx_val,
+                                               EnlngVal byte_val) {
+  EnlngBytes *b = enlng_need_bytes("bytes_set", buf);
+  if (b->frozen)
+    enlng_frozen_refuse();
+  int64_t idx = enlng_need_whole("bytes_set", idx_val);
+  if (idx < 0 || (uint64_t)idx >= (uint64_t)b->len)
+    enlng_throw("bytes_set: index out of range.");
+  int64_t v = enlng_need_whole("bytes_set", byte_val);
+  if (v < 0 || v > 255)
+    enlng_throw("bytes_set: byte value must be a whole number from 0 to 255.");
+  b->data[idx] = (uint8_t)v;
+  return buf;
+}
+
+static inline EnlngVal enlng_builtin_bytes_slice(EnlngVal buf, EnlngVal start_val,
+                                                 EnlngVal end_val) {
+  EnlngBytes *b = enlng_need_bytes("bytes_slice", buf);
+  int64_t start = enlng_need_whole("bytes_slice", start_val);
+  int64_t end = enlng_need_whole("bytes_slice", end_val);
+  if (start < 0 || end < start || (uint64_t)end > (uint64_t)b->len)
+    enlng_throw("bytes_slice: slice bounds out of range.");
+  size_t n = (size_t)(end - start);
+  EnlngBytes *out = enlng_bytes_create(n);
+  if (n > 0 && b->data)
+    memcpy(out->data, b->data + start, n);
+  return enlng_make_bytes(out);
+}
+
+static inline EnlngVal enlng_builtin_bytes_concat(EnlngVal a_val, EnlngVal b_val) {
+  EnlngBytes *a = enlng_need_bytes("bytes_concat", a_val);
+  EnlngBytes *b = enlng_need_bytes("bytes_concat", b_val);
+  if (a->len > ENLNG_BYTES_MAX_CAP || b->len > ENLNG_BYTES_MAX_CAP - a->len)
+    enlng_throw("bytes_concat: combined length exceeds the 256 MB size limit.");
+  size_t total = a->len + b->len;
+  EnlngBytes *out = enlng_bytes_create(total);
+  if (a->len > 0 && a->data)
+    memcpy(out->data, a->data, a->len);
+  if (b->len > 0 && b->data)
+    memcpy(out->data + a->len, b->data, b->len);
+  return enlng_make_bytes(out);
+}
+
+static inline EnlngVal enlng_builtin_bytes_read_file(EnlngVal path) {
+  char msg[300];
+  const char *p = enlng_need_text("bytes_read_file", path);
+  FILE *f = fopen(p, "rb");
+  if (!f) {
+    snprintf(msg, sizeof(msg), "Could not open the file '%s'.", p);
+    enlng_throw(msg);
+  }
+  if (fseek(f, 0, SEEK_END) == 0) {
+    long sz = ftell(f);
+    if (sz >= 0 && fseek(f, 0, SEEK_SET) == 0) {
+      if ((uint64_t)sz > (uint64_t)ENLNG_BYTES_MAX_CAP) {
+        fclose(f);
+        enlng_throw("bytes_read_file: file exceeds the 256 MB size limit.");
+      }
+      size_t want = (size_t)sz;
+      EnlngBytes *out = enlng_bytes_create(want);
+      size_t got = 0;
+      while (got < want) {
+        size_t n = fread(out->data + got, 1, want - got, f);
+        if (n == 0)
+          break;
+        got += n;
+      }
+      if (ferror(f)) {
+        fclose(f);
+        enlng_throw("bytes_read_file: error reading file.");
+      }
+      out->len = got;
+      fclose(f);
+      return enlng_make_bytes(out);
+    }
+  }
+  rewind(f);
+  size_t cap = 0, len = 0;
+  uint8_t *buf = NULL;
+  uint8_t chunk[4096];
+  size_t n;
+  while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+    if (len > ENLNG_BYTES_MAX_CAP || n > ENLNG_BYTES_MAX_CAP - len) {
+      free(buf);
+      fclose(f);
+      enlng_throw("bytes_read_file: file exceeds the 256 MB size limit.");
+    }
+    if (len + n > cap) {
+      size_t ncap = cap ? cap * 2 : 4096;
+      if (ncap < len + n)
+        ncap = len + n;
+      if (ncap > ENLNG_BYTES_MAX_CAP)
+        ncap = ENLNG_BYTES_MAX_CAP;
+      uint8_t *nb = (uint8_t *)realloc(buf, ncap);
+      if (!nb) {
+        free(buf);
+        fclose(f);
+        enlng_out_of_memory(ncap);
+      }
+      buf = nb;
+      cap = ncap;
+    }
+    memcpy(buf + len, chunk, n);
+    len += n;
+  }
+  if (ferror(f)) {
+    free(buf);
+    fclose(f);
+    enlng_throw("bytes_read_file: error reading file.");
+  }
+  fclose(f);
+  EnlngBytes *out = enlng_bytes_create(len);
+  if (len > 0 && buf)
+    memcpy(out->data, buf, len);
+  free(buf);
+  return enlng_make_bytes(out);
+}
+
+static inline EnlngVal enlng_builtin_bytes_write_file(EnlngVal buf_val,
+                                                      EnlngVal path_val) {
+  char msg[300];
+  EnlngBytes *b = enlng_need_bytes("bytes_write_file", buf_val);
+  const char *p = enlng_need_text("bytes_write_file", path_val);
+  FILE *f = fopen(p, "wb");
+  if (!f) {
+    snprintf(msg, sizeof(msg), "Could not write the file '%s'.", p);
+    enlng_throw(msg);
+  }
+  if (b->len > 0 && b->data) {
+    size_t written = 0;
+    while (written < b->len) {
+      size_t n = fwrite(b->data + written, 1, b->len - written, f);
+      if (n == 0) {
+        fclose(f);
+        enlng_throw("bytes_write_file: write error.");
+      }
+      written += n;
+    }
+  }
+  if (fclose(f) != 0)
+    enlng_throw("bytes_write_file: close error.");
+  return enlng_make_bool(true);
+}
+
+static inline EnlngVal enlng_builtin_bytes_to_hex(EnlngVal buf) {
+  static const char hex[] = "0123456789abcdef";
+  EnlngBytes *b = enlng_need_bytes("bytes_to_hex", buf);
+  if (b->len == 0)
+    return enlng_make_string("");
+  EnlngVal out = enlng_alloc_string(b->len * 2u);
+  for (size_t i = 0; i < b->len; i++) {
+    uint8_t byte = b->data[i];
+    out.as.s[i * 2u] = hex[(byte >> 4) & 0x0Fu];
+    out.as.s[i * 2u + 1u] = hex[byte & 0x0Fu];
+  }
+  return out;
+}
+
+static inline int enlng_hex_nibble(unsigned char c) {
+  if (c >= '0' && c <= '9') return (int)(c - '0');
+  if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+  if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+  return -1;
+}
+
+static inline EnlngVal enlng_builtin_bytes_from_hex(EnlngVal text) {
+  const char *s = enlng_need_text("bytes_from_hex", text);
+  size_t slen = enlng_str_len(s);
+  if (slen == 0)
+    return enlng_make_bytes(enlng_bytes_create(0));
+  if (strlen(s) != slen || (slen & 1u) != 0)
+    enlng_throw("bytes_from_hex: hex text must have an even number of characters.");
+  size_t out_len = slen / 2u;
+  if (out_len > ENLNG_BYTES_MAX_CAP)
+    enlng_throw("bytes_from_hex: decoded length exceeds 256 MB limit.");
+  for (size_t i = 0; i < slen; i++) {
+    if (enlng_hex_nibble((unsigned char)s[i]) < 0)
+      enlng_throw("bytes_from_hex: invalid hex character.");
+  }
+  EnlngBytes *out = enlng_bytes_create(out_len);
+  for (size_t i = 0; i < out_len; i++) {
+    int hi = enlng_hex_nibble((unsigned char)s[i * 2u]);
+    int lo = enlng_hex_nibble((unsigned char)s[i * 2u + 1u]);
+    out->data[i] = (uint8_t)((hi << 4) | lo);
+  }
+  return enlng_make_bytes(out);
+}
+
+static inline EnlngVal enlng_builtin_bytes_to_base64(EnlngVal buf) {
+  static const char tb[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  EnlngBytes *b = enlng_need_bytes("bytes_to_base64", buf);
+  if (b->len == 0)
+    return enlng_make_string("");
+  size_t out_len = ((b->len + 2u) / 3u) * 4u;
+  EnlngVal out = enlng_alloc_string(out_len);
+  size_t o = 0;
+  for (size_t i = 0; i < b->len; i += 3u) {
+    uint32_t v = (uint32_t)b->data[i] << 16;
+    if (i + 1u < b->len) v |= (uint32_t)b->data[i + 1u] << 8;
+    if (i + 2u < b->len) v |= (uint32_t)b->data[i + 2u];
+    out.as.s[o++] = tb[(v >> 18) & 63u];
+    out.as.s[o++] = tb[(v >> 12) & 63u];
+    out.as.s[o++] = (i + 1u < b->len) ? tb[(v >> 6) & 63u] : '=';
+    out.as.s[o++] = (i + 2u < b->len) ? tb[v & 63u] : '=';
+  }
+  return out;
+}
+
+static inline int enlng_b64_val(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+  if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+  if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+static inline EnlngVal enlng_builtin_bytes_from_base64(EnlngVal text) {
+  const char *s = enlng_need_text("bytes_from_base64", text);
+  size_t n = enlng_str_len(s);
+  if (n == 0)
+    return enlng_make_bytes(enlng_bytes_create(0));
+  if (strlen(s) != n || (n % 4u) != 0)
+    enlng_throw("bytes_from_base64: invalid base64 length.");
+  size_t pad = 0;
+  if (s[n - 1u] == '=') {
+    pad++;
+    if (s[n - 2u] == '=')
+      pad++;
+  }
+  size_t out_len = (n / 4u) * 3u - pad;
+  if (out_len > ENLNG_BYTES_MAX_CAP)
+    enlng_throw("bytes_from_base64: decoded length exceeds 256 MB limit.");
+  for (size_t i = 0; i < n; i += 4u) {
+    int v0 = enlng_b64_val((unsigned char)s[i]);
+    int v1 = enlng_b64_val((unsigned char)s[i + 1u]);
+    if (v0 < 0 || v1 < 0)
+      enlng_throw("bytes_from_base64: invalid base64 character.");
+    unsigned char c2 = (unsigned char)s[i + 2u];
+    unsigned char c3 = (unsigned char)s[i + 3u];
+    if (c2 == '=') {
+      if (c3 != '=' || i + 4u != n)
+        enlng_throw("bytes_from_base64: invalid base64 padding.");
+    } else {
+      if (enlng_b64_val(c2) < 0)
+        enlng_throw("bytes_from_base64: invalid base64 character.");
+      if (c3 == '=') {
+        if (i + 4u != n)
+          enlng_throw("bytes_from_base64: invalid base64 padding.");
+      } else if (enlng_b64_val(c3) < 0) {
+        enlng_throw("bytes_from_base64: invalid base64 character.");
+      }
+    }
+  }
+  EnlngBytes *out = enlng_bytes_create(out_len);
+  size_t o = 0;
+  for (size_t i = 0; i < n; i += 4u) {
+    uint32_t v0 = (uint32_t)enlng_b64_val((unsigned char)s[i]);
+    uint32_t v1 = (uint32_t)enlng_b64_val((unsigned char)s[i + 1u]);
+    unsigned char c2 = (unsigned char)s[i + 2u];
+    unsigned char c3 = (unsigned char)s[i + 3u];
+    uint32_t v2 = (c2 == '=') ? 0u : (uint32_t)enlng_b64_val(c2);
+    uint32_t v3 = (c3 == '=') ? 0u : (uint32_t)enlng_b64_val(c3);
+    uint32_t acc = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    out->data[o++] = (uint8_t)((acc >> 16) & 0xFFu);
+    if (c2 != '=')
+      out->data[o++] = (uint8_t)((acc >> 8) & 0xFFu);
+    if (c3 != '=')
+      out->data[o++] = (uint8_t)(acc & 0xFFu);
+  }
+  return enlng_make_bytes(out);
+}
+
 /* --- Network ----------------------------------------------------------- */
 #if defined(__EMSCRIPTEN__)
 static inline int64_t enlng_net_unavailable(void) {
@@ -5778,10 +7219,8 @@ typedef int64_t enlng_sock_t;
 #define enlng_sk_recv(s, b, n) (-1)
 #define enlng_sk_close(s) (0)
 #define enlng_sk_reuse(s) ((void)0)
-#define enlng_sk_host(h) ((struct hostent *)NULL)
 #define enlng_sk_htons(p) (p)
 struct sockaddr_in { int sin_family; int sin_port; struct { uint32_t s_addr; } sin_addr; };
-struct hostent { char **h_addr_list; };
 #define AF_INET 2
 #define SOCK_STREAM 1
 #define INADDR_ANY 0
@@ -5790,6 +7229,53 @@ struct hostent { char **h_addr_list; };
    program needs an extra library to build. */
 typedef SOCKET enlng_sock_t;
 #define ENLNG_BAD_SOCK INVALID_SOCKET
+#define ENLNG_AF_UNSPEC 0
+#define ENLNG_AF_INET 2
+#define ENLNG_AF_INET6 23
+#define ENLNG_SOCK_STREAM 1
+#define ENLNG_SOCK_DGRAM 2
+#define ENLNG_SO_RCVTIMEO 0x1006
+#define ENLNG_SO_SNDTIMEO 0x1005
+#define ENLNG_POLLERR 0x0001
+#define ENLNG_POLLHUP 0x0002
+#define ENLNG_POLLNVAL 0x0004
+#define ENLNG_POLLRDNORM 0x0100
+#define ENLNG_POLLRDBAND 0x0200
+#define ENLNG_POLLIN (ENLNG_POLLRDNORM | ENLNG_POLLRDBAND)
+#define ENLNG_WSAEWOULDBLOCK 10035
+#define ENLNG_WSAECONNRESET 10054
+#define ENLNG_WSAETIMEDOUT 10060
+
+typedef struct EnlngAddrInfo {
+  int ai_flags;
+  int ai_family;
+  int ai_socktype;
+  int ai_protocol;
+  size_t ai_addrlen;
+  char *ai_canonname;
+  struct sockaddr *ai_addr;
+  struct EnlngAddrInfo *ai_next;
+} EnlngAddrInfo;
+
+typedef struct EnlngWSAPollFd {
+  SOCKET fd;
+  short events;
+  short revents;
+} EnlngWSAPollFd;
+
+typedef struct EnlngSockAddrStorage {
+  short ss_family;
+  char __pad[126];
+} EnlngSockAddrStorage;
+
+typedef struct EnlngSockAddrIn6 {
+  short sin6_family;
+  uint16_t sin6_port;
+  uint32_t sin6_flowinfo;
+  uint8_t sin6_addr[16];
+  uint32_t sin6_scope_id;
+} EnlngSockAddrIn6;
+
 static struct {
   int ready;
   int(WINAPI *startup)(WORD, void *);
@@ -5800,17 +7286,32 @@ static struct {
   int(WINAPI *connect_)(SOCKET, const struct sockaddr *, int);
   int(WINAPI *send_)(SOCKET, const char *, int, int);
   int(WINAPI *recv_)(SOCKET, char *, int, int);
+  int(WINAPI *sendto_)(SOCKET, const char *, int, int, const struct sockaddr *, int);
+  int(WINAPI *recvfrom_)(SOCKET, char *, int, int, struct sockaddr *, int *);
   int(WINAPI *close_)(SOCKET);
   int(WINAPI *setopt_)(SOCKET, int, int, const char *, int);
   struct hostent *(WINAPI *host_)(const char *);
+  int(WINAPI *getaddrinfo_)(const char *, const char *, const EnlngAddrInfo *,
+                            EnlngAddrInfo **);
+  void(WINAPI *freeaddrinfo_)(EnlngAddrInfo *);
+  int(WINAPI *poll_)(EnlngWSAPollFd *, ULONG, int);
+  int(WINAPI *select_)(int, fd_set *, fd_set *, fd_set *, const struct timeval *);
+  const char *(WINAPI *inet_ntop_)(int, const void *, char *, size_t);
+  int(WINAPI *last_err_)(void);
 } enlng_ws;
+
 static inline int64_t enlng_net_ready(void) {
   if (enlng_ws.ready)
     return 0;
   HMODULE h = LoadLibraryA("ws2_32.dll");
   if (!h)
     enlng_throw("Could not load the network library (ws2_32.dll).");
-#define ENLNG_WS_LOAD(field, name) *(FARPROC *)&enlng_ws.field = GetProcAddress(h, name)
+#define ENLNG_WS_LOAD(field, name)                                            \
+  do {                                                                        \
+    union { FARPROC fp; void *p; } u_;                                        \
+    u_.fp = GetProcAddress(h, name);                                          \
+    *(void **)&enlng_ws.field = u_.p;                                         \
+  } while (0)
   ENLNG_WS_LOAD(startup, "WSAStartup");
   ENLNG_WS_LOAD(socket_, "socket");
   ENLNG_WS_LOAD(bind_, "bind");
@@ -5819,9 +7320,17 @@ static inline int64_t enlng_net_ready(void) {
   ENLNG_WS_LOAD(connect_, "connect");
   ENLNG_WS_LOAD(send_, "send");
   ENLNG_WS_LOAD(recv_, "recv");
+  ENLNG_WS_LOAD(sendto_, "sendto");
+  ENLNG_WS_LOAD(recvfrom_, "recvfrom");
   ENLNG_WS_LOAD(close_, "closesocket");
   ENLNG_WS_LOAD(setopt_, "setsockopt");
   ENLNG_WS_LOAD(host_, "gethostbyname");
+  ENLNG_WS_LOAD(getaddrinfo_, "getaddrinfo");
+  ENLNG_WS_LOAD(freeaddrinfo_, "freeaddrinfo");
+  ENLNG_WS_LOAD(poll_, "WSAPoll");
+  ENLNG_WS_LOAD(select_, "select");
+  ENLNG_WS_LOAD(inet_ntop_, "inet_ntop");
+  ENLNG_WS_LOAD(last_err_, "WSAGetLastError");
 #undef ENLNG_WS_LOAD
   char wsa[512];
   if (!enlng_ws.startup || enlng_ws.startup(MAKEWORD(2, 2), wsa) != 0)
@@ -5843,8 +7352,8 @@ static inline int64_t enlng_net_ready(void) {
     int one_ = 1;                                                             \
     enlng_ws.setopt_(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one_, sizeof(one_)); \
   } while (0)
-#define enlng_sk_host(h) enlng_ws.host_(h)
 #define enlng_sk_htons(p) ((uint16_t)((((p) & 0xFF) << 8) | (((p) >> 8) & 0xFF)))
+#define enlng_sk_ntohs(p) enlng_sk_htons(p)
 #else
 typedef int enlng_sock_t;
 #define ENLNG_BAD_SOCK (-1)
@@ -5862,8 +7371,8 @@ typedef int enlng_sock_t;
     int one_ = 1;                                                             \
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one_, sizeof(one_));             \
   } while (0)
-#define enlng_sk_host(h) gethostbyname(h)
 #define enlng_sk_htons(p) htons(p)
+#define enlng_sk_ntohs(p) ntohs(p)
 #endif
 
 static inline int enlng_need_port(EnlngVal port) {
@@ -5896,7 +7405,7 @@ static inline EnlngVal enlng_builtin_net_listen(EnlngVal port) {
   a.sin_port = enlng_sk_htons(p);
   a.sin_addr.s_addr = INADDR_ANY;
   if (enlng_sk_bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 ||
-      enlng_sk_listen(s, 16) != 0) {
+      enlng_sk_listen(s, 128) != 0) {
     enlng_sk_close(s);
     char msg[200];
     snprintf(msg, sizeof(msg), "Could not listen on port %d. Another program may be using it.", p);
@@ -5917,34 +7426,130 @@ static inline EnlngVal enlng_builtin_net_accept(EnlngVal server) {
   return enlng_make_int((int64_t)c);
 }
 
+static inline int enlng_sock_set_timeout_ms(enlng_sock_t c, int64_t ms) {
+  if (ms < 0)
+    ms = 0;
+#if defined(__EMSCRIPTEN__)
+  (void)c;
+  return -1;
+#elif defined(_WIN32)
+  DWORD tv = (ms > 0x7fffffffLL) ? 0x7fffffffu : (DWORD)ms;
+  if (enlng_ws.setopt_(c, SOL_SOCKET, ENLNG_SO_RCVTIMEO, (const char *)&tv,
+                       (int)sizeof(tv)) != 0 ||
+      enlng_ws.setopt_(c, SOL_SOCKET, ENLNG_SO_SNDTIMEO, (const char *)&tv,
+                       (int)sizeof(tv)) != 0) {
+    return -1;
+  }
+  return 0;
+#else
+  struct timeval tv;
+  tv.tv_sec = (long)(ms / 1000);
+  tv.tv_usec = (long)((ms % 1000) * 1000);
+  if (setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+      setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+    return -1;
+  }
+  return 0;
+#endif
+}
+
+static inline enlng_sock_t enlng_connect_tcp_host_port(const char *host, int p,
+                                                       int *dns_failed) {
+  char port_str[16];
+  snprintf(port_str, sizeof(port_str), "%d", p);
+  *dns_failed = 0;
+#if defined(__EMSCRIPTEN__)
+  (void)host;
+  return ENLNG_BAD_SOCK;
+#elif defined(_WIN32)
+  if (enlng_ws.getaddrinfo_ && enlng_ws.freeaddrinfo_) {
+    EnlngAddrInfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = ENLNG_AF_UNSPEC;
+    hints.ai_socktype = ENLNG_SOCK_STREAM;
+    EnlngAddrInfo *res = NULL;
+    if (enlng_ws.getaddrinfo_(host, port_str, &hints, &res) != 0 || !res) {
+      *dns_failed = 1;
+      return ENLNG_BAD_SOCK;
+    }
+    enlng_sock_t s = ENLNG_BAD_SOCK;
+    for (EnlngAddrInfo *ai = res; ai; ai = ai->ai_next) {
+      s = enlng_sk_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+      if (s == ENLNG_BAD_SOCK)
+        continue;
+      enlng_wait_begin();
+      int rc = enlng_sk_connect(s, ai->ai_addr, (int)ai->ai_addrlen);
+      enlng_wait_end();
+      if (rc == 0)
+        break;
+      enlng_sk_close(s);
+      s = ENLNG_BAD_SOCK;
+    }
+    enlng_ws.freeaddrinfo_(res);
+    return s;
+  }
+  struct hostent *he = enlng_ws.host_ ? enlng_ws.host_(host) : NULL;
+  if (!he || !he->h_addr_list || !he->h_addr_list[0]) {
+    *dns_failed = 1;
+    return ENLNG_BAD_SOCK;
+  }
+  enlng_sock_t s = enlng_sk_socket(AF_INET, SOCK_STREAM, 0);
+  if (s == ENLNG_BAD_SOCK)
+    return ENLNG_BAD_SOCK;
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof(a));
+  a.sin_family = AF_INET;
+  a.sin_port = enlng_sk_htons(p);
+  memcpy(&a.sin_addr, he->h_addr_list[0], 4);
+  enlng_wait_begin();
+  int rc = enlng_sk_connect(s, (struct sockaddr *)&a, sizeof(a));
+  enlng_wait_end();
+  if (rc != 0) {
+    enlng_sk_close(s);
+    return ENLNG_BAD_SOCK;
+  }
+  return s;
+#else
+  struct addrinfo hints, *res = NULL;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
+    *dns_failed = 1;
+    return ENLNG_BAD_SOCK;
+  }
+  enlng_sock_t s = ENLNG_BAD_SOCK;
+  for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    s = enlng_sk_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (s == ENLNG_BAD_SOCK)
+      continue;
+    enlng_wait_begin();
+    int rc = enlng_sk_connect(s, ai->ai_addr, ai->ai_addrlen);
+    enlng_wait_end();
+    if (rc == 0)
+      break;
+    enlng_sk_close(s);
+    s = ENLNG_BAD_SOCK;
+  }
+  freeaddrinfo(res);
+  return s;
+#endif
+}
+
 /* connect to "example.com" at port 80 */
 static inline EnlngVal enlng_builtin_net_connect(EnlngVal host, EnlngVal port) {
   int p = enlng_need_port(port);
   if (host.type != ENLNG_VAL_STRING || !host.as.s)
     enlng_throw("'connect to' needs the name of a computer as text.");
   ENLNG_NET_OK();
-  struct hostent *he = enlng_sk_host(host.as.s);
-  char msg[300];
-  if (!he || !he->h_addr_list || !he->h_addr_list[0]) {
-    snprintf(msg, sizeof(msg), "Could not find the computer '%s'.", host.as.s);
-    enlng_throw(msg);
-  }
-  enlng_sock_t s = enlng_sk_socket(AF_INET, SOCK_STREAM, 0);
-  struct sockaddr_in a;
-  memset(&a, 0, sizeof(a));
-  a.sin_family = AF_INET;
-  a.sin_port = enlng_sk_htons(p);
-  memcpy(&a.sin_addr, he->h_addr_list[0], 4);
-  int failed = s == ENLNG_BAD_SOCK;
-  if (!failed) {
-    enlng_wait_begin();
-    failed = enlng_sk_connect(s, (struct sockaddr *)&a, sizeof(a)) != 0;
-    enlng_wait_end();
-  }
-  if (failed) {
-    if (s != ENLNG_BAD_SOCK)
-      enlng_sk_close(s);
-    snprintf(msg, sizeof(msg), "Could not connect to '%s' at port %d.", host.as.s, p);
+  int dns_failed = 0;
+  enlng_sock_t s = enlng_connect_tcp_host_port(host.as.s, p, &dns_failed);
+  if (s == ENLNG_BAD_SOCK) {
+    char msg[300];
+    if (dns_failed)
+      snprintf(msg, sizeof(msg), "Could not find the computer '%s'.", host.as.s);
+    else
+      snprintf(msg, sizeof(msg), "Could not connect to '%s' at port %d.", host.as.s, p);
     enlng_throw(msg);
   }
   return enlng_make_int((int64_t)s);
@@ -5982,8 +7587,1285 @@ static inline EnlngVal enlng_builtin_net_receive(EnlngVal conn) {
 /* close the client */
 static inline EnlngVal enlng_builtin_net_close(EnlngVal conn) {
   enlng_sock_t c = enlng_need_conn("close", conn);
+  ENLNG_NET_OK();
   enlng_sk_close(c);
   return enlng_make_null();
+}
+
+static inline EnlngVal enlng_builtin_net_set_timeout(EnlngVal conn,
+                                                     EnlngVal timeout_val) {
+  enlng_sock_t c = enlng_need_conn("net_set_timeout", conn);
+  int64_t ms = enlng_need_whole("net_set_timeout", timeout_val);
+  ENLNG_NET_OK();
+  if (enlng_sock_set_timeout_ms(c, ms) != 0)
+    enlng_throw("net_set_timeout: failed to set socket timeout.");
+  return enlng_make_null();
+}
+
+static inline EnlngVal enlng_builtin_net_poll(EnlngVal conns_val,
+                                              EnlngVal timeout_val) {
+  EnlngList *conns = enlng_need_list("net_poll", conns_val);
+  int64_t ms = enlng_need_whole("net_poll", timeout_val);
+  ENLNG_NET_OK();
+  int n = conns->count;
+  if (n == 0)
+    return enlng_make_list(enlng_list_create());
+  if (ms < -1)
+    ms = -1;
+
+  enlng_sock_t *socks = (enlng_sock_t *)malloc(sizeof(enlng_sock_t) * (size_t)n);
+  uint8_t *ready = (uint8_t *)calloc((size_t)n, 1);
+  if (!socks || !ready) {
+    free(socks);
+    free(ready);
+    enlng_out_of_memory(sizeof(enlng_sock_t) * (size_t)n);
+  }
+  for (int i = 0; i < n; i++) {
+    if (conns->items[i].type != ENLNG_VAL_INT) {
+      free(socks);
+      free(ready);
+      enlng_throw("net_poll: every item in conns_list must be a socket connection.");
+    }
+    socks[i] = (enlng_sock_t)conns->items[i].as.i;
+  }
+
+  int poll_err = 0;
+#if defined(__EMSCRIPTEN__)
+  free(socks);
+  free(ready);
+  enlng_net_unavailable();
+  return enlng_make_null();
+#elif defined(_WIN32)
+  if (enlng_ws.poll_) {
+    EnlngWSAPollFd *pfds =
+        (EnlngWSAPollFd *)calloc((size_t)n, sizeof(EnlngWSAPollFd));
+    if (!pfds) {
+      free(socks);
+      free(ready);
+      enlng_out_of_memory(sizeof(EnlngWSAPollFd) * (size_t)n);
+    }
+    for (int i = 0; i < n; i++) {
+      pfds[i].fd = socks[i];
+      pfds[i].events = ENLNG_POLLRDNORM;
+      pfds[i].revents = 0;
+    }
+    enlng_wait_begin();
+    int pr = enlng_ws.poll_(pfds, (ULONG)n, ms > 0x7fffffffLL ? 0x7fffffff : (int)ms);
+    enlng_wait_end();
+    if (pr < 0) {
+      poll_err = 1;
+    } else if (pr > 0) {
+      for (int i = 0; i < n; i++) {
+        if (pfds[i].revents &
+            (ENLNG_POLLIN | ENLNG_POLLERR | ENLNG_POLLHUP | ENLNG_POLLNVAL)) {
+          ready[i] = 1;
+        }
+      }
+    }
+    free(pfds);
+  } else if (enlng_ws.select_) {
+    int limit = n < (int)FD_SETSIZE ? n : (int)FD_SETSIZE;
+    fd_set rd;
+    FD_ZERO(&rd);
+    for (int i = 0; i < limit; i++) {
+      if (socks[i] != ENLNG_BAD_SOCK && rd.fd_count < (unsigned int)FD_SETSIZE)
+        rd.fd_array[rd.fd_count++] = socks[i];
+    }
+    struct timeval tv;
+    struct timeval *ptv = NULL;
+    if (ms >= 0) {
+      tv.tv_sec = (long)(ms / 1000);
+      tv.tv_usec = (long)((ms % 1000) * 1000);
+      ptv = &tv;
+    }
+    enlng_wait_begin();
+    int sr = enlng_ws.select_(0, &rd, NULL, NULL, ptv);
+    enlng_wait_end();
+    if (sr < 0) {
+      poll_err = 1;
+    } else if (sr > 0) {
+      for (int i = 0; i < limit; i++) {
+        if (socks[i] != ENLNG_BAD_SOCK) {
+          for (unsigned int k = 0; k < rd.fd_count; k++) {
+            if (rd.fd_array[k] == socks[i]) {
+              ready[i] = 1;
+              break;
+            }
+          }
+        }
+      }
+    }
+  } else {
+    poll_err = 1;
+  }
+#else
+  struct pollfd *pfds = (struct pollfd *)calloc((size_t)n, sizeof(struct pollfd));
+  if (!pfds) {
+    free(socks);
+    free(ready);
+    enlng_out_of_memory(sizeof(struct pollfd) * (size_t)n);
+  }
+  for (int i = 0; i < n; i++) {
+    pfds[i].fd = (int)socks[i];
+    pfds[i].events = POLLIN;
+    pfds[i].revents = 0;
+  }
+  enlng_wait_begin();
+  int pr;
+  do {
+    pr = poll(pfds, (nfds_t)n, ms > 0x7fffffffLL ? 0x7fffffff : (int)ms);
+  } while (pr < 0 && errno == EINTR);
+  enlng_wait_end();
+  if (pr < 0) {
+    poll_err = 1;
+  } else if (pr > 0) {
+    for (int i = 0; i < n; i++) {
+      if (pfds[i].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))
+        ready[i] = 1;
+    }
+  }
+  free(pfds);
+#endif
+  if (poll_err) {
+    free(socks);
+    free(ready);
+    enlng_throw("net_poll: failed polling sockets.");
+  }
+  EnlngList *out = enlng_list_create();
+  for (int i = 0; i < n; i++) {
+    if (ready[i])
+      enlng_list_push(out, enlng_make_int((int64_t)socks[i]));
+  }
+  free(socks);
+  free(ready);
+  return enlng_make_list(out);
+}
+
+static inline EnlngVal enlng_builtin_udp_open(EnlngVal port_val) {
+  int64_t p = enlng_need_whole("udp_open", port_val);
+  if (p < 0 || p > 65535)
+    enlng_throw("udp_open: port must be a whole number from 0 to 65535.");
+  ENLNG_NET_OK();
+#if defined(__EMSCRIPTEN__)
+  return enlng_make_null();
+#else
+#ifdef _WIN32
+  enlng_sock_t s = enlng_sk_socket(AF_INET, ENLNG_SOCK_DGRAM, 0);
+#else
+  enlng_sock_t s = enlng_sk_socket(AF_INET, SOCK_DGRAM, 0);
+#endif
+  if (s == ENLNG_BAD_SOCK)
+    enlng_throw("udp_open: could not open UDP socket.");
+  enlng_sk_reuse(s);
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof(a));
+  a.sin_family = AF_INET;
+  a.sin_port = enlng_sk_htons((int)p);
+  a.sin_addr.s_addr = INADDR_ANY;
+  if (enlng_sk_bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) {
+    enlng_sk_close(s);
+    char msg[200];
+    snprintf(msg, sizeof(msg), "udp_open: could not bind UDP port %d.", (int)p);
+    enlng_throw(msg);
+  }
+  return enlng_make_int((int64_t)s);
+#endif
+}
+
+static inline EnlngVal enlng_builtin_udp_send(EnlngVal sock_val, EnlngVal host_val,
+                                              EnlngVal port_val, EnlngVal data_val) {
+  enlng_sock_t s = enlng_need_conn("udp_send", sock_val);
+  const char *host = enlng_need_text("udp_send", host_val);
+  int p = enlng_need_port(port_val);
+  const uint8_t *payload = NULL;
+  size_t plen = 0;
+  enlng_as_byte_slice("udp_send", data_val, &payload, &plen);
+  ENLNG_NET_OK();
+#if defined(__EMSCRIPTEN__)
+  (void)s; (void)host; (void)p; (void)payload; (void)plen;
+  return enlng_make_null();
+#else
+  char port_str[16];
+  snprintf(port_str, sizeof(port_str), "%d", p);
+  const char *send_ptr = (plen > 0 && payload) ? (const char *)payload : "";
+  int sent = -1;
+#ifdef _WIN32
+  if (enlng_ws.getaddrinfo_ && enlng_ws.freeaddrinfo_ && enlng_ws.sendto_) {
+    EnlngAddrInfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = ENLNG_AF_UNSPEC;
+    hints.ai_socktype = ENLNG_SOCK_DGRAM;
+    EnlngAddrInfo *res = NULL;
+    if (enlng_ws.getaddrinfo_(host, port_str, &hints, &res) != 0 || !res) {
+      char msg[300];
+      snprintf(msg, sizeof(msg), "udp_send: could not resolve '%s'.", host);
+      enlng_throw(msg);
+    }
+    sent = enlng_ws.sendto_(s, send_ptr, (int)plen, 0, res->ai_addr,
+                            (int)res->ai_addrlen);
+    enlng_ws.freeaddrinfo_(res);
+  } else if (enlng_ws.host_ && enlng_ws.sendto_) {
+    struct hostent *he = enlng_ws.host_(host);
+    if (!he || !he->h_addr_list || !he->h_addr_list[0])
+      enlng_throw("udp_send: could not resolve host.");
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = enlng_sk_htons(p);
+    memcpy(&a.sin_addr, he->h_addr_list[0], 4);
+    sent = enlng_ws.sendto_(s, send_ptr, (int)plen, 0,
+                            (struct sockaddr *)&a, sizeof(a));
+  }
+#else
+  struct addrinfo hints, *res = NULL;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_DGRAM;
+  if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
+    char msg[300];
+    snprintf(msg, sizeof(msg), "udp_send: could not resolve '%s'.", host);
+    enlng_throw(msg);
+  }
+  ssize_t r;
+  do {
+    r = sendto(s, send_ptr, plen, 0, res->ai_addr, res->ai_addrlen);
+  } while (r < 0 && errno == EINTR);
+  sent = (int)r;
+  freeaddrinfo(res);
+#endif
+  if (sent < 0)
+    enlng_throw("udp_send: sendto failed.");
+  return enlng_make_int((int64_t)sent);
+#endif
+}
+
+static inline EnlngVal enlng_builtin_udp_recv(EnlngVal sock_val, EnlngVal max_val) {
+  enlng_sock_t s = enlng_need_conn("udp_recv", sock_val);
+  int64_t maxb = enlng_need_whole("udp_recv", max_val);
+  if (maxb < 1 || maxb > 65536)
+    enlng_throw("udp_recv: max_bytes must be between 1 and 65536.");
+  ENLNG_NET_OK();
+#if defined(__EMSCRIPTEN__)
+  (void)s;
+  return enlng_make_null();
+#else
+  char *buf = (char *)malloc((size_t)maxb);
+  if (!buf)
+    enlng_out_of_memory((size_t)maxb);
+#ifdef _WIN32
+  EnlngSockAddrStorage peer;
+  memset(&peer, 0, sizeof(peer));
+  int peer_len = (int)sizeof(peer);
+  enlng_wait_begin();
+  int n = enlng_ws.recvfrom_
+              ? enlng_ws.recvfrom_(s, buf, (int)maxb, 0,
+                                   (struct sockaddr *)&peer, &peer_len)
+              : -1;
+  int werr = (n < 0 && enlng_ws.last_err_) ? enlng_ws.last_err_() : 0;
+  enlng_wait_end();
+  if (n < 0) {
+    free(buf);
+    if (werr == ENLNG_WSAEWOULDBLOCK || werr == ENLNG_WSAETIMEDOUT ||
+        werr == ENLNG_WSAECONNRESET) {
+      EnlngVal m = enlng_make_map(enlng_map_create());
+      enlng_map_set(m, "data", enlng_make_string(""));
+      enlng_map_set(m, "host", enlng_make_string(""));
+      enlng_map_set(m, "port", enlng_make_int(0));
+      return m;
+    }
+    enlng_throw("udp_recv: recvfrom failed.");
+  }
+  char ipbuf[64] = "";
+  int peer_port = 0;
+  if (peer.ss_family == AF_INET) {
+    const struct sockaddr_in *sa4 = (const struct sockaddr_in *)&peer;
+    peer_port = (int)enlng_sk_ntohs(sa4->sin_port);
+    if (enlng_ws.inet_ntop_) {
+      enlng_ws.inet_ntop_(AF_INET, &sa4->sin_addr, ipbuf, sizeof(ipbuf));
+    } else {
+      const uint8_t *b = (const uint8_t *)&sa4->sin_addr;
+      snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    }
+  } else if (peer.ss_family == ENLNG_AF_INET6) {
+    const EnlngSockAddrIn6 *sa6 = (const EnlngSockAddrIn6 *)&peer;
+    peer_port = (int)enlng_sk_ntohs(sa6->sin6_port);
+    if (enlng_ws.inet_ntop_) {
+      enlng_ws.inet_ntop_(ENLNG_AF_INET6, sa6->sin6_addr, ipbuf, sizeof(ipbuf));
+    } else {
+      const uint8_t *b = sa6->sin6_addr;
+      snprintf(ipbuf, sizeof(ipbuf), "%x:%x:%x:%x:%x:%x:%x:%x",
+               (b[0] << 8) | b[1], (b[2] << 8) | b[3],
+               (b[4] << 8) | b[5], (b[6] << 8) | b[7],
+               (b[8] << 8) | b[9], (b[10] << 8) | b[11],
+               (b[12] << 8) | b[13], (b[14] << 8) | b[15]);
+    }
+  }
+#else
+  struct sockaddr_storage peer;
+  memset(&peer, 0, sizeof(peer));
+  socklen_t peer_len = sizeof(peer);
+  enlng_wait_begin();
+  ssize_t nr;
+  do {
+    nr = recvfrom(s, buf, (size_t)maxb, 0, (struct sockaddr *)&peer, &peer_len);
+  } while (nr < 0 && errno == EINTR);
+  int perr = errno;
+  enlng_wait_end();
+  if (nr < 0) {
+    free(buf);
+    if (perr == EAGAIN || perr == EWOULDBLOCK) {
+      EnlngVal m = enlng_make_map(enlng_map_create());
+      enlng_map_set(m, "data", enlng_make_string(""));
+      enlng_map_set(m, "host", enlng_make_string(""));
+      enlng_map_set(m, "port", enlng_make_int(0));
+      return m;
+    }
+    enlng_throw("udp_recv: recvfrom failed.");
+  }
+  size_t n = (size_t)nr;
+  char ipbuf[64] = "";
+  int peer_port = 0;
+  if (peer.ss_family == AF_INET) {
+    const struct sockaddr_in *sa4 = (const struct sockaddr_in *)&peer;
+    peer_port = (int)ntohs(sa4->sin_port);
+    inet_ntop(AF_INET, &sa4->sin_addr, ipbuf, sizeof(ipbuf));
+  } else if (peer.ss_family == AF_INET6) {
+    const struct sockaddr_in6 *sa6 = (const struct sockaddr_in6 *)&peer;
+    peer_port = (int)ntohs(sa6->sin6_port);
+    inet_ntop(AF_INET6, &sa6->sin6_addr, ipbuf, sizeof(ipbuf));
+  }
+#endif
+  enlng_gc_hold++;
+  EnlngVal data_str = enlng_make_string_len(buf, (size_t)n);
+  free(buf);
+  EnlngVal host_str = enlng_make_string(ipbuf);
+  EnlngVal m = enlng_make_map(enlng_map_create());
+  enlng_map_set(m, "data", data_str);
+  enlng_map_set(m, "host", host_str);
+  enlng_map_set(m, "port", enlng_make_int((int64_t)peer_port));
+  enlng_gc_hold--;
+  return m;
+#endif
+}
+
+static inline EnlngVal enlng_builtin_udp_close(EnlngVal sock_val) {
+  enlng_sock_t s = enlng_need_conn("udp_close", sock_val);
+  ENLNG_NET_OK();
+  enlng_sk_close(s);
+  return enlng_make_null();
+}
+
+/* --- HTTP/1.1 & HTTPS client: http_request(method, url, headers_map, body, timeout_ms) --- */
+#define ENLNG_HTTP_MAX_CAP ((size_t)64u * 1024u * 1024u)
+
+static inline int enlng_ci_eq(const char *a, const char *b) {
+  while (*a && *b) {
+    if (tolower((unsigned char)*a) != tolower((unsigned char)*b))
+      return 0;
+    a++;
+    b++;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
+static inline int enlng_ci_contains(const char *hay, const char *needle) {
+  size_t nl = strlen(needle);
+  if (nl == 0)
+    return 1;
+  for (const char *p = hay; *p; p++) {
+    size_t i = 0;
+    while (i < nl && p[i] &&
+           tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+      i++;
+    }
+    if (i == nl)
+      return 1;
+  }
+  return 0;
+}
+
+static inline int enlng_http_parse_url(const char *url, bool *is_https,
+                                       char *host, size_t host_sz,
+                                       bool *is_ipv6, int *port,
+                                       char *path, size_t path_sz) {
+  const char *p = url;
+  if (strncmp(p, "http://", 7) == 0) {
+    *is_https = false;
+    p += 7;
+    *port = 80;
+  } else if (strncmp(p, "https://", 8) == 0) {
+    *is_https = true;
+    p += 8;
+    *port = 443;
+  } else {
+    return -1;
+  }
+  *is_ipv6 = false;
+  const char *auth_end = p;
+  while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#')
+    auth_end++;
+  if (auth_end == p)
+    return -1;
+  if (*p == '[') {
+    const char *rb = (const char *)memchr(p + 1, ']', (size_t)(auth_end - (p + 1)));
+    if (!rb || rb == p + 1)
+      return -1;
+    size_t hlen = (size_t)(rb - (p + 1));
+    if (hlen >= host_sz)
+      return -1;
+    memcpy(host, p + 1, hlen);
+    host[hlen] = '\0';
+    *is_ipv6 = true;
+    if (rb + 1 < auth_end) {
+      if (rb[1] != ':' || rb + 2 >= auth_end)
+        return -1;
+      long pv = 0;
+      for (const char *q = rb + 2; q < auth_end; q++) {
+        if (!isdigit((unsigned char)*q))
+          return -1;
+        pv = pv * 10 + (*q - '0');
+        if (pv > 65535)
+          return -1;
+      }
+      if (pv < 1)
+        return -1;
+      *port = (int)pv;
+    }
+  } else {
+    const char *colon = (const char *)memchr(p, ':', (size_t)(auth_end - p));
+    const char *hend = colon ? colon : auth_end;
+    size_t hlen = (size_t)(hend - p);
+    if (hlen == 0 || hlen >= host_sz)
+      return -1;
+    memcpy(host, p, hlen);
+    host[hlen] = '\0';
+    if (colon) {
+      if (colon + 1 >= auth_end)
+        return -1;
+      long pv = 0;
+      for (const char *q = colon + 1; q < auth_end; q++) {
+        if (!isdigit((unsigned char)*q))
+          return -1;
+        pv = pv * 10 + (*q - '0');
+        if (pv > 65535)
+          return -1;
+      }
+      if (pv < 1)
+        return -1;
+      *port = (int)pv;
+    }
+  }
+  const char *frag = strchr(auth_end, '#');
+  size_t plen = frag ? (size_t)(frag - auth_end) : strlen(auth_end);
+  if (plen == 0) {
+    if (path_sz < 2)
+      return -1;
+    strcpy(path, "/");
+  } else if (auth_end[0] == '?') {
+    if (plen + 2 > path_sz)
+      return -1;
+    path[0] = '/';
+    memcpy(path + 1, auth_end, plen);
+    path[plen + 1] = '\0';
+  } else {
+    if (plen + 1 > path_sz)
+      return -1;
+    memcpy(path, auth_end, plen);
+    path[plen] = '\0';
+  }
+  return 0;
+}
+
+static inline int enlng_http_buf_append(char **buf, size_t *len, size_t *cap,
+                                        const void *src, size_t n) {
+  if (n == 0)
+    return 0;
+  if (*len > ENLNG_HTTP_MAX_CAP || n > ENLNG_HTTP_MAX_CAP - *len)
+    return -2;
+  if (*len + n + 1u > *cap) {
+    size_t ncap = *cap ? *cap * 2u : 8192u;
+    while (ncap < *len + n + 1u) {
+      if (ncap > ENLNG_HTTP_MAX_CAP / 2u) {
+        ncap = ENLNG_HTTP_MAX_CAP + 1u;
+        break;
+      }
+      ncap *= 2u;
+    }
+    if (ncap > ENLNG_HTTP_MAX_CAP + 1u)
+      ncap = ENLNG_HTTP_MAX_CAP + 1u;
+    char *nb = (char *)realloc(*buf, ncap);
+    if (!nb)
+      return -1;
+    *buf = nb;
+    *cap = ncap;
+  }
+  memcpy(*buf + *len, src, n);
+  *len += n;
+  (*buf)[*len] = '\0';
+  return 0;
+}
+
+static inline int enlng_http_find_hdr_end(const char *buf, size_t len,
+                                          size_t *sep_len) {
+  for (size_t i = 0; i + 1u < len; i++) {
+    if (i + 3u < len && buf[i] == '\r' && buf[i + 1u] == '\n' &&
+        buf[i + 2u] == '\r' && buf[i + 3u] == '\n') {
+      *sep_len = 4u;
+      return (int)i;
+    }
+    if (buf[i] == '\n' && buf[i + 1u] == '\n') {
+      *sep_len = 2u;
+      return (int)i;
+    }
+  }
+  return -1;
+}
+
+/* Returns 1 if full chunked body decoded into out_body, 0 if more bytes needed, -1 on malformed/OOM */
+static inline int enlng_http_decode_chunks(const char *src, size_t src_len,
+                                           char **out_body, size_t *out_len) {
+  size_t out_cap = 0;
+  *out_body = NULL;
+  *out_len = 0;
+  size_t pos = 0;
+  for (;;) {
+    size_t line_end = pos;
+    int found_nl = 0;
+    while (line_end + 1u < src_len) {
+      if (src[line_end] == '\r' && src[line_end + 1u] == '\n') {
+        found_nl = 1;
+        break;
+      }
+      line_end++;
+    }
+    if (!found_nl) {
+      free(*out_body);
+      *out_body = NULL;
+      *out_len = 0;
+      return 0;
+    }
+    size_t chunk_sz = 0;
+    int got_digit = 0;
+    for (size_t k = pos; k < line_end; k++) {
+      char ch = src[k];
+      if (ch == ';' || ch == ' ' || ch == '\t')
+        break;
+      int d = enlng_hex_nibble((unsigned char)ch);
+      if (d < 0) {
+        free(*out_body);
+        *out_body = NULL;
+        return -1;
+      }
+      got_digit = 1;
+      if (chunk_sz > (ENLNG_HTTP_MAX_CAP >> 4)) {
+        free(*out_body);
+        *out_body = NULL;
+        return -1;
+      }
+      chunk_sz = (chunk_sz << 4) | (size_t)d;
+    }
+    if (!got_digit) {
+      free(*out_body);
+      *out_body = NULL;
+      return -1;
+    }
+    pos = line_end + 2u;
+    if (chunk_sz == 0) {
+      /* Must see final CRLF (either immediately or after trailer lines) */
+      if (pos + 2u <= src_len && src[pos] == '\r' && src[pos + 1u] == '\n')
+        return 1;
+      for (size_t k = pos; k + 3u < src_len; k++) {
+        if (src[k] == '\r' && src[k + 1u] == '\n' &&
+            src[k + 2u] == '\r' && src[k + 3u] == '\n')
+          return 1;
+      }
+      free(*out_body);
+      *out_body = NULL;
+      *out_len = 0;
+      return 0;
+    }
+    if (src_len - pos < chunk_sz + 2u) {
+      free(*out_body);
+      *out_body = NULL;
+      *out_len = 0;
+      return 0;
+    }
+    if (enlng_http_buf_append(out_body, out_len, &out_cap, src + pos, chunk_sz) != 0) {
+      free(*out_body);
+      *out_body = NULL;
+      return -1;
+    }
+    pos += chunk_sz;
+    if (src[pos] != '\r' || src[pos + 1u] != '\n') {
+      free(*out_body);
+      *out_body = NULL;
+      return -1;
+    }
+    pos += 2u;
+  }
+}
+
+typedef struct {
+  char *k;
+  char *v;
+} EnlngHttpHdr;
+
+typedef struct {
+  int status;
+  EnlngHttpHdr *hdrs;
+  int nhdrs;
+  int cap_hdrs;
+  bool is_chunked;
+  bool has_cl;
+  size_t content_len;
+} EnlngHttpRespHead;
+
+static inline void enlng_http_free_head(EnlngHttpRespHead *hd) {
+  for (int i = 0; i < hd->nhdrs; i++) {
+    free(hd->hdrs[i].k);
+    free(hd->hdrs[i].v);
+  }
+  free(hd->hdrs);
+  hd->hdrs = NULL;
+  hd->nhdrs = 0;
+  hd->cap_hdrs = 0;
+}
+
+static inline int enlng_http_parse_head(const char *raw, size_t hlen,
+                                        EnlngHttpRespHead *hd) {
+  memset(hd, 0, sizeof(*hd));
+  size_t pos = 0;
+  size_t line_end = 0;
+  while (line_end < hlen && raw[line_end] != '\n')
+    line_end++;
+  size_t clean_end = (line_end > 0 && raw[line_end - 1u] == '\r') ? line_end - 1u : line_end;
+  if (clean_end < 8 || strncmp(raw, "HTTP/", 5) != 0)
+    return -1;
+  const char *sp = (const char *)memchr(raw, ' ', clean_end);
+  if (!sp)
+    return -1;
+  while (sp < raw + clean_end && *sp == ' ')
+    sp++;
+  int st = 0, got_st = 0;
+  while (sp < raw + clean_end && isdigit((unsigned char)*sp)) {
+    st = st * 10 + (*sp - '0');
+    got_st = 1;
+    sp++;
+  }
+  if (!got_st)
+    return -1;
+  hd->status = st;
+  pos = (line_end < hlen) ? line_end + 1u : hlen;
+  while (pos < hlen) {
+    line_end = pos;
+    while (line_end < hlen && raw[line_end] != '\n')
+      line_end++;
+    size_t ce = (line_end > pos && raw[line_end - 1u] == '\r') ? line_end - 1u : line_end;
+    if (ce > pos) {
+      const char *colon = (const char *)memchr(raw + pos, ':', ce - pos);
+      if (colon && colon > raw + pos) {
+        size_t ks = pos, ke = (size_t)(colon - raw);
+        while (ke > ks && (raw[ke - 1u] == ' ' || raw[ke - 1u] == '\t'))
+          ke--;
+        while (ks < ke && (raw[ks] == ' ' || raw[ks] == '\t'))
+          ks++;
+        size_t vs = (size_t)(colon - raw) + 1u, ve = ce;
+        while (vs < ve && (raw[vs] == ' ' || raw[vs] == '\t'))
+          vs++;
+        while (ve > vs && (raw[ve - 1u] == ' ' || raw[ve - 1u] == '\t'))
+          ve--;
+        if (ke > ks) {
+          size_t kl = ke - ks, vl = ve - vs;
+          char *kdup = (char *)malloc(kl + 1u);
+          char *vdup = (char *)malloc(vl + 1u);
+          if (!kdup || !vdup) {
+            free(kdup);
+            free(vdup);
+            enlng_http_free_head(hd);
+            return -1;
+          }
+          for (size_t i = 0; i < kl; i++)
+            kdup[i] = (char)tolower((unsigned char)raw[ks + i]);
+          kdup[kl] = '\0';
+          if (vl > 0)
+            memcpy(vdup, raw + vs, vl);
+          vdup[vl] = '\0';
+          if (strcmp(kdup, "transfer-encoding") == 0 &&
+              enlng_ci_contains(vdup, "chunked")) {
+            hd->is_chunked = true;
+          } else if (strcmp(kdup, "content-length") == 0) {
+            char *ep = NULL;
+            unsigned long long clv = strtoull(vdup, &ep, 10);
+            if (ep && ep != vdup && clv <= (unsigned long long)ENLNG_HTTP_MAX_CAP) {
+              hd->has_cl = true;
+              hd->content_len = (size_t)clv;
+            }
+          }
+          if (hd->nhdrs >= hd->cap_hdrs) {
+            int ncap = hd->cap_hdrs ? hd->cap_hdrs * 2 : 16;
+            EnlngHttpHdr *nh = (EnlngHttpHdr *)realloc(
+                hd->hdrs, sizeof(EnlngHttpHdr) * (size_t)ncap);
+            if (!nh) {
+              free(kdup);
+              free(vdup);
+              enlng_http_free_head(hd);
+              return -1;
+            }
+            hd->hdrs = nh;
+            hd->cap_hdrs = ncap;
+          }
+          hd->hdrs[hd->nhdrs].k = kdup;
+          hd->hdrs[hd->nhdrs].v = vdup;
+          hd->nhdrs++;
+        }
+      }
+    }
+    pos = (line_end < hlen) ? line_end + 1u : hlen;
+  }
+  return 0;
+}
+
+static inline EnlngVal enlng_http_build_result(const EnlngHttpRespHead *hd,
+                                               const char *body, size_t blen) {
+  enlng_gc_hold++;
+  EnlngVal hmap = enlng_make_map(enlng_map_create());
+  for (int i = 0; i < hd->nhdrs; i++) {
+    enlng_map_set(hmap, hd->hdrs[i].k, enlng_make_string(hd->hdrs[i].v));
+  }
+  EnlngVal bstr = enlng_make_string_len(body ? body : "", blen);
+  EnlngVal res = enlng_make_map(enlng_map_create());
+  enlng_map_set(res, "status", enlng_make_int((int64_t)hd->status));
+  enlng_map_set(res, "headers", hmap);
+  enlng_map_set(res, "body", bstr);
+  enlng_gc_hold--;
+  return res;
+}
+
+static inline EnlngVal enlng_builtin_http_request(EnlngVal method_val,
+                                                  EnlngVal url_val,
+                                                  EnlngVal headers_val,
+                                                  EnlngVal body_val,
+                                                  EnlngVal timeout_val) {
+  const char *method = enlng_need_text("http_request", method_val);
+  size_t mlen = enlng_str_len(method);
+  if (mlen == 0 || strlen(method) != mlen)
+    enlng_throw("http_request: method must be a non-empty token.");
+  for (size_t i = 0; i < mlen; i++) {
+    unsigned char c = (unsigned char)method[i];
+    if (c <= 0x20u || c == 0x7fu)
+      enlng_throw("http_request: invalid character in HTTP method.");
+  }
+
+  const char *url = enlng_need_text("http_request", url_val);
+  size_t ulen = enlng_str_len(url);
+  if (strlen(url) != ulen)
+    enlng_throw("http_request: URL cannot contain NUL bytes.");
+  for (size_t i = 0; i < ulen; i++) {
+    unsigned char c = (unsigned char)url[i];
+    if (c < 0x20u || c == 0x7fu)
+      enlng_throw("http_request: invalid control character in URL.");
+  }
+
+  bool is_https = false, is_ipv6 = false;
+  char host[512], path[4096];
+  int port = 80;
+  if (enlng_http_parse_url(url, &is_https, host, sizeof(host), &is_ipv6, &port,
+                           path, sizeof(path)) != 0) {
+    enlng_throw("http_request: invalid http:// or https:// URL.");
+  }
+
+  int64_t timeout_ms = 30000;
+  if (timeout_val.type != ENLNG_VAL_NULL) {
+    timeout_ms = enlng_need_whole("http_request", timeout_val);
+    if (timeout_ms <= 0)
+      timeout_ms = 30000;
+  }
+
+  if (headers_val.type != ENLNG_VAL_NULL &&
+      (headers_val.type != ENLNG_VAL_MAP || !headers_val.as.m)) {
+    enlng_throw("http_request: headers must be a map or null.");
+  }
+
+  const uint8_t *body_ptr = NULL;
+  size_t body_len = 0;
+  bool auto_json_ct = false;
+  EnlngVal json_body = enlng_make_null();
+  if (body_val.type == ENLNG_VAL_NULL) {
+    body_ptr = NULL;
+    body_len = 0;
+  } else if (body_val.type == ENLNG_VAL_STRING && body_val.as.s) {
+    body_ptr = (const uint8_t *)body_val.as.s;
+    body_len = enlng_str_len(body_val.as.s);
+  } else if (body_val.type == ENLNG_VAL_BYTES && body_val.as.bytes) {
+    body_ptr = body_val.as.bytes->data;
+    body_len = body_val.as.bytes->len;
+  } else if (body_val.type == ENLNG_VAL_LIST || body_val.type == ENLNG_VAL_MAP) {
+    json_body = enlng_builtin_to_json(body_val);
+    body_ptr = (const uint8_t *)json_body.as.s;
+    body_len = json_body.as.s ? enlng_str_len(json_body.as.s) : 0;
+    auto_json_ct = true;
+  } else {
+    enlng_throw("http_request: body must be text, bytes, list, map, or null.");
+  }
+  (void)json_body;
+
+  bool has_host = false, has_conn = false, has_cl = false, has_ct = false;
+  EnlngBuf uhdrs = {NULL, 0, 0};
+  enlng_buf_add(&uhdrs, "");
+  if (headers_val.type == ENLNG_VAL_MAP && headers_val.as.m) {
+    EnlngMap *hm = headers_val.as.m;
+    for (int i = 0; i < hm->capacity; i++) {
+      EnlngMapEntry *e = &hm->entries[i];
+      if (e->state != ENLNG_MAP_OCCUPIED)
+        continue;
+      const char *hk = enlng_entry_key(e);
+      if (!hk || !*hk || strpbrk(hk, "\r\n:") != NULL) {
+        free(uhdrs.s);
+        enlng_throw("http_request: invalid header name.");
+      }
+      EnlngVal hv = enlng_builtin_to_text(e->val);
+      const char *hvs = hv.as.s ? hv.as.s : "";
+      if (strpbrk(hvs, "\r\n") != NULL) {
+        free(uhdrs.s);
+        enlng_throw("http_request: invalid newline in header value.");
+      }
+      if (enlng_ci_eq(hk, "host")) has_host = true;
+      else if (enlng_ci_eq(hk, "connection")) has_conn = true;
+      else if (enlng_ci_eq(hk, "content-length")) has_cl = true;
+      else if (enlng_ci_eq(hk, "content-type")) has_ct = true;
+      enlng_buf_add(&uhdrs, hk);
+      enlng_buf_add(&uhdrs, ": ");
+      enlng_buf_add(&uhdrs, hvs);
+      enlng_buf_add(&uhdrs, "\r\n");
+    }
+  }
+
+#if defined(__EMSCRIPTEN__)
+  free(uhdrs.s);
+  enlng_net_unavailable();
+  return enlng_make_null();
+#else
+  if (!is_https) {
+    ENLNG_NET_OK();
+    int dns_failed = 0;
+    enlng_sock_t s = enlng_connect_tcp_host_port(host, port, &dns_failed);
+    if (s == ENLNG_BAD_SOCK) {
+      free(uhdrs.s);
+      char msg[300];
+      snprintf(msg, sizeof(msg), "http_request: could not connect to '%s' port %d.",
+               host, port);
+      enlng_throw(msg);
+    }
+    (void)enlng_sock_set_timeout_ms(s, timeout_ms);
+
+    EnlngBuf req = {NULL, 0, 0};
+    enlng_buf_add(&req, method);
+    enlng_buf_add(&req, " ");
+    enlng_buf_add(&req, path);
+    enlng_buf_add(&req, " HTTP/1.1\r\n");
+    if (!has_host) {
+      char hline[600];
+      if (is_ipv6 && port != 80)
+        snprintf(hline, sizeof(hline), "Host: [%s]:%d\r\n", host, port);
+      else if (is_ipv6)
+        snprintf(hline, sizeof(hline), "Host: [%s]\r\n", host);
+      else if (port != 80)
+        snprintf(hline, sizeof(hline), "Host: %s:%d\r\n", host, port);
+      else
+        snprintf(hline, sizeof(hline), "Host: %s\r\n", host);
+      enlng_buf_add(&req, hline);
+    }
+    if (!has_conn)
+      enlng_buf_add(&req, "Connection: close\r\n");
+    enlng_buf_add(&req, uhdrs.s);
+    free(uhdrs.s);
+    if (auto_json_ct && !has_ct)
+      enlng_buf_add(&req, "Content-Type: application/json\r\n");
+    if (!has_cl && (body_len > 0 || enlng_ci_eq(method, "POST") ||
+                    enlng_ci_eq(method, "PUT") || enlng_ci_eq(method, "PATCH"))) {
+      char cl_line[64];
+      snprintf(cl_line, sizeof(cl_line), "Content-Length: %lu\r\n",
+               (unsigned long)body_len);
+      enlng_buf_add(&req, cl_line);
+    }
+    enlng_buf_add(&req, "\r\n");
+
+    enlng_wait_begin();
+    int send_err = 0;
+    size_t sent = 0;
+    while (sent < req.n) {
+      int n = (int)enlng_sk_send(s, req.s + sent, req.n - sent);
+      if (n <= 0) {
+        send_err = 1;
+        break;
+      }
+      sent += (size_t)n;
+    }
+    sent = 0;
+    while (!send_err && sent < body_len && body_ptr) {
+      size_t chunk = body_len - sent;
+      if (chunk > 65536u)
+        chunk = 65536u;
+      int n = (int)enlng_sk_send(s, (const char *)(body_ptr + sent), chunk);
+      if (n <= 0) {
+        send_err = 1;
+        break;
+      }
+      sent += (size_t)n;
+    }
+    free(req.s);
+
+    char *raw = NULL;
+    size_t raw_len = 0, raw_cap = 0;
+    int hdr_pos = -1;
+    size_t sep_len = 0;
+    EnlngHttpRespHead hd;
+    memset(&hd, 0, sizeof(hd));
+    int parsed_head = 0;
+    char *chunked_body = NULL;
+    size_t chunked_len = 0;
+    int chunk_state = 0;
+    int recv_oom = 0;
+
+    if (!send_err) {
+      char tmp[8192];
+      for (;;) {
+        int n = (int)enlng_sk_recv(s, tmp, sizeof(tmp));
+        if (n <= 0)
+          break;
+        int ap = enlng_http_buf_append(&raw, &raw_len, &raw_cap, tmp, (size_t)n);
+        if (ap != 0) {
+          recv_oom = 1;
+          break;
+        }
+        if (!parsed_head) {
+          hdr_pos = enlng_http_find_hdr_end(raw, raw_len, &sep_len);
+          if (hdr_pos >= 0) {
+            if (enlng_http_parse_head(raw, (size_t)hdr_pos, &hd) != 0) {
+              recv_oom = 2;
+              break;
+            }
+            parsed_head = 1;
+          }
+        }
+        if (parsed_head) {
+          size_t bstart = (size_t)hdr_pos + sep_len;
+          size_t bhave = raw_len - bstart;
+          if (hd.is_chunked) {
+            chunk_state = enlng_http_decode_chunks(raw + bstart, bhave,
+                                                   &chunked_body, &chunked_len);
+            if (chunk_state == 1 || chunk_state < 0)
+              break;
+          } else if (hd.has_cl && bhave >= hd.content_len) {
+            break;
+          }
+        }
+      }
+    }
+    enlng_sk_close(s);
+    enlng_wait_end();
+
+    if (send_err) {
+      free(raw);
+      free(chunked_body);
+      enlng_http_free_head(&hd);
+      enlng_throw("http_request: failed sending HTTP request.");
+    }
+    if (recv_oom == 1) {
+      free(raw);
+      free(chunked_body);
+      enlng_http_free_head(&hd);
+      enlng_throw("http_request: response exceeded 64 MB limit or out of memory.");
+    }
+    if (!parsed_head || recv_oom == 2 || chunk_state < 0) {
+      free(raw);
+      free(chunked_body);
+      enlng_http_free_head(&hd);
+      enlng_throw("http_request: malformed HTTP response.");
+    }
+    size_t bstart = (size_t)hdr_pos + sep_len;
+    size_t bhave = raw_len - bstart;
+    const char *final_body = "";
+    size_t final_len = 0;
+    if (hd.is_chunked) {
+      if (chunk_state == 1) {
+        final_body = chunked_body ? chunked_body : "";
+        final_len = chunked_len;
+      } else {
+        free(raw);
+        free(chunked_body);
+        enlng_http_free_head(&hd);
+        enlng_throw("http_request: truncated chunked HTTP response.");
+      }
+    } else {
+      final_body = raw + bstart;
+      final_len = (hd.has_cl && bhave > hd.content_len) ? hd.content_len : bhave;
+    }
+    EnlngVal res = enlng_http_build_result(&hd, final_body, final_len);
+    free(raw);
+    free(chunked_body);
+    enlng_http_free_head(&hd);
+    return res;
+  }
+
+  /* HTTPS implementation */
+#ifdef _WIN32
+  typedef void *HINTERNET_E;
+  static struct {
+    int ready;
+    HINTERNET_E (WINAPI *open_)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD);
+    BOOL (WINAPI *set_timeouts_)(HINTERNET_E, int, int, int, int);
+    HINTERNET_E (WINAPI *connect_)(HINTERNET_E, const WCHAR *, WORD, DWORD);
+    HINTERNET_E (WINAPI *open_req_)(HINTERNET_E, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR **, DWORD);
+    BOOL (WINAPI *add_hdrs_)(HINTERNET_E, const WCHAR *, DWORD, DWORD);
+    BOOL (WINAPI *send_req_)(HINTERNET_E, const WCHAR *, DWORD, void *, DWORD, DWORD, ULONG_PTR);
+    BOOL (WINAPI *recv_resp_)(HINTERNET_E, void *);
+    BOOL (WINAPI *query_hdrs_)(HINTERNET_E, DWORD, const WCHAR *, void *, DWORD *, DWORD *);
+    BOOL (WINAPI *query_data_)(HINTERNET_E, DWORD *);
+    BOOL (WINAPI *read_data_)(HINTERNET_E, void *, DWORD, DWORD *);
+    BOOL (WINAPI *close_)(HINTERNET_E);
+  } wh;
+  if (!wh.ready) {
+    HMODULE hm = LoadLibraryA("winhttp.dll");
+    if (!hm) {
+      free(uhdrs.s);
+      enlng_throw("http_request: could not load winhttp.dll for HTTPS.");
+    }
+#define ENLNG_WH_LOAD(f, n)                                                   \
+  do {                                                                        \
+    union { FARPROC fp; void *p; } u_;                                        \
+    u_.fp = GetProcAddress(hm, n);                                            \
+    *(void **)&wh.f = u_.p;                                                   \
+  } while (0)
+    ENLNG_WH_LOAD(open_, "WinHttpOpen");
+    ENLNG_WH_LOAD(set_timeouts_, "WinHttpSetTimeouts");
+    ENLNG_WH_LOAD(connect_, "WinHttpConnect");
+    ENLNG_WH_LOAD(open_req_, "WinHttpOpenRequest");
+    ENLNG_WH_LOAD(add_hdrs_, "WinHttpAddRequestHeaders");
+    ENLNG_WH_LOAD(send_req_, "WinHttpSendRequest");
+    ENLNG_WH_LOAD(recv_resp_, "WinHttpReceiveResponse");
+    ENLNG_WH_LOAD(query_hdrs_, "WinHttpQueryHeaders");
+    ENLNG_WH_LOAD(query_data_, "WinHttpQueryDataAvailable");
+    ENLNG_WH_LOAD(read_data_, "WinHttpReadData");
+    ENLNG_WH_LOAD(close_, "WinHttpCloseHandle");
+#undef ENLNG_WH_LOAD
+    if (!wh.open_ || !wh.connect_ || !wh.open_req_ || !wh.send_req_ ||
+        !wh.recv_resp_ || !wh.query_hdrs_ || !wh.read_data_ || !wh.close_) {
+      free(uhdrs.s);
+      enlng_throw("http_request: winhttp.dll missing required exports.");
+    }
+    wh.ready = 1;
+  }
+
+  if (auto_json_ct && !has_ct)
+    enlng_buf_add(&uhdrs, "Content-Type: application/json\r\n");
+
+  int wml = MultiByteToWideChar(CP_UTF8, 0, method, -1, NULL, 0);
+  int whl = MultiByteToWideChar(CP_UTF8, 0, host, -1, NULL, 0);
+  int wpl = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+  int whdl = uhdrs.n > 0 ? MultiByteToWideChar(CP_UTF8, 0, uhdrs.s, -1, NULL, 0) : 0;
+  WCHAR *wm = (WCHAR *)malloc(sizeof(WCHAR) * (size_t)(wml > 0 ? wml : 1));
+  WCHAR *whost = (WCHAR *)malloc(sizeof(WCHAR) * (size_t)(whl > 0 ? whl : 1));
+  WCHAR *wpath = (WCHAR *)malloc(sizeof(WCHAR) * (size_t)(wpl > 0 ? wpl : 1));
+  WCHAR *whdrs = whdl > 0 ? (WCHAR *)malloc(sizeof(WCHAR) * (size_t)whdl) : NULL;
+  if (!wm || !whost || !wpath || (whdl > 0 && !whdrs)) {
+    free(uhdrs.s); free(wm); free(whost); free(wpath); free(whdrs);
+    enlng_out_of_memory(4096u);
+  }
+  MultiByteToWideChar(CP_UTF8, 0, method, -1, wm, wml);
+  MultiByteToWideChar(CP_UTF8, 0, host, -1, whost, whl);
+  MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wpl);
+  if (whdrs)
+    MultiByteToWideChar(CP_UTF8, 0, uhdrs.s, -1, whdrs, whdl);
+  free(uhdrs.s);
+
+  HINTERNET_E hSess = wh.open_(L"enlng/2026.2", 0, NULL, NULL, 0);
+  HINTERNET_E hConn = NULL, hReq = NULL;
+  if (hSess && wh.set_timeouts_) {
+    int tmo = timeout_ms > 0x7fffffffLL ? 0x7fffffff : (int)timeout_ms;
+    wh.set_timeouts_(hSess, tmo, tmo, tmo, tmo);
+  }
+  if (hSess)
+    hConn = wh.connect_(hSess, whost, (WORD)port, 0);
+  if (hConn)
+    hReq = wh.open_req_(hConn, wm, wpath, NULL, NULL, NULL, 0x00800000u /* WINHTTP_FLAG_SECURE */);
+  free(wm); free(whost); free(wpath);
+
+  BOOL req_ok = (hReq != NULL);
+  if (req_ok && whdrs && wh.add_hdrs_)
+    wh.add_hdrs_(hReq, whdrs, (DWORD)-1, 0x20000000u | 0x80000000u);
+  free(whdrs);
+
+  DWORD status_code = 0;
+  char *raw_hdrs = NULL;
+  char *body_buf = NULL;
+  size_t body_got = 0, body_cap = 0;
+  DWORD win_err = 0;
+
+  if (req_ok) {
+    enlng_wait_begin();
+    req_ok = wh.send_req_(hReq, NULL, 0, (void *)body_ptr, (DWORD)body_len,
+                          (DWORD)body_len, 0);
+    if (req_ok)
+      req_ok = wh.recv_resp_(hReq, NULL);
+    if (!req_ok)
+      win_err = GetLastError();
+    if (req_ok) {
+      DWORD sc_sz = sizeof(status_code);
+      wh.query_hdrs_(hReq, 19u | 0x20000000u /* STATUS_CODE | NUMBER */,
+                     NULL, &status_code, &sc_sz, NULL);
+      DWORD hsz = 0;
+      wh.query_hdrs_(hReq, 22u /* RAW_HEADERS_CRLF */, NULL, NULL, &hsz, NULL);
+      if (hsz > 0) {
+        WCHAR *wraw = (WCHAR *)malloc(hsz);
+        if (wraw && wh.query_hdrs_(hReq, 22u, NULL, wraw, &hsz, NULL)) {
+          int u8len = WideCharToMultiByte(CP_UTF8, 0, wraw, -1, NULL, 0, NULL, NULL);
+          if (u8len > 0) {
+            raw_hdrs = (char *)malloc((size_t)u8len);
+            if (raw_hdrs)
+              WideCharToMultiByte(CP_UTF8, 0, wraw, -1, raw_hdrs, u8len, NULL, NULL);
+          }
+        }
+        free(wraw);
+      }
+      for (;;) {
+        DWORD avail = 0;
+        if (wh.query_data_ && !wh.query_data_(hReq, &avail))
+          break;
+        if (wh.query_data_ && avail == 0)
+          break;
+        DWORD want = avail > 0 && avail < 65536u ? avail : 8192u;
+        char *tmp = (char *)malloc(want);
+        if (!tmp)
+          break;
+        DWORD rd = 0;
+        BOOL rok = wh.read_data_(hReq, tmp, want, &rd);
+        if (!rok || rd == 0) {
+          free(tmp);
+          break;
+        }
+        int ap = enlng_http_buf_append(&body_buf, &body_got, &body_cap, tmp, (size_t)rd);
+        free(tmp);
+        if (ap != 0)
+          break;
+      }
+    }
+    enlng_wait_end();
+  } else {
+    win_err = GetLastError();
+  }
+
+  if (hReq) wh.close_(hReq);
+  if (hConn) wh.close_(hConn);
+  if (hSess) wh.close_(hSess);
+
+  if (!req_ok) {
+    free(raw_hdrs);
+    free(body_buf);
+    char msg[256];
+    snprintf(msg, sizeof(msg), "http_request: HTTPS request failed (error %lu).",
+             (unsigned long)win_err);
+    enlng_throw(msg);
+  }
+
+  EnlngHttpRespHead hd;
+  memset(&hd, 0, sizeof(hd));
+  if (raw_hdrs) {
+    (void)enlng_http_parse_head(raw_hdrs, strlen(raw_hdrs), &hd);
+    free(raw_hdrs);
+  }
+  hd.status = (int)status_code;
+  EnlngVal res = enlng_http_build_result(&hd, body_buf ? body_buf : "", body_got);
+  free(body_buf);
+  enlng_http_free_head(&hd);
+  return res;
+#else
+  /* POSIX HTTPS via safe fork + execvp("curl", argv), zero shell */
+  EnlngList *cargv = enlng_list_create();
+  enlng_list_push(cargv, enlng_make_string("curl"));
+  enlng_list_push(cargv, enlng_make_string("-s"));
+  enlng_list_push(cargv, enlng_make_string("-S"));
+  enlng_list_push(cargv, enlng_make_string("-i"));
+  char tmo_str[32];
+  double tmo_sec = (double)timeout_ms / 1000.0;
+  if (tmo_sec < 0.1) tmo_sec = 0.1;
+  snprintf(tmo_str, sizeof(tmo_str), "%.3f", tmo_sec);
+  enlng_list_push(cargv, enlng_make_string("--max-time"));
+  enlng_list_push(cargv, enlng_make_string(tmo_str));
+  enlng_list_push(cargv, enlng_make_string("-X"));
+  enlng_list_push(cargv, enlng_make_string(method));
+  if (headers_val.type == ENLNG_VAL_MAP && headers_val.as.m) {
+    EnlngMap *hm = headers_val.as.m;
+    for (int i = 0; i < hm->capacity; i++) {
+      EnlngMapEntry *e = &hm->entries[i];
+      if (e->state != ENLNG_MAP_OCCUPIED)
+        continue;
+      const char *hk = enlng_entry_key(e);
+      EnlngVal hv = enlng_builtin_to_text(e->val);
+      const char *hvs = hv.as.s ? hv.as.s : "";
+      EnlngBuf hb = {NULL, 0, 0};
+      enlng_buf_add(&hb, hk);
+      enlng_buf_add(&hb, ": ");
+      enlng_buf_add(&hb, hvs);
+      enlng_list_push(cargv, enlng_make_string("-H"));
+      enlng_list_push(cargv, enlng_make_string(hb.s));
+      free(hb.s);
+    }
+  }
+  free(uhdrs.s);
+  if (auto_json_ct && !has_ct) {
+    enlng_list_push(cargv, enlng_make_string("-H"));
+    enlng_list_push(cargv, enlng_make_string("Content-Type: application/json"));
+  }
+  EnlngVal stdin_v = enlng_make_null();
+  if (body_len > 0 && body_ptr) {
+    enlng_list_push(cargv, enlng_make_string("--data-binary"));
+    enlng_list_push(cargv, enlng_make_string("@-"));
+    EnlngBytes *bb = enlng_bytes_create(body_len);
+    memcpy(bb->data, body_ptr, body_len);
+    stdin_v = enlng_make_bytes(bb);
+  }
+  enlng_list_push(cargv, enlng_make_string("--"));
+  enlng_list_push(cargv, enlng_make_string(url));
+
+  EnlngVal pres = enlng_builtin_exec_process(enlng_make_list(cargv), stdin_v);
+  int64_t pcode = enlng_map_get(pres, "code").as.i;
+  EnlngVal pout = enlng_map_get(pres, "stdout");
+  EnlngVal perr = enlng_map_get(pres, "stderr");
+  if (pcode != 0 || pout.type != ENLNG_VAL_STRING || !pout.as.s) {
+    char msg[400];
+    snprintf(msg, sizeof(msg), "http_request: HTTPS request failed: %.300s",
+             (perr.type == ENLNG_VAL_STRING && perr.as.s && *perr.as.s)
+                 ? perr.as.s
+                 : "curl error");
+    enlng_throw(msg);
+  }
+  const char *raw = pout.as.s;
+  size_t raw_len = enlng_str_len(raw);
+  size_t pos = 0;
+  EnlngHttpRespHead hd;
+  memset(&hd, 0, sizeof(hd));
+  for (;;) {
+    size_t sep = 0;
+    int hend = enlng_http_find_hdr_end(raw + pos, raw_len - pos, &sep);
+    if (hend < 0)
+      enlng_throw("http_request: malformed HTTPS response.");
+    EnlngHttpRespHead tmp_hd;
+    if (enlng_http_parse_head(raw + pos, (size_t)hend, &tmp_hd) != 0)
+      enlng_throw("http_request: malformed HTTPS status/headers.");
+    pos += (size_t)hend + sep;
+    if (tmp_hd.status == 100) {
+      enlng_http_free_head(&tmp_hd);
+      continue;
+    }
+    hd = tmp_hd;
+    break;
+  }
+  EnlngVal res = enlng_http_build_result(&hd, raw + pos, raw_len - pos);
+  enlng_http_free_head(&hd);
+  return res;
+#endif
+#endif
 }
 
 /* serve answer on port 8080: calls answer with each request and sends back
@@ -6111,7 +8993,7 @@ static void enlng_together_run(EnlngTogetherJob *j) {
   j->out->items[j->i] = r;
 }
 
-#define ENLNG_THREAD_STACK ((size_t)512 * 1024 * 1024)
+#define ENLNG_THREAD_STACK ((size_t)8 * 1024 * 1024)
 #if defined(_WIN32)
 static DWORD WINAPI enlng_together_thread(LPVOID arg) {
   enlng_gil_lock();
@@ -6230,8 +9112,16 @@ static inline EnlngVal enlng_builtin_run_together(EnlngVal fns) {
 #define ENLNG_MORE_BUILTINS3(X)                                               \
   X(power, 2) X(test_result, 3) X(stop_program, 0) X(take_part, 3)            \
   X(pairs_of, 1) X(is_kind, 2) X(read_bytes, 1) X(write_data, 2)              \
+  X(bytes_new, 1) X(bytes_from_text, 1) X(bytes_to_text, 1) X(bytes_len, 1)   \
+  X(bytes_get, 2) X(bytes_set, 3) X(bytes_slice, 3) X(bytes_concat, 2)        \
+  X(bytes_read_file, 1) X(bytes_write_file, 2) X(bytes_to_hex, 1)             \
+  X(bytes_from_hex, 1) X(bytes_to_base64, 1) X(bytes_from_base64, 1)          \
+  X(random_bytes, 1) X(hmac_sha256, 2) X(pbkdf2_sha256, 4) X(secure_equal, 2) \
+  X(crc32, 1)                                                                 \
   X(net_listen, 1) X(net_accept, 1) X(net_connect, 2) X(net_send, 2)          \
-  X(net_receive, 1) X(net_close, 1) X(serve, 2) X(run_together, 1)
+  X(net_receive, 1) X(net_close, 1) X(net_set_timeout, 2) X(net_poll, 2)      \
+  X(udp_open, 1) X(udp_send, 4) X(udp_recv, 2) X(udp_close, 1)                \
+  X(http_request, 5) X(serve, 2) X(run_together, 1)
 
 #define ENLNG_MORE_BUILTINS2(X)                                               \
   X(random_seed, 1) X(random_float, 0) X(upper, 1) X(lower, 1) X(trim, 1)     \
@@ -6255,8 +9145,8 @@ static inline EnlngVal enlng_builtin_run_together(EnlngVal fns) {
   X(regex_find, 2) X(regex_find_all, 2) X(regex_groups, 2)                    \
   X(regex_replace, 3) X(regex_split, 2) X(format_time, 2) X(date_parts, 1)    \
   X(make_time, 1) X(is_folder, 1) X(list_folder, 1) X(make_folder, 1)         \
-  X(delete_file, 1) X(rename_file, 2) X(run_command, 1) X(http_get, 1)        \
-  X(http_post, 2) ENLNG_MORE_BUILTINS2(X)
+  X(delete_file, 1) X(rename_file, 2) X(run_command, 1) X(exec_process, 2)    \
+  X(http_get, 1) X(http_post, 2) ENLNG_MORE_BUILTINS2(X)
 
 /* --- The table of built-ins ---------------------------------------------
    One row per built-in: its name and how many inputs it takes. The
@@ -6272,7 +9162,7 @@ static inline EnlngVal enlng_builtin_run_together(EnlngVal fns) {
   X(string_set_at, 3) X(string_replace, 3) X(slc, 3) X(to_number, 1)          \
   X(to_text, 1) X(arguments, 0) X(env, 1) X(type_of, 1) X(char_code, 1)       \
   X(char_of, 1) X(unique, 1) X(remove_key, 2) X(insert_at, 3)                 \
-  X(remove_at, 2) X(time_ms, 0) X(check, 2) ENLNG_MORE_BUILTINS(X)
+  X(remove_at, 2) X(time_ms, 0) X(check, 2) X(error_trace, 0) ENLNG_MORE_BUILTINS(X)
 
 #define ENLNG_BI_ARITY(nm, n)                                                 \
   if (strcmp(name, #nm) == 0)                                                 \
@@ -6287,6 +9177,8 @@ static inline int enlng_builtin_arity(const char *name) {
 #define ENLNG_BI_ARGS1 a[0]
 #define ENLNG_BI_ARGS2 a[0], a[1]
 #define ENLNG_BI_ARGS3 a[0], a[1], a[2]
+#define ENLNG_BI_ARGS4 a[0], a[1], a[2], a[3]
+#define ENLNG_BI_ARGS5 a[0], a[1], a[2], a[3], a[4]
 #define ENLNG_BI_CALL(nm, n)                                                  \
   if (strcmp(name, #nm) == 0)                                                 \
     return enlng_builtin_##nm(ENLNG_BI_ARGS##n);

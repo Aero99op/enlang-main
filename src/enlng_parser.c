@@ -345,6 +345,9 @@ static void ast_each_child(ASTNode *n, AstSlotFn fn, void *ctx) {
     fn(&n->as.ternary.yes, ctx);
     fn(&n->as.ternary.no, ctx);
     break;
+  case AST_DEFER:
+    ast_body_slots(n->as.defer_stmt.body, n->as.defer_stmt.body_count, fn, ctx);
+    break;
   default:
     break;
   }
@@ -3332,6 +3335,40 @@ static ASTNode *parse_statement_inner(Parser *p) {
     return e;
   }
 
+  /* defer <stmt> / defer: block / always do: block */
+  if (match(p, ENLNG_TOKEN_DEFER)) {
+    ASTNode *n = ast_new(AST_DEFER, t->line);
+    if (check(p, ENLNG_TOKEN_COLON)) {
+      parse_block(p, &n->as.defer_stmt.body, &n->as.defer_stmt.body_count);
+    } else if (check(p, ENLNG_TOKEN_NEWLINE) || check(p, ENLNG_TOKEN_EOF) ||
+               check(p, ENLNG_TOKEN_DEDENT)) {
+      set_error(p, "Expected ':' or a statement after 'defer'", t->line);
+      return NULL;
+    } else {
+      int saved_nextra = g_nextra;
+      ASTNode *one = parse_statement(p);
+      int extra = g_nextra - saved_nextra;
+      int cnt = (one ? 1 : 0) + (extra > 0 ? extra : 0);
+      n->as.defer_stmt.body = (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)(cnt > 0 ? cnt : 1));
+      int bi = 0;
+      if (one)
+        n->as.defer_stmt.body[bi++] = one;
+      for (int e = 0; e < extra; e++)
+        n->as.defer_stmt.body[bi++] = g_extra[saved_nextra + e];
+      n->as.defer_stmt.body_count = bi;
+      g_nextra = saved_nextra;
+    }
+    return n;
+  }
+  if (tok_is(t, "always") && tok_is(peek(p, 1), "do") &&
+      peek(p, 2)->type == ENLNG_TOKEN_COLON) {
+    advance(p); /* always */
+    advance(p); /* do */
+    ASTNode *n = ast_new(AST_DEFER, t->line);
+    parse_block(p, &n->as.defer_stmt.body, &n->as.defer_stmt.body_count);
+    return n;
+  }
+
   /* 0. Module Import: use "filename.enlng" / import "filename.enlng" */
   if (match(p, ENLNG_TOKEN_USE)) {
     Token *file_tok = peek(p, 0);
@@ -4371,6 +4408,9 @@ static void frozen_check_block(Parser *p, ASTNode **stmts, int count,
       frozen_check_block(p, n->as.try_stmt.handler,
                          n->as.try_stmt.handler_count, f);
       break;
+    case AST_DEFER:
+      frozen_check_block(p, n->as.defer_stmt.body, n->as.defer_stmt.body_count, f);
+      break;
     case AST_FAIL:
       frozen_check_expr(p, f, n->as.fail_stmt.message);
       break;
@@ -4751,6 +4791,29 @@ static ASTNode *parser_parse_program_inner(Parser *p) {
               }
               prog->as.program.statements[prog->as.program.count++] =
                   sub_prog->as.program.statements[s];
+            }
+            if (alias && g_nmods > 0 && strcmp(g_mods[g_nmods - 1].alias, alias) == 0) {
+              NameSet *mnames = &g_mods[g_nmods - 1].names;
+              ASTNode *mnode = ast_new(AST_EXPR_MAP_LITERAL, stmt->line);
+              mnode->as.map_literal.count = mnames->n;
+              mnode->as.map_literal.keys = (char **)malloc(
+                  sizeof(char *) * (size_t)(mnames->n > 0 ? mnames->n : 1));
+              mnode->as.map_literal.values = (ASTNode **)malloc(
+                  sizeof(ASTNode *) * (size_t)(mnames->n > 0 ? mnames->n : 1));
+              for (int mi = 0; mi < mnames->n; mi++) {
+                mnode->as.map_literal.keys[mi] = enlng_strdup(mnames->v[mi]);
+                char mangled[320];
+                snprintf(mangled, sizeof(mangled), "%s__%s", alias, mnames->v[mi]);
+                mnode->as.map_literal.values[mi] = var_node(mangled, stmt->line);
+              }
+              ASTNode *mdecl = decl_node(enlng_strdup(alias), mnode, false, stmt->line);
+              if (prog->as.program.count >= prog->as.program.capacity) {
+                prog->as.program.capacity *= 2;
+                prog->as.program.statements = (ASTNode **)realloc(
+                    prog->as.program.statements,
+                    sizeof(ASTNode *) * prog->as.program.capacity);
+              }
+              prog->as.program.statements[prog->as.program.count++] = mdecl;
             }
           }
           lexer_free(&sub_lexer);

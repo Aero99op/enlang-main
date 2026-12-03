@@ -1,0 +1,165 @@
+type enlng
+
+# Milestone 2 Verification Suite: Pure-C99 Cryptography Builtins
+
+function repeat_hex with byte_hex, times_n:
+    remember out as ""
+    repeat times_n times:
+        out = out + byte_hex
+    give out
+
+test "random_bytes basic properties and bounds":
+    remember r0 as random_bytes(0)
+    check that type_of(r0) is "bytes"
+    check that len(r0) is 0
+    check that bytes_len(r0) is 0
+
+    remember r1 as random_bytes(32)
+    remember r2 as random_bytes(32)
+    check that type_of(r1) is "bytes"
+    check that type_of(r2) is "bytes"
+    check that len(r1) is 32
+    check that bytes_len(r1) is 32
+    check that len(r2) is 32
+    check that r1 is not equal to r2
+
+    remember neg_err as false
+    try:
+        remember bad1 as random_bytes(-1)
+    on error as err:
+        neg_err = true
+    check that neg_err is true
+
+    remember big_err as false
+    try:
+        remember bad2 as random_bytes(20000000)
+    on error as err:
+        big_err = true
+    check that big_err is true
+
+test "hmac_sha256 RFC 4231 test vectors (text and bytes)":
+    # Empty key and message
+    check that hmac_sha256("", "") is "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+    check that hmac_sha256(bytes_new(0), bytes_new(0)) is "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+
+    # RFC 4231 Case 1: key = 0x0b * 20, data = "Hi There"
+    remember k1 as bytes_from_hex(repeat_hex("0b", 20))
+    remember d1_txt as "Hi There"
+    remember d1_bin as bytes_from_hex("4869205468657265")
+    remember exp1 as "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    check that len(exp1) is 64
+    check that hmac_sha256(k1, d1_txt) is exp1
+    check that hmac_sha256(k1, d1_bin) is exp1
+
+    # RFC 4231 Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    remember k2_txt as "Jefe"
+    remember k2_bin as bytes_from_text(k2_txt)
+    remember d2_txt as "what do ya want for nothing?"
+    remember d2_bin as bytes_from_text(d2_txt)
+    remember exp2 as "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    check that hmac_sha256(k2_txt, d2_txt) is exp2
+    check that hmac_sha256(k2_bin, d2_txt) is exp2
+    check that hmac_sha256(k2_txt, d2_bin) is exp2
+    check that hmac_sha256(k2_bin, d2_bin) is exp2
+
+    # RFC 4231 Case 3: key = 0xaa * 20, data = 0xdd * 50
+    remember k3 as bytes_from_hex(repeat_hex("aa", 20))
+    remember d3 as bytes_from_hex(repeat_hex("dd", 50))
+    check that hmac_sha256(k3, d3) is "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+
+    # RFC 4231 Case 4: key = 0x01..0x19 (25 bytes), data = 0xcd * 50
+    remember k4 as bytes_from_hex("0102030405060708090a0b0c0d0e0f10111213141516171819")
+    remember d4 as bytes_from_hex(repeat_hex("cd", 50))
+    check that hmac_sha256(k4, d4) is "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
+
+    # RFC 4231 Case 6: key = 0xaa * 131, data = "Test Using Larger Than Block-Size Key - Hash Key First"
+    remember k6 as bytes_from_hex(repeat_hex("aa", 131))
+    remember d6_txt as "Test Using Larger Than Block-Size Key - Hash Key First"
+    remember d6_bin as bytes_from_text(d6_txt)
+    remember exp6 as "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    check that hmac_sha256(k6, d6_txt) is exp6
+    check that hmac_sha256(k6, d6_bin) is exp6
+
+    # RFC 4231 Case 7: key = 0xaa * 131, data = 152-byte message
+    remember d7_txt as "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+    remember d7_bin as bytes_from_text(d7_txt)
+    remember exp7 as "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
+    check that hmac_sha256(k6, d7_txt) is exp7
+    check that hmac_sha256(k6, d7_bin) is exp7
+
+test "pbkdf2_sha256 RFC vectors, multi-block dk_len, and validation":
+    remember dk1 as pbkdf2_sha256("password", "salt", 1, 32)
+    check that len(dk1) is 64
+    check that dk1 is "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+
+    remember dk2 as pbkdf2_sha256("password", "salt", 2, 32)
+    check that dk2 is "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+    check that pbkdf2_sha256(bytes_from_text("password"), bytes_from_text("salt"), 2, 32) is dk2
+    check that pbkdf2_sha256(bytes_from_text("password"), "salt", 2, 32) is dk2
+    check that pbkdf2_sha256("password", bytes_from_text("salt"), 2, 32) is dk2
+
+    remember dk3 as pbkdf2_sha256("password", "salt", 4096, 32)
+    check that dk3 is "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+
+    remember dk40 as pbkdf2_sha256("password", "salt", 4096, 40)
+    check that len(dk40) is 80
+    check that dk40 is "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134af7ad98c1b458ce3f"
+    check that pbkdf2_sha256(bytes_from_text("password"), bytes_from_text("salt"), 4096, 40) is dk40
+
+    remember iter0_err as false
+    try:
+        remember e1 as pbkdf2_sha256("password", "salt", 0, 32)
+    on error as err:
+        iter0_err = true
+    check that iter0_err is true
+
+    remember iter_neg_err as false
+    try:
+        remember e2 as pbkdf2_sha256("password", "salt", -1, 32)
+    on error as err:
+        iter_neg_err = true
+    check that iter_neg_err is true
+
+    remember dk0_err as false
+    try:
+        remember e3 as pbkdf2_sha256("password", "salt", 1, 0)
+    on error as err:
+        dk0_err = true
+    check that dk0_err is true
+
+    remember dk_big_err as false
+    try:
+        remember e4 as pbkdf2_sha256("password", "salt", 1, 65537)
+    on error as err:
+        dk_big_err = true
+    check that dk_big_err is true
+
+test "secure_equal constant-time comparisons":
+    check that secure_equal("", "") is true
+    check that secure_equal("alpha-beta-gamma", "alpha-beta-gamma") is true
+    check that secure_equal("alpha-beta-gamma", "alpha-beta-gammb") is false
+    check that secure_equal("alpha-beta-gamma", "blpha-beta-gamma") is false
+    check that secure_equal("abc", "abcd") is false
+    check that secure_equal("", "a") is false
+
+    remember b_a as bytes_from_hex("00112233ff")
+    remember b_same as bytes_from_hex("00112233ff")
+    remember b_diff_last as bytes_from_hex("00112233fe")
+    remember b_diff_first as bytes_from_hex("01112233ff")
+    remember b_short as bytes_from_hex("00112233")
+    check that secure_equal(bytes_new(0), bytes_new(0)) is true
+    check that secure_equal(b_a, b_same) is true
+    check that secure_equal(b_a, b_diff_last) is false
+    check that secure_equal(b_a, b_diff_first) is false
+    check that secure_equal(b_a, b_short) is false
+
+    check that secure_equal("abc", bytes_from_text("abc")) is false
+
+test "crc32 standard IEEE 802.3 vectors":
+    check that crc32("") is 0
+    check that crc32(bytes_new(0)) is 0
+    check that crc32("123456789") is 3421780262
+    check that crc32(bytes_from_text("123456789")) is 3421780262
+    check that crc32(bytes_from_hex("00ff00")) is 1818567776
+
+show "crypto_test.enlng complete"

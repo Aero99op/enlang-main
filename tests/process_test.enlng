@@ -1,0 +1,142 @@
+type enlng
+
+# Milestone 3 Verification Suite: Safe Subprocess Execution (exec_process)
+
+function find_enlng_bin:
+    remember eb as env("ENLNG_BIN")
+    when eb is not null and len(eb) > 0:
+        give eb
+    when os_name() is "windows":
+        when file_exists("enlng.exe"):
+            give "enlng.exe"
+        when file_exists("website/enlng.exe"):
+            give "website/enlng.exe"
+        give "enlng.exe"
+    when file_exists("./enlng"):
+        give "./enlng"
+    give "enlng"
+
+function proc_code with res:
+    check that has_key(res, "code") is true
+    give res["code"]
+
+function build_helper_source:
+    remember lines as [
+        "type enlng",
+        "remember args as arguments()",
+        "remember fail_mode as false",
+        "for each arg in args:",
+        "    when arg is \"--fail\":",
+        "        fail_mode = true",
+        "when fail_mode:",
+        "    show \"stdout_before_fail\"",
+        "    fail \"stderr_boom_marker\"",
+        "show \"ARG_COUNT=\" + to_text(len(args))",
+        "remember idx as 0",
+        "for each arg in args:",
+        "    show \"ARG[\" + to_text(idx) + \"]=\" + arg",
+        "    idx increases by 1",
+        "remember inp as read_all_input()",
+        "show \"STDIN_BEGIN\"",
+        "show inp",
+        "show \"STDIN_END\""
+    ]
+    give join(lines, "\n") + "\n"
+
+remember enlng_bin as find_enlng_bin()
+remember helper_file as "tmp_proc_helper_" + uuid() + ".enlng"
+remember canary_file as "tmp_proc_canary_" + uuid() + ".txt"
+
+function cleanup_temp:
+    when file_exists(helper_file):
+        delete_file(helper_file)
+    when file_exists(canary_file):
+        delete_file(canary_file)
+
+try:
+    write_file(helper_file, build_helper_source())
+
+    test "exec_process stdout, args, and multi-line stdin piping":
+        remember argv as [enlng_bin, "run", helper_file, "alpha", "beta gamma"]
+        remember stdin_data as "line one\nline two\nline three"
+        remember res as exec_process(argv, stdin_data)
+        check that res is a map
+        check that has_key(res, "stdout") is true
+        check that has_key(res, "stderr") is true
+        check that proc_code(res) is 0
+        remember out_norm as replace(res["stdout"], "\r\n", "\n")
+        check that contains(out_norm, "ARG_COUNT=2\n") is true
+        check that contains(out_norm, "ARG[0]=alpha\n") is true
+        check that contains(out_norm, "ARG[1]=beta gamma\n") is true
+        check that contains(out_norm, "STDIN_BEGIN\nline one\nline two\nline three\nSTDIN_END\n") is true
+        check that res["stderr"] is ""
+
+    test "exec_process empty stdin and empty extra args":
+        remember argv as [enlng_bin, "run", helper_file]
+        remember res as exec_process(argv, "")
+        check that proc_code(res) is 0
+        remember out_norm as replace(res["stdout"], "\r\n", "\n")
+        check that contains(out_norm, "ARG_COUNT=0\n") is true
+        check that contains(out_norm, "STDIN_BEGIN\n\nSTDIN_END\n") is true
+
+    test "exec_process stderr separation and non-zero exit codes":
+        remember fail_argv as [enlng_bin, "run", helper_file, "--fail"]
+        remember fail_res as exec_process(fail_argv, "")
+        check that proc_code(fail_res) is not equal to 0
+        remember fail_out as replace(fail_res["stdout"], "\r\n", "\n")
+        remember fail_err as replace(fail_res["stderr"], "\r\n", "\n")
+        check that contains(fail_out, "stdout_before_fail") is true
+        check that contains(fail_err, "stderr_boom_marker") is true
+        check that not contains(fail_out, "stderr_boom_marker") is true
+
+        remember exit7_argv as ["cmd.exe", "/c", "exit 7"] if os_name() is "windows" otherwise ["/bin/sh", "-c", "exit 7"]
+        remember res7 as exec_process(exit7_argv, "")
+        check that proc_code(res7) is 7
+
+    test "exec_process shell-metacharacter injection safety":
+        remember inj1 as "; echo pwned"
+        remember inj2 as "a & b | c > nul"
+        remember inj3 as "he\"llo\\"
+        remember inj4 as "a & echo pwned > " + canary_file
+        remember inj5 as "$HOME %PATH% `whoami`"
+        remember inj_argv as [enlng_bin, "run", helper_file, inj1, inj2, inj3, inj4, inj5]
+        remember res as exec_process(inj_argv, "safe_stdin")
+        check that proc_code(res) is 0
+        remember out_norm as replace(res["stdout"], "\r\n", "\n")
+        check that contains(out_norm, "ARG_COUNT=5\n") is true
+        check that contains(out_norm, "ARG[0]=" + inj1 + "\n") is true
+        check that contains(out_norm, "ARG[1]=" + inj2 + "\n") is true
+        check that contains(out_norm, "ARG[2]=" + inj3 + "\n") is true
+        check that contains(out_norm, "ARG[3]=" + inj4 + "\n") is true
+        check that contains(out_norm, "ARG[4]=" + inj5 + "\n") is true
+        check that file_exists(canary_file) is false
+
+    test "exec_process invalid arguments rejection":
+        remember empty_list_err as false
+        try:
+            remember r1 as exec_process([], null)
+        on error as err:
+            empty_list_err = true
+        check that empty_list_err is true
+
+        remember empty_prog_err as false
+        try:
+            remember r2 as exec_process([""], "")
+        on error as err:
+            empty_prog_err = true
+        check that empty_prog_err is true
+
+        remember non_str_err as false
+        try:
+            remember r3 as exec_process([123], "")
+        on error as err:
+            non_str_err = true
+        check that non_str_err is true
+on error as main_err:
+    cleanup_temp()
+    fail main_err
+
+cleanup_temp()
+check that file_exists(helper_file) is false
+check that file_exists(canary_file) is false
+show "process_test.enlng complete"
