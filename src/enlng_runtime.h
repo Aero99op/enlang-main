@@ -36,8 +36,12 @@
 
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #ifndef __EMSCRIPTEN__
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <pthread.h>
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -4826,32 +4830,355 @@ static inline void enlng_sha_block(EnlngSha *s, const unsigned char *p) {
   s->h[4] += e; s->h[5] += f; s->h[6] += g; s->h[7] += h;
 }
 
-static inline EnlngVal enlng_builtin_sha256(EnlngVal text) {
-  const unsigned char *m = (const unsigned char *)enlng_need_text("sha256", text);
-  size_t len = strlen((const char *)m);
+static inline void enlng_zeroize(void *ptr, size_t len) {
+  volatile uint8_t *p = (volatile uint8_t *)ptr;
+  while (len-- > 0)
+    *p++ = 0;
+}
+
+static inline void enlng_as_byte_slice(const char *fn, EnlngVal v,
+                                       const uint8_t **ptr, size_t *len) {
+  if (v.type == ENLNG_VAL_STRING && v.as.s) {
+    *ptr = (const uint8_t *)v.as.s;
+    *len = enlng_str_len(v.as.s);
+    return;
+  }
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes) {
+    *ptr = v.as.bytes->data;
+    *len = v.as.bytes->len;
+    return;
+  }
+  char msg[200];
+  snprintf(msg, sizeof(msg), "'%s' needs text or bytes, but got %s.",
+           fn, enlng_kind(v));
+  enlng_throw(msg);
+}
+
+static inline EnlngVal enlng_hex_lower(const uint8_t *in, size_t len) {
+  static const char hex[] = "0123456789abcdef";
+  if (len == 0)
+    return enlng_make_string("");
+  EnlngVal out = enlng_alloc_string(len * 2u);
+  for (size_t i = 0; i < len; i++) {
+    uint8_t b = in[i];
+    out.as.s[i * 2u] = hex[(b >> 4) & 0x0Fu];
+    out.as.s[i * 2u + 1u] = hex[b & 0x0Fu];
+  }
+  return out;
+}
+
+static inline void enlng_sha_init(EnlngSha *s) {
+  static const uint32_t init[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u,
+                                   0xa54ff53au, 0x510e527fu, 0x9b05688cu,
+                                   0x1f83d9abu, 0x5be0cd19u};
+  memcpy(s->h, init, sizeof(init));
+  s->bits = 0;
+  s->n = 0;
+}
+
+static inline void enlng_sha_update(EnlngSha *s, const uint8_t *data, size_t len) {
+  if (len == 0 || !data)
+    return;
+  s->bits += (uint64_t)len * 8u;
+  size_t off = 0;
+  if (s->n > 0) {
+    size_t take = 64u - s->n;
+    if (take > len)
+      take = len;
+    memcpy(s->buf + s->n, data, take);
+    s->n += take;
+    off += take;
+    if (s->n == 64u) {
+      enlng_sha_block(s, s->buf);
+      s->n = 0;
+    }
+  }
+  while (off + 64u <= len) {
+    enlng_sha_block(s, (const unsigned char *)(data + off));
+    off += 64u;
+  }
+  if (off < len) {
+    size_t rem = len - off;
+    memcpy(s->buf, data + off, rem);
+    s->n = rem;
+  }
+}
+
+static inline void enlng_sha_final(EnlngSha *s, uint8_t out[32]) {
+  s->buf[s->n++] = 0x80u;
+  if (s->n > 56u) {
+    if (s->n < 64u)
+      memset(s->buf + s->n, 0, 64u - s->n);
+    enlng_sha_block(s, s->buf);
+    s->n = 0;
+  }
+  if (s->n < 56u)
+    memset(s->buf + s->n, 0, 56u - s->n);
+  for (int k = 0; k < 8; k++)
+    s->buf[63 - k] = (unsigned char)(s->bits >> (8 * k));
+  enlng_sha_block(s, s->buf);
+  for (int k = 0; k < 8; k++) {
+    out[k * 4 + 0] = (uint8_t)(s->h[k] >> 24);
+    out[k * 4 + 1] = (uint8_t)(s->h[k] >> 16);
+    out[k * 4 + 2] = (uint8_t)(s->h[k] >> 8);
+    out[k * 4 + 3] = (uint8_t)(s->h[k]);
+  }
+  enlng_zeroize(s, sizeof(*s));
+}
+
+static inline void enlng_sha256_raw(const uint8_t *data, size_t len, uint8_t out[32]) {
   EnlngSha s;
-  static const uint32_t init[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                                   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-  memcpy(s.h, init, sizeof(init));
-  size_t i = 0;
-  for (; i + 64 <= len; i += 64)
-    enlng_sha_block(&s, m + i);
-  unsigned char tail[128];
-  size_t rest = len - i;
-  memset(tail, 0, sizeof(tail));
-  memcpy(tail, m + i, rest);
-  tail[rest] = 0x80;
-  size_t total = rest + 9 <= 64 ? 64 : 128;
-  uint64_t bits = (uint64_t)len * 8;
-  for (int k = 0; k < 8; k++)
-    tail[total - 1 - k] = (unsigned char)(bits >> (8 * k));
-  enlng_sha_block(&s, tail);
-  if (total == 128)
-    enlng_sha_block(&s, tail + 64);
-  char out[65];
-  for (int k = 0; k < 8; k++)
-    snprintf(out + k * 8, 9, "%08x", s.h[k]);
-  return enlng_make_string(out);
+  enlng_sha_init(&s);
+  enlng_sha_update(&s, data, len);
+  enlng_sha_final(&s, out);
+}
+
+static inline void enlng_hmac_sha256_prep(const uint8_t *key, size_t klen,
+                                          EnlngSha *ipad_ctx, EnlngSha *opad_ctx) {
+  uint8_t kbuf[64];
+  uint8_t pad[64];
+  memset(kbuf, 0, sizeof(kbuf));
+  if (klen > 64u) {
+    enlng_sha256_raw(key, klen, kbuf);
+  } else if (klen > 0 && key) {
+    memcpy(kbuf, key, klen);
+  }
+  for (size_t i = 0; i < 64u; i++)
+    pad[i] = (uint8_t)(kbuf[i] ^ 0x36u);
+  enlng_sha_init(ipad_ctx);
+  enlng_sha_update(ipad_ctx, pad, 64u);
+  for (size_t i = 0; i < 64u; i++)
+    pad[i] = (uint8_t)(kbuf[i] ^ 0x5cu);
+  enlng_sha_init(opad_ctx);
+  enlng_sha_update(opad_ctx, pad, 64u);
+  enlng_zeroize(kbuf, sizeof(kbuf));
+  enlng_zeroize(pad, sizeof(pad));
+}
+
+static inline void enlng_hmac_sha256_raw(const uint8_t *key, size_t klen,
+                                         const uint8_t *msg, size_t mlen,
+                                         uint8_t out[32]) {
+  EnlngSha ictx, octx;
+  uint8_t inner[32];
+  enlng_hmac_sha256_prep(key, klen, &ictx, &octx);
+  enlng_sha_update(&ictx, msg, mlen);
+  enlng_sha_final(&ictx, inner);
+  enlng_sha_update(&octx, inner, 32u);
+  enlng_sha_final(&octx, out);
+  enlng_zeroize(inner, sizeof(inner));
+}
+
+static inline EnlngVal enlng_builtin_sha256(EnlngVal input) {
+  const uint8_t *m = NULL;
+  size_t len = 0;
+  enlng_as_byte_slice("sha256", input, &m, &len);
+  uint8_t digest[32];
+  enlng_sha256_raw(m, len, digest);
+  return enlng_hex_lower(digest, 32u);
+}
+
+static inline EnlngVal enlng_builtin_random_bytes(EnlngVal n_val) {
+  int64_t n = enlng_need_whole("random_bytes", n_val);
+  if (n < 0 || (uint64_t)n > (uint64_t)(16u * 1024u * 1024u))
+    enlng_throw("random_bytes: length must be between 0 and 16777216.");
+  if (n == 0)
+    return enlng_make_bytes(enlng_bytes_create(0));
+  EnlngBytes *out = enlng_bytes_create((size_t)n);
+#if defined(_WIN32)
+  typedef LONG (WINAPI *EnlngBCryptGenRandomFn)(void *, unsigned char *,
+                                                unsigned long, unsigned long);
+  typedef BOOLEAN (WINAPI *EnlngRtlGenRandomFn)(void *, unsigned long);
+  static EnlngBCryptGenRandomFn fn_bcrypt = NULL;
+  static EnlngRtlGenRandomFn fn_rtl = NULL;
+  static int rng_init = 0;
+  if (!rng_init) {
+    HMODULE hb = GetModuleHandleA("bcrypt.dll");
+    if (!hb)
+      hb = LoadLibraryA("bcrypt.dll");
+    if (hb) {
+      union { FARPROC fp; EnlngBCryptGenRandomFn fn; } u;
+      u.fp = GetProcAddress(hb, "BCryptGenRandom");
+      fn_bcrypt = u.fn;
+    }
+    if (!fn_bcrypt) {
+      HMODULE ha = GetModuleHandleA("advapi32.dll");
+      if (!ha)
+        ha = LoadLibraryA("advapi32.dll");
+      if (ha) {
+        union { FARPROC fp; EnlngRtlGenRandomFn fn; } u;
+        u.fp = GetProcAddress(ha, "SystemFunction036");
+        fn_rtl = u.fn;
+      }
+    }
+    rng_init = 1;
+  }
+  bool ok = false;
+  if (fn_bcrypt) {
+    ok = fn_bcrypt(NULL, (unsigned char *)out->data, (unsigned long)n, 0x00000002u) == 0;
+  } else if (fn_rtl) {
+    ok = fn_rtl(out->data, (unsigned long)n) != 0;
+  }
+  if (!ok)
+    enlng_throw("random_bytes: OS cryptographic RNG failed.");
+#elif defined(__EMSCRIPTEN__)
+  size_t off = 0;
+  while (off < (size_t)n) {
+    size_t chunk = (size_t)n - off;
+    if (chunk > 256u)
+      chunk = 256u;
+    if (getentropy(out->data + off, chunk) != 0)
+      enlng_throw("random_bytes: cryptographic RNG unavailable.");
+    off += chunk;
+  }
+#else
+  size_t off = 0;
+#if defined(__linux__) && defined(SYS_getrandom)
+  int use_urandom = 0;
+  while (off < (size_t)n) {
+    long r = syscall(SYS_getrandom, out->data + off, (size_t)n - off, 0u);
+    if (r > 0) {
+      off += (size_t)r;
+    } else if (r < 0 && errno == EINTR) {
+      continue;
+    } else if (r < 0 && errno == ENOSYS) {
+      use_urandom = 1;
+      break;
+    } else {
+      enlng_throw("random_bytes: getrandom failed.");
+    }
+  }
+  if (use_urandom) {
+#endif
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0)
+      enlng_throw("random_bytes: could not open /dev/urandom.");
+    while (off < (size_t)n) {
+      ssize_t r = read(fd, out->data + off, (size_t)n - off);
+      if (r > 0) {
+        off += (size_t)r;
+      } else if (r < 0 && errno == EINTR) {
+        continue;
+      } else {
+        close(fd);
+        enlng_throw("random_bytes: failed reading /dev/urandom.");
+      }
+    }
+    close(fd);
+#if defined(__linux__) && defined(SYS_getrandom)
+  }
+#endif
+#endif
+  return enlng_make_bytes(out);
+}
+
+static inline EnlngVal enlng_builtin_hmac_sha256(EnlngVal key_val, EnlngVal msg_val) {
+  const uint8_t *key = NULL, *msg = NULL;
+  size_t klen = 0, mlen = 0;
+  enlng_as_byte_slice("hmac_sha256", key_val, &key, &klen);
+  enlng_as_byte_slice("hmac_sha256", msg_val, &msg, &mlen);
+  uint8_t mac[32];
+  enlng_hmac_sha256_raw(key, klen, msg, mlen, mac);
+  EnlngVal res = enlng_hex_lower(mac, 32u);
+  enlng_zeroize(mac, sizeof(mac));
+  return res;
+}
+
+static inline EnlngVal enlng_builtin_pbkdf2_sha256(EnlngVal pass_val,
+                                                   EnlngVal salt_val,
+                                                   EnlngVal iter_val,
+                                                   EnlngVal dklen_val) {
+  const uint8_t *pass = NULL, *salt = NULL;
+  size_t pass_len = 0, salt_len = 0;
+  enlng_as_byte_slice("pbkdf2_sha256", pass_val, &pass, &pass_len);
+  enlng_as_byte_slice("pbkdf2_sha256", salt_val, &salt, &salt_len);
+  int64_t iters = enlng_need_whole("pbkdf2_sha256", iter_val);
+  int64_t dk_len_i = enlng_need_whole("pbkdf2_sha256", dklen_val);
+  if (iters < 1 || iters > 10000000)
+    enlng_throw("pbkdf2_sha256: iterations must be between 1 and 10000000.");
+  if (dk_len_i < 1 || dk_len_i > 65536)
+    enlng_throw("pbkdf2_sha256: dk_len must be between 1 and 65536.");
+  size_t dk_len = (size_t)dk_len_i;
+  uint8_t *dk = (uint8_t *)malloc(dk_len);
+  if (!dk)
+    enlng_out_of_memory(dk_len);
+  EnlngSha ictx_base, octx_base;
+  enlng_hmac_sha256_prep(pass, pass_len, &ictx_base, &octx_base);
+  size_t blocks = (dk_len + 31u) / 32u;
+  size_t pos = 0;
+  for (size_t blk = 1; blk <= blocks; blk++) {
+    uint8_t ctr[4];
+    ctr[0] = (uint8_t)((blk >> 24) & 0xFFu);
+    ctr[1] = (uint8_t)((blk >> 16) & 0xFFu);
+    ctr[2] = (uint8_t)((blk >> 8) & 0xFFu);
+    ctr[3] = (uint8_t)(blk & 0xFFu);
+    uint8_t u[32], t[32], inner[32];
+    EnlngSha ictx = ictx_base;
+    EnlngSha octx = octx_base;
+    if (salt_len > 0 && salt)
+      enlng_sha_update(&ictx, salt, salt_len);
+    enlng_sha_update(&ictx, ctr, 4u);
+    enlng_sha_final(&ictx, inner);
+    enlng_sha_update(&octx, inner, 32u);
+    enlng_sha_final(&octx, u);
+    memcpy(t, u, 32u);
+    for (int64_t j = 1; j < iters; j++) {
+      ictx = ictx_base;
+      octx = octx_base;
+      enlng_sha_update(&ictx, u, 32u);
+      enlng_sha_final(&ictx, inner);
+      enlng_sha_update(&octx, inner, 32u);
+      enlng_sha_final(&octx, u);
+      for (size_t k = 0; k < 32u; k++)
+        t[k] ^= u[k];
+    }
+    size_t take = dk_len - pos;
+    if (take > 32u)
+      take = 32u;
+    memcpy(dk + pos, t, take);
+    pos += take;
+    enlng_zeroize(u, sizeof(u));
+    enlng_zeroize(t, sizeof(t));
+    enlng_zeroize(inner, sizeof(inner));
+  }
+  enlng_zeroize(&ictx_base, sizeof(ictx_base));
+  enlng_zeroize(&octx_base, sizeof(octx_base));
+  EnlngVal res = enlng_hex_lower(dk, dk_len);
+  enlng_zeroize(dk, dk_len);
+  free(dk);
+  return res;
+}
+
+static inline EnlngVal enlng_builtin_secure_equal(EnlngVal a_val, EnlngVal b_val) {
+  const uint8_t *pa = NULL, *pb = NULL;
+  size_t la = 0, lb = 0;
+  enlng_as_byte_slice("secure_equal", a_val, &pa, &la);
+  enlng_as_byte_slice("secure_equal", b_val, &pb, &lb);
+  if (a_val.type != b_val.type)
+    return enlng_make_bool(false);
+  size_t n = la > lb ? la : lb;
+  volatile uint8_t diff = (uint8_t)(la != lb ? 1u : 0u);
+  for (size_t i = 0; i < n; i++) {
+    uint8_t ca = (i < la && pa) ? pa[i] : 0u;
+    uint8_t cb = (i < lb && pb) ? pb[i] : 0u;
+    diff |= (uint8_t)(ca ^ cb);
+  }
+  return enlng_make_bool(diff == 0);
+}
+
+static inline EnlngVal enlng_builtin_crc32(EnlngVal data_val) {
+  const uint8_t *p = NULL;
+  size_t len = 0;
+  enlng_as_byte_slice("crc32", data_val, &p, &len);
+  uint32_t crc = 0xFFFFFFFFu;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= (uint32_t)p[i];
+    for (int b = 0; b < 8; b++) {
+      uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
+      crc = (crc >> 1) ^ (0xEDB88320u & mask);
+    }
+  }
+  crc ^= 0xFFFFFFFFu;
+  return enlng_make_int((int64_t)crc);
 }
 
 static inline EnlngVal enlng_builtin_hex_encode(EnlngVal text) {
@@ -6680,6 +7007,8 @@ static inline EnlngVal enlng_builtin_run_together(EnlngVal fns) {
   X(bytes_get, 2) X(bytes_set, 3) X(bytes_slice, 3) X(bytes_concat, 2)        \
   X(bytes_read_file, 1) X(bytes_write_file, 2) X(bytes_to_hex, 1)             \
   X(bytes_from_hex, 1) X(bytes_to_base64, 1) X(bytes_from_base64, 1)          \
+  X(random_bytes, 1) X(hmac_sha256, 2) X(pbkdf2_sha256, 4) X(secure_equal, 2) \
+  X(crc32, 1)                                                                 \
   X(net_listen, 1) X(net_accept, 1) X(net_connect, 2) X(net_send, 2)          \
   X(net_receive, 1) X(net_close, 1) X(serve, 2) X(run_together, 1)
 
