@@ -271,6 +271,9 @@ static const char *cn(const char *name) {
 
 /* Forward declarations */
 static void generate_expression(CodeGen *cg, ASTNode *node);
+typedef struct UnboxFnTable UnboxFnTable;
+static UnboxFnTable *g_unbox_tbl = NULL;
+static bool cg_try_emit_fast_for_range(CodeGen *cg, ASTNode *n, int ogc, int igc);
 /* The list or map an index assignment writes into: a plain name, or for a
    nested assignment such as g[1][2] = v the expression g[1]. */
 static void emit_mutation_container(CodeGen *cg, ASTNode *n) {
@@ -399,7 +402,10 @@ static void generate_expression(CodeGen *cg, ASTNode *n) {
 
   switch (n->type) {
   case AST_EXPR_LITERAL_INT:
-    emit(cg, "enlng_make_int(%lldLL)", (long long)n->as.literal.int_val);
+    if (n->as.literal.int_val == INT64_MIN)
+      emit(cg, "enlng_make_int(INT64_MIN)");
+    else
+      emit(cg, "enlng_make_int(%lldLL)", (long long)n->as.literal.int_val);
     break;
 
   case AST_EXPR_LITERAL_FLOAT: {
@@ -902,6 +908,8 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
       loop_outer_gc_ids[cg->loop_depth - 1] = ogc;
       loop_iter_gc_ids[cg->loop_depth - 1] = igc;
     }
+    if (cg_try_emit_fast_for_range(cg, n, ogc, igc))
+      break;
     emit_indent(cg);
     emit(cg, "{\n");
     cg->indent_level++;
@@ -2096,6 +2104,1058 @@ static void emit_ffi_function(CodeGen *cg, ASTNode *stmt) {
   emit(cg, "}\n\n");
 }
 
+/* ========================================================================= */
+/*  MILESTONE 6: SOUND FIXED-POINT UNBOXED INT64 FAST-PATH                   */
+/* ========================================================================= */
+
+typedef struct {
+  const char *names[256];
+  int count;
+} UnboxScope;
+
+struct UnboxFnTable {
+  ASTNode **fns;
+  bool *eligible;
+  int count;
+};
+
+typedef struct {
+  bool can_bail;
+  bool has_skip;
+  const char *ext_vars[64];
+  bool ext_written[64];
+  int n_ext;
+} LoopBodyInfo;
+
+static bool unbox_scope_has(const UnboxScope *s, const char *name) {
+  if (!s || !name)
+    return false;
+  for (int i = 0; i < s->count && i < 256; i++) {
+    if (s->names[i] && strcmp(s->names[i], name) == 0)
+      return true;
+  }
+  return false;
+}
+
+static bool unbox_scope_add(UnboxScope *s, const char *name) {
+  if (!s || !name)
+    return false;
+  if (unbox_scope_has(s, name))
+    return true;
+  if (s->count >= 256)
+    return false;
+  s->names[s->count++] = name;
+  return true;
+}
+
+static int unbox_find_fn(const UnboxFnTable *tbl, const char *name) {
+  if (!tbl || !name)
+    return -1;
+  for (int i = 0; i < tbl->count; i++) {
+    if (tbl->fns[i] && tbl->fns[i]->as.func_def.name &&
+        strcmp(tbl->fns[i]->as.func_def.name, name) == 0)
+      return i;
+  }
+  return -1;
+}
+
+static bool cg_is_pure_int_expr(const ASTNode *n, const UnboxScope *scope,
+                                const UnboxFnTable *tbl);
+
+static bool cg_is_pure_bool_expr(const ASTNode *n, const UnboxScope *scope,
+                                 const UnboxFnTable *tbl) {
+  if (!n)
+    return false;
+  switch (n->type) {
+  case AST_EXPR_LITERAL_BOOL:
+    return true;
+  case AST_EXPR_UNARY:
+    return n->as.unary_expr.op == ENLNG_TOKEN_NOT &&
+           cg_is_pure_bool_expr(n->as.unary_expr.operand, scope, tbl);
+  case AST_EXPR_BINARY:
+    switch (n->as.binary_expr.op) {
+    case ENLNG_TOKEN_EQ:
+    case ENLNG_TOKEN_NEQ:
+    case ENLNG_TOKEN_GT:
+    case ENLNG_TOKEN_LT:
+    case ENLNG_TOKEN_GTE:
+    case ENLNG_TOKEN_LTE:
+      return cg_is_pure_int_expr(n->as.binary_expr.left, scope, tbl) &&
+             cg_is_pure_int_expr(n->as.binary_expr.right, scope, tbl);
+    case ENLNG_TOKEN_AND:
+    case ENLNG_TOKEN_OR:
+      return cg_is_pure_bool_expr(n->as.binary_expr.left, scope, tbl) &&
+             cg_is_pure_bool_expr(n->as.binary_expr.right, scope, tbl);
+    default:
+      return false;
+    }
+  default:
+    return false;
+  }
+}
+
+static bool cg_is_pure_int_expr(const ASTNode *n, const UnboxScope *scope,
+                                const UnboxFnTable *tbl) {
+  if (!n)
+    return false;
+  switch (n->type) {
+  case AST_EXPR_LITERAL_INT:
+    return true;
+  case AST_EXPR_VARIABLE:
+    return unbox_scope_has(scope, n->as.variable.name);
+  case AST_EXPR_UNARY:
+    return n->as.unary_expr.op == ENLNG_TOKEN_SUB &&
+           cg_is_pure_int_expr(n->as.unary_expr.operand, scope, tbl);
+  case AST_EXPR_BINARY:
+    switch (n->as.binary_expr.op) {
+    case ENLNG_TOKEN_ADD:
+    case ENLNG_TOKEN_SUB:
+    case ENLNG_TOKEN_MUL:
+    case ENLNG_TOKEN_MOD:
+      return cg_is_pure_int_expr(n->as.binary_expr.left, scope, tbl) &&
+             cg_is_pure_int_expr(n->as.binary_expr.right, scope, tbl);
+    default:
+      return false;
+    }
+  case AST_EXPR_TERNARY:
+    return cg_is_pure_bool_expr(n->as.ternary.cond, scope, tbl) &&
+           cg_is_pure_int_expr(n->as.ternary.yes, scope, tbl) &&
+           cg_is_pure_int_expr(n->as.ternary.no, scope, tbl);
+  case AST_EXPR_CALL: {
+    if (n->as.call_expr.builtin_only)
+      return false;
+    const char *fname = n->as.call_expr.func_name;
+    if (!fname || unbox_scope_has(scope, fname))
+      return false;
+    int idx = unbox_find_fn(tbl, fname);
+    if (idx < 0 || !tbl->eligible[idx])
+      return false;
+    ASTNode *fn = tbl->fns[idx];
+    if (n->as.call_expr.arg_count != fn->as.func_def.param_count ||
+        n->as.call_expr.arg_count > 16)
+      return false;
+    for (int i = 0; i < n->as.call_expr.arg_count; i++) {
+      if (!cg_is_pure_int_expr(n->as.call_expr.args[i], scope, tbl))
+        return false;
+    }
+    return true;
+  }
+  default:
+    return false;
+  }
+}
+
+static bool cg_has_defer_block(ASTNode **stmts, int count) {
+  for (int i = 0; i < count; i++) {
+    ASTNode *s = stmts[i];
+    if (!s)
+      continue;
+    switch (s->type) {
+    case AST_DEFER:
+      return true;
+    case AST_WHEN:
+      if (cg_has_defer_block(s->as.when_stmt.then_body, s->as.when_stmt.then_count) ||
+          cg_has_defer_block(s->as.when_stmt.else_body, s->as.when_stmt.else_count))
+        return true;
+      break;
+    case AST_FOR_RANGE:
+      if (cg_has_defer_block(s->as.for_range.body, s->as.for_range.body_count))
+        return true;
+      break;
+    case AST_FOR_PAIR:
+      if (cg_has_defer_block(s->as.for_pair.body, s->as.for_pair.body_count))
+        return true;
+      break;
+    case AST_FOR_EACH:
+      if (cg_has_defer_block(s->as.for_each.body, s->as.for_each.body_count))
+        return true;
+      break;
+    case AST_REPEAT_WHILE:
+    case AST_REPEAT_UNTIL:
+      if (cg_has_defer_block(s->as.repeat_loop.body, s->as.repeat_loop.body_count))
+        return true;
+      break;
+    case AST_REPEAT_TIMES:
+      if (cg_has_defer_block(s->as.repeat_times.body, s->as.repeat_times.body_count))
+        return true;
+      break;
+    case AST_TRY:
+      if (cg_has_defer_block(s->as.try_stmt.body, s->as.try_stmt.body_count) ||
+          cg_has_defer_block(s->as.try_stmt.handler, s->as.try_stmt.handler_count))
+        return true;
+      break;
+    default:
+      break;
+    }
+  }
+  return false;
+}
+
+static bool cg_block_always_returns(ASTNode **stmts, int count) {
+  for (int i = 0; i < count; i++) {
+    ASTNode *s = stmts[i];
+    if (!s)
+      continue;
+    if (s->type == AST_GIVE && s->as.give_stmt.expr != NULL)
+      return true;
+    if (s->type == AST_WHEN && s->as.when_stmt.else_count > 0) {
+      if (cg_block_always_returns(s->as.when_stmt.then_body, s->as.when_stmt.then_count) &&
+          cg_block_always_returns(s->as.when_stmt.else_body, s->as.when_stmt.else_count))
+        return true;
+    }
+  }
+  return false;
+}
+
+static bool cg_check_unbox_block(ASTNode **stmts, int count, UnboxScope *scope,
+                                 const UnboxFnTable *tbl, int loop_depth) {
+  for (int i = 0; i < count; i++) {
+    ASTNode *s = stmts[i];
+    if (!s)
+      continue;
+    switch (s->type) {
+    case AST_DECLARATION:
+      if (!s->as.decl.name || unbox_scope_has(scope, s->as.decl.name))
+        return false;
+      if (!cg_is_pure_int_expr(s->as.decl.init_expr, scope, tbl))
+        return false;
+      if (!unbox_scope_add(scope, s->as.decl.name))
+        return false;
+      break;
+    case AST_MUTATION:
+      if (!s->as.mutation.name)
+        return false;
+      if (s->as.mutation.op == ENLNG_TOKEN_ASSIGN) {
+        if (!cg_is_pure_int_expr(s->as.mutation.val_expr, scope, tbl))
+          return false;
+        if (!unbox_scope_add(scope, s->as.mutation.name))
+          return false;
+      } else if (s->as.mutation.op == ENLNG_TOKEN_INC_BY ||
+                 s->as.mutation.op == ENLNG_TOKEN_DEC_BY) {
+        if (!unbox_scope_has(scope, s->as.mutation.name))
+          return false;
+        if (!cg_is_pure_int_expr(s->as.mutation.val_expr, scope, tbl))
+          return false;
+      } else {
+        return false;
+      }
+      break;
+    case AST_WHEN: {
+      if (!cg_is_pure_bool_expr(s->as.when_stmt.condition, scope, tbl))
+        return false;
+      int saved = scope->count;
+      if (!cg_check_unbox_block(s->as.when_stmt.then_body, s->as.when_stmt.then_count,
+                                scope, tbl, loop_depth))
+        return false;
+      scope->count = saved;
+      if (!cg_check_unbox_block(s->as.when_stmt.else_body, s->as.when_stmt.else_count,
+                                scope, tbl, loop_depth))
+        return false;
+      scope->count = saved;
+      break;
+    }
+    case AST_FOR_RANGE: {
+      if (!s->as.for_range.var_name)
+        return false;
+      if (!cg_is_pure_int_expr(s->as.for_range.start_expr, scope, tbl) ||
+          !cg_is_pure_int_expr(s->as.for_range.end_expr, scope, tbl))
+        return false;
+      if (s->as.for_range.step_expr &&
+          !cg_is_pure_int_expr(s->as.for_range.step_expr, scope, tbl))
+        return false;
+      int saved = scope->count;
+      if (!unbox_scope_add(scope, s->as.for_range.var_name))
+        return false;
+      if (!cg_check_unbox_block(s->as.for_range.body, s->as.for_range.body_count,
+                                scope, tbl, loop_depth + 1))
+        return false;
+      scope->count = saved;
+      break;
+    }
+    case AST_STOP:
+    case AST_SKIP:
+      if (loop_depth <= 0)
+        return false;
+      break;
+    case AST_GIVE:
+      if (!s->as.give_stmt.expr ||
+          !cg_is_pure_int_expr(s->as.give_stmt.expr, scope, tbl))
+        return false;
+      break;
+    case AST_EXPR_STMT:
+      if (!cg_is_pure_int_expr(s->as.expr_stmt.expr, scope, tbl))
+        return false;
+      break;
+    default:
+      return false;
+    }
+  }
+  return true;
+}
+
+static UnboxFnTable *cg_analyze_unbox(ASTNode *program) {
+  UnboxFnTable *tbl = (UnboxFnTable *)calloc(1, sizeof(UnboxFnTable));
+  if (!tbl || !program || program->type != AST_PROGRAM)
+    return tbl;
+  int cap = program->as.program.count;
+  if (cap <= 0)
+    return tbl;
+  tbl->fns = (ASTNode **)calloc((size_t)cap, sizeof(ASTNode *));
+  tbl->eligible = (bool *)calloc((size_t)cap, sizeof(bool));
+  if (!tbl->fns || !tbl->eligible)
+    return tbl;
+
+  for (int i = 0; i < program->as.program.count; i++) {
+    ASTNode *s = program->as.program.statements[i];
+    if (!s || s->type != AST_FUNCTION || !s->as.func_def.name)
+      continue;
+    if (unbox_find_fn(tbl, s->as.func_def.name) >= 0)
+      continue;
+    int idx = tbl->count++;
+    tbl->fns[idx] = s;
+    bool has_implicit = s->as.func_def.body_count > 0 &&
+                        s->as.func_def.body[s->as.func_def.body_count - 1] &&
+                        s->as.func_def.body[s->as.func_def.body_count - 1]->type == AST_EXPR_STMT;
+    bool cand = !s->as.func_def.is_ffi &&
+                !s->as.func_def.has_defaults &&
+                s->as.func_def.hidden_count == 0 &&
+                s->as.func_def.param_count <= 16 &&
+                s->as.func_def.body_count > 0 &&
+                !cg_has_defer_block(s->as.func_def.body, s->as.func_def.body_count) &&
+                (cg_block_always_returns(s->as.func_def.body, s->as.func_def.body_count) ||
+                 has_implicit);
+    tbl->eligible[idx] = cand;
+  }
+
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (int i = 0; i < tbl->count; i++) {
+      if (!tbl->eligible[i])
+        continue;
+      ASTNode *fn = tbl->fns[i];
+      UnboxScope sc;
+      sc.count = 0;
+      bool ok = true;
+      for (int p = 0; p < fn->as.func_def.param_count; p++) {
+        if (!unbox_scope_add(&sc, fn->as.func_def.params[p])) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        ok = cg_check_unbox_block(fn->as.func_def.body, fn->as.func_def.body_count,
+                                  &sc, tbl, 0);
+      }
+      if (!ok) {
+        tbl->eligible[i] = false;
+        changed = true;
+      }
+    }
+  }
+  return tbl;
+}
+
+static void unbox_table_free(UnboxFnTable *tbl) {
+  if (!tbl)
+    return;
+  free(tbl->fns);
+  free(tbl->eligible);
+  free(tbl);
+}
+
+static bool cg_block_has_skip_nonnested(ASTNode **stmts, int count) {
+  for (int i = 0; i < count; i++) {
+    ASTNode *s = stmts[i];
+    if (!s)
+      continue;
+    if (s->type == AST_SKIP)
+      return true;
+    if (s->type == AST_WHEN) {
+      if (cg_block_has_skip_nonnested(s->as.when_stmt.then_body, s->as.when_stmt.then_count) ||
+          cg_block_has_skip_nonnested(s->as.when_stmt.else_body, s->as.when_stmt.else_count))
+        return true;
+    }
+  }
+  return false;
+}
+
+static void emit_unboxed_expr(CodeGen *cg, ASTNode *n, UnboxFnTable *tbl,
+                              const char *on_fail);
+
+static void emit_unboxed_bool(CodeGen *cg, ASTNode *n, UnboxFnTable *tbl,
+                              const char *on_fail) {
+  if (!n) {
+    emit(cg, "false");
+    return;
+  }
+  switch (n->type) {
+  case AST_EXPR_LITERAL_BOOL:
+    emit(cg, "%s", n->as.literal.bool_val ? "true" : "false");
+    break;
+  case AST_EXPR_UNARY:
+    emit(cg, "(!(");
+    emit_unboxed_bool(cg, n->as.unary_expr.operand, tbl, on_fail);
+    emit(cg, "))");
+    break;
+  case AST_EXPR_BINARY:
+    if (n->as.binary_expr.op == ENLNG_TOKEN_AND ||
+        n->as.binary_expr.op == ENLNG_TOKEN_OR) {
+      emit(cg, "((");
+      emit_unboxed_bool(cg, n->as.binary_expr.left, tbl, on_fail);
+      emit(cg, ") %s (", n->as.binary_expr.op == ENLNG_TOKEN_AND ? "&&" : "||");
+      emit_unboxed_bool(cg, n->as.binary_expr.right, tbl, on_fail);
+      emit(cg, "))");
+    } else {
+      int uid = cg->temp_var_id++;
+      const char *cmp = "==";
+      switch (n->as.binary_expr.op) {
+      case ENLNG_TOKEN_EQ:  cmp = "=="; break;
+      case ENLNG_TOKEN_NEQ: cmp = "!="; break;
+      case ENLNG_TOKEN_GT:  cmp = ">";  break;
+      case ENLNG_TOKEN_LT:  cmp = "<";  break;
+      case ENLNG_TOKEN_GTE: cmp = ">="; break;
+      case ENLNG_TOKEN_LTE: cmp = "<="; break;
+      default: break;
+      }
+      emit(cg, "({ int64_t _bl%d = ", uid);
+      emit_unboxed_expr(cg, n->as.binary_expr.left, tbl, on_fail);
+      emit(cg, "; int64_t _br%d = ", uid);
+      emit_unboxed_expr(cg, n->as.binary_expr.right, tbl, on_fail);
+      emit(cg, "; _bl%d %s _br%d; })", uid, cmp, uid);
+    }
+    break;
+  default:
+    emit(cg, "false");
+    break;
+  }
+}
+
+static void emit_unboxed_expr(CodeGen *cg, ASTNode *n, UnboxFnTable *tbl,
+                              const char *on_fail) {
+  if (!n) {
+    emit(cg, "0LL");
+    return;
+  }
+  switch (n->type) {
+  case AST_EXPR_LITERAL_INT:
+    if (n->as.literal.int_val == INT64_MIN)
+      emit(cg, "INT64_MIN");
+    else
+      emit(cg, "%lldLL", (long long)n->as.literal.int_val);
+    break;
+  case AST_EXPR_VARIABLE:
+    emit(cg, "_u_%s", n->as.variable.name);
+    break;
+  case AST_EXPR_UNARY: {
+    int uid = cg->temp_var_id++;
+    emit(cg, "({ int64_t _uo%d = ", uid);
+    emit_unboxed_expr(cg, n->as.unary_expr.operand, tbl, on_fail);
+    emit(cg, "; int64_t _ur%d; if (!enlng_u_neg(_uo%d, &_ur%d)) %s; _ur%d; })",
+         uid, uid, uid, on_fail, uid);
+    break;
+  }
+  case AST_EXPR_BINARY: {
+    int uid = cg->temp_var_id++;
+    const char *helper = "enlng_u_add";
+    switch (n->as.binary_expr.op) {
+    case ENLNG_TOKEN_ADD: helper = "enlng_u_add"; break;
+    case ENLNG_TOKEN_SUB: helper = "enlng_u_sub"; break;
+    case ENLNG_TOKEN_MUL: helper = "enlng_u_mul"; break;
+    case ENLNG_TOKEN_MOD: helper = "enlng_u_mod"; break;
+    default: break;
+    }
+    emit(cg, "({ int64_t _ul%d = ", uid);
+    emit_unboxed_expr(cg, n->as.binary_expr.left, tbl, on_fail);
+    emit(cg, "; int64_t _ur%d = ", uid);
+    emit_unboxed_expr(cg, n->as.binary_expr.right, tbl, on_fail);
+    emit(cg, "; int64_t _ures%d; if (!%s(_ul%d, _ur%d, &_ures%d)) %s; _ures%d; })",
+         uid, helper, uid, uid, uid, on_fail, uid);
+    break;
+  }
+  case AST_EXPR_TERNARY:
+    emit(cg, "((");
+    emit_unboxed_bool(cg, n->as.ternary.cond, tbl, on_fail);
+    emit(cg, ") ? (");
+    emit_unboxed_expr(cg, n->as.ternary.yes, tbl, on_fail);
+    emit(cg, ") : (");
+    emit_unboxed_expr(cg, n->as.ternary.no, tbl, on_fail);
+    emit(cg, "))");
+    break;
+  case AST_EXPR_CALL: {
+    int uid = cg->temp_var_id++;
+    int argc = n->as.call_expr.arg_count;
+    emit(cg, "({ ");
+    for (int i = 0; i < argc; i++) {
+      emit(cg, "int64_t _ca%d_%d = ", uid, i);
+      emit_unboxed_expr(cg, n->as.call_expr.args[i], tbl, on_fail);
+      emit(cg, "; ");
+    }
+    emit(cg, "int64_t _cr%d = 0; if (!__unboxed_%s(", uid,
+         n->as.call_expr.func_name);
+    for (int i = 0; i < argc; i++) {
+      emit(cg, "_ca%d_%d, ", uid, i);
+    }
+    emit(cg, "&_cr%d)) %s; _cr%d; })", uid, on_fail, uid);
+    break;
+  }
+  default:
+    emit(cg, "0LL");
+    break;
+  }
+}
+
+static void emit_unboxed_block(CodeGen *cg, ASTNode **stmts, int count,
+                               UnboxScope *scope, UnboxFnTable *tbl,
+                               const char *on_fail, int cont_id,
+                               bool cont_in_loop) {
+  for (int i = 0; i < count; i++) {
+    ASTNode *s = stmts[i];
+    if (!s)
+      continue;
+    switch (s->type) {
+    case AST_DECLARATION:
+      unbox_scope_add(scope, s->as.decl.name);
+      emit_indent(cg);
+      emit(cg, "int64_t _u_%s = ", s->as.decl.name);
+      emit_unboxed_expr(cg, s->as.decl.init_expr, tbl, on_fail);
+      emit(cg, ";\n");
+      break;
+    case AST_MUTATION:
+      if (s->as.mutation.op == ENLNG_TOKEN_ASSIGN) {
+        bool already = unbox_scope_has(scope, s->as.mutation.name);
+        if (!already)
+          unbox_scope_add(scope, s->as.mutation.name);
+        emit_indent(cg);
+        emit(cg, already ? "_u_%s = " : "int64_t _u_%s = ", s->as.mutation.name);
+        emit_unboxed_expr(cg, s->as.mutation.val_expr, tbl, on_fail);
+        emit(cg, ";\n");
+      } else {
+        int uid = cg->temp_var_id++;
+        emit_indent(cg);
+        emit(cg, "{ int64_t _mv%d = ", uid);
+        emit_unboxed_expr(cg, s->as.mutation.val_expr, tbl, on_fail);
+        emit(cg, "; if (!%s(_u_%s, _mv%d, &_u_%s)) %s; }\n",
+             s->as.mutation.op == ENLNG_TOKEN_INC_BY ? "enlng_u_add" : "enlng_u_sub",
+             s->as.mutation.name, uid, s->as.mutation.name, on_fail);
+      }
+      break;
+    case AST_WHEN: {
+      emit_indent(cg);
+      emit(cg, "if (");
+      emit_unboxed_bool(cg, s->as.when_stmt.condition, tbl, on_fail);
+      emit(cg, ") {\n");
+      cg->indent_level++;
+      int saved = scope->count;
+      emit_unboxed_block(cg, s->as.when_stmt.then_body, s->as.when_stmt.then_count,
+                         scope, tbl, on_fail, cont_id, cont_in_loop);
+      scope->count = saved;
+      cg->indent_level--;
+      if (s->as.when_stmt.else_count > 0) {
+        emit_indent(cg);
+        emit(cg, "} else {\n");
+        cg->indent_level++;
+        emit_unboxed_block(cg, s->as.when_stmt.else_body, s->as.when_stmt.else_count,
+                           scope, tbl, on_fail, cont_id, cont_in_loop);
+        scope->count = saved;
+        cg->indent_level--;
+      }
+      emit_indent(cg);
+      emit(cg, "}\n");
+      break;
+    }
+    case AST_FOR_RANGE: {
+      int uid = cg->temp_var_id++;
+      emit_indent(cg);
+      emit(cg, "{\n");
+      cg->indent_level++;
+      emit_indent(cg);
+      emit(cg, "int64_t _fs%d = ", uid);
+      emit_unboxed_expr(cg, s->as.for_range.start_expr, tbl, on_fail);
+      emit(cg, ";\n");
+      emit_indent(cg);
+      emit(cg, "int64_t _fe%d = ", uid);
+      emit_unboxed_expr(cg, s->as.for_range.end_expr, tbl, on_fail);
+      emit(cg, ";\n");
+      emit_indent(cg);
+      if (s->as.for_range.step_expr) {
+        emit(cg, "int64_t _fst%d = ", uid);
+        emit_unboxed_expr(cg, s->as.for_range.step_expr, tbl, on_fail);
+        emit(cg, ";\n");
+      } else {
+        emit(cg, "int64_t _fst%d = 1;\n", uid);
+      }
+      emit_indent(cg);
+      emit(cg, "if (_fst%d == 0) %s;\n", uid, on_fail);
+      emit_indent(cg);
+      emit(cg, "for (int64_t _fit%d = _fs%d; _fst%d > 0 ? _fit%d <= _fe%d : _fit%d >= _fe%d; ) {\n",
+           uid, uid, uid, uid, uid, uid, uid);
+      cg->indent_level++;
+      emit_indent(cg);
+      emit(cg, "int64_t _u_%s = _fit%d; (void)_u_%s;\n",
+           s->as.for_range.var_name, uid, s->as.for_range.var_name);
+      int saved = scope->count;
+      unbox_scope_add(scope, s->as.for_range.var_name);
+      emit_unboxed_block(cg, s->as.for_range.body, s->as.for_range.body_count,
+                         scope, tbl, on_fail, uid, true);
+      scope->count = saved;
+      if (cg_block_has_skip_nonnested(s->as.for_range.body, s->as.for_range.body_count)) {
+        emit_indent(cg);
+        emit(cg, "_uc_%d: ;\n", uid);
+      }
+      emit_indent(cg);
+      emit(cg, "int64_t _fnext%d; if (!enlng_u_add(_fit%d, _fst%d, &_fnext%d)) break; _fit%d = _fnext%d;\n",
+           uid, uid, uid, uid, uid, uid);
+      cg->indent_level--;
+      emit_indent(cg);
+      emit(cg, "}\n");
+      cg->indent_level--;
+      emit_indent(cg);
+      emit(cg, "}\n");
+      break;
+    }
+    case AST_STOP:
+      emit_indent(cg);
+      emit(cg, "break;\n");
+      break;
+    case AST_SKIP:
+      emit_indent(cg);
+      emit(cg, cont_in_loop ? "goto _uc_%d;\n" : "goto _fast_cont%d;\n", cont_id);
+      break;
+    case AST_GIVE:
+      emit_indent(cg);
+      emit(cg, "{ *_u_out = ");
+      emit_unboxed_expr(cg, s->as.give_stmt.expr, tbl, on_fail);
+      emit(cg, "; return true; }\n");
+      break;
+    case AST_EXPR_STMT:
+      emit_indent(cg);
+      emit(cg, "(void)(");
+      emit_unboxed_expr(cg, s->as.expr_stmt.expr, tbl, on_fail);
+      emit(cg, ");\n");
+      break;
+    default:
+      break;
+    }
+  }
+}
+
+static void emit_unboxed_fn(CodeGen *cg, ASTNode *fn, UnboxFnTable *tbl) {
+  emit(cg, "static bool __unboxed_%s(", fn->as.func_def.name);
+  for (int p = 0; p < fn->as.func_def.param_count; p++) {
+    emit(cg, "int64_t _u_%s, ", fn->as.func_def.params[p]);
+  }
+  emit(cg, "int64_t *_u_out) {\n");
+  UnboxScope sc;
+  sc.count = 0;
+  for (int p = 0; p < fn->as.func_def.param_count; p++)
+    unbox_scope_add(&sc, fn->as.func_def.params[p]);
+  cg->indent_level = 1;
+  int bc = fn->as.func_def.body_count;
+  bool has_implicit = bc > 0 && fn->as.func_def.body[bc - 1] &&
+                      fn->as.func_def.body[bc - 1]->type == AST_EXPR_STMT;
+  emit_unboxed_block(cg, fn->as.func_def.body, has_implicit ? bc - 1 : bc,
+                     &sc, tbl, "return false", -1, true);
+  if (has_implicit) {
+    emit_indent(cg);
+    emit(cg, "*_u_out = ");
+    emit_unboxed_expr(cg, fn->as.func_def.body[bc - 1]->as.expr_stmt.expr,
+                      tbl, "return false");
+    emit(cg, ";\n");
+    emit_indent(cg);
+    emit(cg, "return true;\n");
+  } else {
+    emit_indent(cg);
+    emit(cg, "return false;\n");
+  }
+  cg->indent_level = 0;
+  emit(cg, "}\n\n");
+}
+
+static bool loop_add_ext_var(LoopBodyInfo *info, const char *name, bool written) {
+  for (int i = 0; i < info->n_ext; i++) {
+    if (strcmp(info->ext_vars[i], name) == 0) {
+      if (written)
+        info->ext_written[i] = true;
+      return true;
+    }
+  }
+  if (info->n_ext >= 64)
+    return false;
+  info->ext_vars[info->n_ext] = name;
+  info->ext_written[info->n_ext] = written;
+  info->n_ext++;
+  return true;
+}
+
+static bool cg_check_loop_expr(CodeGen *cg, const ASTNode *n, const char *for_var,
+                               const UnboxScope *locals, const UnboxFnTable *tbl,
+                               LoopBodyInfo *info);
+
+static bool cg_check_loop_bool(CodeGen *cg, const ASTNode *n, const char *for_var,
+                               const UnboxScope *locals, const UnboxFnTable *tbl,
+                               LoopBodyInfo *info) {
+  if (!n)
+    return false;
+  switch (n->type) {
+  case AST_EXPR_LITERAL_BOOL:
+    return true;
+  case AST_EXPR_UNARY:
+    return n->as.unary_expr.op == ENLNG_TOKEN_NOT &&
+           cg_check_loop_bool(cg, n->as.unary_expr.operand, for_var, locals, tbl, info);
+  case AST_EXPR_BINARY:
+    switch (n->as.binary_expr.op) {
+    case ENLNG_TOKEN_EQ:
+    case ENLNG_TOKEN_NEQ:
+    case ENLNG_TOKEN_GT:
+    case ENLNG_TOKEN_LT:
+    case ENLNG_TOKEN_GTE:
+    case ENLNG_TOKEN_LTE:
+      return cg_check_loop_expr(cg, n->as.binary_expr.left, for_var, locals, tbl, info) &&
+             cg_check_loop_expr(cg, n->as.binary_expr.right, for_var, locals, tbl, info);
+    case ENLNG_TOKEN_AND:
+    case ENLNG_TOKEN_OR:
+      return cg_check_loop_bool(cg, n->as.binary_expr.left, for_var, locals, tbl, info) &&
+             cg_check_loop_bool(cg, n->as.binary_expr.right, for_var, locals, tbl, info);
+    default:
+      return false;
+    }
+  default:
+    return false;
+  }
+}
+
+static bool cg_check_loop_expr(CodeGen *cg, const ASTNode *n, const char *for_var,
+                               const UnboxScope *locals, const UnboxFnTable *tbl,
+                               LoopBodyInfo *info) {
+  if (!n)
+    return false;
+  switch (n->type) {
+  case AST_EXPR_LITERAL_INT:
+    return true;
+  case AST_EXPR_VARIABLE: {
+    const char *v = n->as.variable.name;
+    if (!v)
+      return false;
+    if (strcmp(v, for_var) == 0 || unbox_scope_has(locals, v))
+      return true;
+    if (fn_global_has(v))
+      return false;
+    if (scope_has(cg, v) || is_global_decl(cg, v))
+      return loop_add_ext_var(info, v, false);
+    return false;
+  }
+  case AST_EXPR_UNARY:
+    if (n->as.unary_expr.op != ENLNG_TOKEN_SUB)
+      return false;
+    info->can_bail = true;
+    return cg_check_loop_expr(cg, n->as.unary_expr.operand, for_var, locals, tbl, info);
+  case AST_EXPR_BINARY:
+    switch (n->as.binary_expr.op) {
+    case ENLNG_TOKEN_ADD:
+    case ENLNG_TOKEN_SUB:
+    case ENLNG_TOKEN_MUL:
+    case ENLNG_TOKEN_MOD:
+      info->can_bail = true;
+      return cg_check_loop_expr(cg, n->as.binary_expr.left, for_var, locals, tbl, info) &&
+             cg_check_loop_expr(cg, n->as.binary_expr.right, for_var, locals, tbl, info);
+    default:
+      return false;
+    }
+  case AST_EXPR_TERNARY:
+    return cg_check_loop_bool(cg, n->as.ternary.cond, for_var, locals, tbl, info) &&
+           cg_check_loop_expr(cg, n->as.ternary.yes, for_var, locals, tbl, info) &&
+           cg_check_loop_expr(cg, n->as.ternary.no, for_var, locals, tbl, info);
+  case AST_EXPR_CALL: {
+    if (n->as.call_expr.builtin_only)
+      return false;
+    const char *fname = n->as.call_expr.func_name;
+    if (!fname || strcmp(fname, for_var) == 0 || unbox_scope_has(locals, fname) ||
+        scope_has(cg, fname) || is_global_decl(cg, fname))
+      return false;
+    int idx = unbox_find_fn(tbl, fname);
+    if (idx < 0 || !tbl->eligible[idx])
+      return false;
+    ASTNode *fn = tbl->fns[idx];
+    if (n->as.call_expr.arg_count != fn->as.func_def.param_count ||
+        n->as.call_expr.arg_count > 16)
+      return false;
+    info->can_bail = true;
+    for (int i = 0; i < n->as.call_expr.arg_count; i++) {
+      if (!cg_check_loop_expr(cg, n->as.call_expr.args[i], for_var, locals, tbl, info))
+        return false;
+    }
+    return true;
+  }
+  default:
+    return false;
+  }
+}
+
+static bool cg_check_loop_stmts(CodeGen *cg, ASTNode **stmts, int count,
+                                const char *for_var, UnboxScope *locals,
+                                const UnboxFnTable *tbl, LoopBodyInfo *info) {
+  for (int i = 0; i < count; i++) {
+    ASTNode *s = stmts[i];
+    if (!s)
+      continue;
+    switch (s->type) {
+    case AST_DECLARATION: {
+      const char *nm = s->as.decl.name;
+      if (!nm || strcmp(nm, for_var) == 0 || unbox_scope_has(locals, nm) ||
+          scope_has(cg, nm) || is_global_decl(cg, nm) || fn_global_has(nm))
+        return false;
+      if (!cg_check_loop_expr(cg, s->as.decl.init_expr, for_var, locals, tbl, info))
+        return false;
+      if (!unbox_scope_add(locals, nm))
+        return false;
+      break;
+    }
+    case AST_MUTATION: {
+      const char *nm = s->as.mutation.name;
+      if (!nm || strcmp(nm, for_var) == 0 || fn_global_has(nm))
+        return false;
+      if (!cg_check_loop_expr(cg, s->as.mutation.val_expr, for_var, locals, tbl, info))
+        return false;
+      if (s->as.mutation.op == ENLNG_TOKEN_ASSIGN) {
+        if (unbox_scope_has(locals, nm)) {
+          /* existing loop-local variable */
+        } else if (scope_has(cg, nm) || is_global_decl(cg, nm)) {
+          if (!loop_add_ext_var(info, nm, true))
+            return false;
+        } else {
+          if (!unbox_scope_add(locals, nm))
+            return false;
+        }
+      } else if (s->as.mutation.op == ENLNG_TOKEN_INC_BY ||
+                 s->as.mutation.op == ENLNG_TOKEN_DEC_BY) {
+        info->can_bail = true;
+        if (unbox_scope_has(locals, nm)) {
+          /* existing loop-local variable */
+        } else if (scope_has(cg, nm) || is_global_decl(cg, nm)) {
+          if (!loop_add_ext_var(info, nm, true))
+            return false;
+        } else {
+          return false;
+        }
+      } else {
+        return false;
+      }
+      break;
+    }
+    case AST_WHEN: {
+      if (!cg_check_loop_bool(cg, s->as.when_stmt.condition, for_var, locals, tbl, info))
+        return false;
+      int saved = locals->count;
+      if (!cg_check_loop_stmts(cg, s->as.when_stmt.then_body, s->as.when_stmt.then_count,
+                               for_var, locals, tbl, info))
+        return false;
+      locals->count = saved;
+      if (!cg_check_loop_stmts(cg, s->as.when_stmt.else_body, s->as.when_stmt.else_count,
+                               for_var, locals, tbl, info))
+        return false;
+      locals->count = saved;
+      break;
+    }
+    case AST_STOP:
+      break;
+    case AST_SKIP:
+      info->has_skip = true;
+      break;
+    case AST_EXPR_STMT:
+      if (!cg_check_loop_expr(cg, s->as.expr_stmt.expr, for_var, locals, tbl, info))
+        return false;
+      break;
+    default:
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool cg_try_emit_fast_for_range(CodeGen *cg, ASTNode *n, int ogc, int igc) {
+  if (!cg || !n || cg_in_defer_body || cg_fn_has_defer || !g_unbox_tbl)
+    return false;
+  if (!n->as.for_range.var_name)
+    return false;
+
+  LoopBodyInfo info;
+  memset(&info, 0, sizeof(info));
+  UnboxScope locals;
+  locals.count = 0;
+  if (!cg_check_loop_stmts(cg, n->as.for_range.body, n->as.for_range.body_count,
+                           n->as.for_range.var_name, &locals, g_unbox_tbl, &info))
+    return false;
+
+  int lid = cg->temp_var_id++;
+  char bail_stmt[64];
+  snprintf(bail_stmt, sizeof(bail_stmt), "goto _fast_bail%d", lid);
+
+  emit_indent(cg);
+  emit(cg, "{\n");
+  cg->indent_level++;
+
+  emit_indent(cg);
+  emit(cg, "int _gcs_outer%d = _gc_frame.count; (void)_gcs_outer%d;\n", ogc, ogc);
+
+  emit_indent(cg);
+  emit(cg, "int64_t _start = enlng_val_to_int(");
+  generate_expression(cg, n->as.for_range.start_expr);
+  emit(cg, ");\n");
+
+  emit_indent(cg);
+  emit(cg, "int64_t _end = enlng_val_to_int(");
+  generate_expression(cg, n->as.for_range.end_expr);
+  emit(cg, ");\n");
+
+  emit_indent(cg);
+  if (n->as.for_range.step_expr) {
+    emit(cg, "int64_t _step = enlng_val_to_int(");
+    generate_expression(cg, n->as.for_range.step_expr);
+    emit(cg, ");\n");
+  } else {
+    emit(cg, "int64_t _step = 1;\n");
+  }
+
+  emit_indent(cg);
+  emit(cg, "enlng_check_step(_step);\n");
+
+  emit_indent(cg);
+  emit(cg, "bool _fast_ran%d = false;\n", lid);
+  emit_indent(cg);
+  emit(cg, "bool _fbailed%d = false;\n", lid);
+  emit_indent(cg);
+  emit(cg, "int64_t _fresume%d = _start;\n", lid);
+
+  emit_indent(cg);
+  emit(cg, "if (");
+  if (info.n_ext == 0) {
+    emit(cg, "1");
+  } else {
+    for (int k = 0; k < info.n_ext; k++) {
+      emit(cg, "%s.type == ENLNG_VAL_INT%s", cn(info.ext_vars[k]),
+           k < info.n_ext - 1 ? " && " : "");
+    }
+  }
+  emit(cg, ") {\n");
+  cg->indent_level++;
+
+  emit_indent(cg);
+  emit(cg, "_fast_ran%d = true;\n", lid);
+
+  UnboxScope emit_sc;
+  emit_sc.count = 0;
+  unbox_scope_add(&emit_sc, n->as.for_range.var_name);
+  for (int k = 0; k < info.n_ext; k++) {
+    unbox_scope_add(&emit_sc, info.ext_vars[k]);
+    emit_indent(cg);
+    emit(cg, "int64_t _u_%s = %s.as.i;\n", info.ext_vars[k], cn(info.ext_vars[k]));
+    if (info.can_bail && info.ext_written[k]) {
+      emit_indent(cg);
+      emit(cg, "int64_t _snap_%s_%d = _u_%s;\n", info.ext_vars[k], lid, info.ext_vars[k]);
+    }
+  }
+
+  emit_indent(cg);
+  emit(cg, "int64_t _fit%d = _start;\n", lid);
+  emit_indent(cg);
+  emit(cg, "for (; _step > 0 ? _fit%d <= _end : _fit%d >= _end; ) {\n", lid, lid);
+  cg->indent_level++;
+
+  emit_indent(cg);
+  emit(cg, "int64_t _u_%s = _fit%d; (void)_u_%s;\n",
+       n->as.for_range.var_name, lid, n->as.for_range.var_name);
+  if (info.can_bail) {
+    for (int k = 0; k < info.n_ext; k++) {
+      if (info.ext_written[k]) {
+        emit_indent(cg);
+        emit(cg, "_snap_%s_%d = _u_%s;\n", info.ext_vars[k], lid, info.ext_vars[k]);
+      }
+    }
+  }
+
+  emit_unboxed_block(cg, n->as.for_range.body, n->as.for_range.body_count,
+                     &emit_sc, g_unbox_tbl, bail_stmt, lid, false);
+
+  if (info.has_skip) {
+    emit_indent(cg);
+    emit(cg, "_fast_cont%d: ;\n", lid);
+  }
+  emit_indent(cg);
+  emit(cg, "int64_t _fnext%d; if (!enlng_u_add(_fit%d, _step, &_fnext%d)) break; _fit%d = _fnext%d;\n",
+       lid, lid, lid, lid, lid);
+
+  cg->indent_level--;
+  emit_indent(cg);
+  emit(cg, "}\n");
+
+  if (info.can_bail) {
+    emit_indent(cg);
+    emit(cg, "goto _fast_done%d;\n", lid);
+    emit_indent(cg);
+    emit(cg, "_fast_bail%d:\n", lid);
+    for (int k = 0; k < info.n_ext; k++) {
+      if (info.ext_written[k]) {
+        emit_indent(cg);
+        emit(cg, "_u_%s = _snap_%s_%d;\n", info.ext_vars[k], info.ext_vars[k], lid);
+      }
+    }
+    emit_indent(cg);
+    emit(cg, "_fbailed%d = true;\n", lid);
+    emit_indent(cg);
+    emit(cg, "_fresume%d = _fit%d;\n", lid, lid);
+    emit_indent(cg);
+    emit(cg, "_fast_done%d: ;\n", lid);
+  }
+
+  for (int k = 0; k < info.n_ext; k++) {
+    if (info.ext_written[k]) {
+      emit_indent(cg);
+      emit(cg, "%s = enlng_make_int(_u_%s);\n", cn(info.ext_vars[k]), info.ext_vars[k]);
+    }
+  }
+
+  cg->indent_level--;
+  emit_indent(cg);
+  emit(cg, "}\n");
+
+  /* Boxed fallback loop: runs only if fast-path skipped (non-int) or overflowed mid-loop */
+  emit_indent(cg);
+  emit(cg, "if (!_fast_ran%d || _fbailed%d) {\n", lid, lid);
+  cg->indent_level++;
+  emit_indent(cg);
+  emit(cg, "for (int64_t _it = _fresume%d; _step > 0 ? _it <= _end : _it >= _end; _it += _step) {\n",
+       lid);
+  cg->indent_level++;
+  emit_indent(cg);
+  emit(cg, "int _gcs_iter%d = _gc_frame.count;\n", igc);
+  emit_indent(cg);
+  emit(cg, "EnlngVal %s = enlng_make_int(_it);\n", cn(n->as.for_range.var_name));
+  emit_indent(cg);
+  emit(cg, "_gc_slots[_gc_frame.count++] = &%s;\n", cn(n->as.for_range.var_name));
+
+  loop_name_push(n->as.for_range.var_name);
+  for (int i = 0; i < n->as.for_range.body_count; i++) {
+    generate_statement(cg, n->as.for_range.body[i]);
+  }
+  loop_name_pop();
+  emit_indent(cg);
+  emit(cg, "_gc_frame.count = _gcs_iter%d;\n", igc);
+  emit_indent(cg);
+  emit(cg, "enlng_gc_collect_native();\n");
+  cg->indent_level--;
+  emit_indent(cg);
+  emit(cg, "}\n");
+  cg->indent_level--;
+  emit_indent(cg);
+  emit(cg, "}\n");
+
+  cg->indent_level--;
+  emit_indent(cg);
+  emit(cg, "}\n");
+  return true;
+}
+
 char *codegen_generate(CodeGen *cg, ASTNode *program) {
   if (!program || program->type != AST_PROGRAM)
     return NULL;
@@ -2111,6 +3171,53 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
            "== */\n\n");
 
   emit(cg, "#include \"enlng_runtime.h\"\n\n");
+
+  emit(cg,
+       "static inline bool enlng_u_add(int64_t a, int64_t b, int64_t *out) {\n"
+       "#if defined(__GNUC__) || defined(__clang__)\n"
+       "    return !__builtin_add_overflow(a, b, out);\n"
+       "#else\n"
+       "    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;\n"
+       "    *out = a + b;\n"
+       "    return true;\n"
+       "#endif\n"
+       "}\n");
+  emit(cg,
+       "static inline bool enlng_u_sub(int64_t a, int64_t b, int64_t *out) {\n"
+       "#if defined(__GNUC__) || defined(__clang__)\n"
+       "    return !__builtin_sub_overflow(a, b, out);\n"
+       "#else\n"
+       "    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return false;\n"
+       "    *out = a - b;\n"
+       "    return true;\n"
+       "#endif\n"
+       "}\n");
+  emit(cg,
+       "static inline bool enlng_u_mul(int64_t a, int64_t b, int64_t *out) {\n"
+       "#if defined(__GNUC__) || defined(__clang__)\n"
+       "    return !__builtin_mul_overflow(a, b, out);\n"
+       "#else\n"
+       "    if (a == 0 || b == 0) { *out = 0; return true; }\n"
+       "    if ((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN)) return false;\n"
+       "    if (a > 0) { if (b > 0 ? a > INT64_MAX / b : b < INT64_MIN / a) return false; }\n"
+       "    else { if (b > 0 ? a < INT64_MIN / b : b < INT64_MAX / a) return false; }\n"
+       "    *out = a * b;\n"
+       "    return true;\n"
+       "#endif\n"
+       "}\n");
+  emit(cg,
+       "static inline bool enlng_u_neg(int64_t a, int64_t *out) {\n"
+       "    if (a == INT64_MIN) return false;\n"
+       "    *out = -a;\n"
+       "    return true;\n"
+       "}\n"
+       "static inline bool enlng_u_mod(int64_t a, int64_t b, int64_t *out) {\n"
+       "    if (b == 0 || (a == INT64_MIN && b == -1)) return false;\n"
+       "    *out = a % b;\n"
+       "    return true;\n"
+       "}\n\n");
+
+  g_unbox_tbl = cg_analyze_unbox(program);
 
   /* Forward declare all user functions */
   for (int i = 0; i < program->as.program.count; i++) {
@@ -2128,6 +3235,16 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
       }
       emit(cg, ");\n");
     }
+  }
+  for (int i = 0; i < g_unbox_tbl->count; i++) {
+    if (!g_unbox_tbl->eligible[i])
+      continue;
+    ASTNode *fn = g_unbox_tbl->fns[i];
+    emit(cg, "static bool __unboxed_%s(", fn->as.func_def.name);
+    for (int p = 0; p < fn->as.func_def.param_count; p++) {
+      emit(cg, "int64_t _u_%s, ", fn->as.func_def.params[p]);
+    }
+    emit(cg, "int64_t *_u_out);\n");
   }
   emit(cg, "static EnlngVal enlng_call_value(EnlngVal f, const char *name, int argc, EnlngVal *a);\n");
   emit(cg, "\n");
@@ -2173,6 +3290,12 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
   }
   emit(cg, "\n");
 
+  /* Emit unboxed int64_t function fast-paths */
+  for (int i = 0; i < g_unbox_tbl->count; i++) {
+    if (g_unbox_tbl->eligible[i])
+      emit_unboxed_fn(cg, g_unbox_tbl->fns[i], g_unbox_tbl);
+  }
+
   /* Emit function definitions */
   for (int i = 0; i < program->as.program.count; i++) {
     ASTNode *stmt = program->as.program.statements[i];
@@ -2188,6 +3311,9 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
       cg_fn_has_defer = (cg_ndefer > 0);
       const char *trace_name = stmt->as.func_def.shown ? stmt->as.func_def.shown
                                                        : stmt->as.func_def.name;
+      int uidx = unbox_find_fn(g_unbox_tbl, stmt->as.func_def.name);
+      bool unbox_ok = uidx >= 0 && g_unbox_tbl->eligible[uidx] &&
+                      g_unbox_tbl->fns[uidx] == stmt;
       emit(cg, "EnlngVal enlng_user_%s(", stmt->as.func_def.name);
       if (stmt->as.func_def.param_count == 0) {
         emit(cg, "void");
@@ -2199,6 +3325,26 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
         }
       }
       emit(cg, ") {\n");
+      if (unbox_ok) {
+        emit(cg, "    if (");
+        if (stmt->as.func_def.param_count == 0) {
+          emit(cg, "1");
+        } else {
+          for (int p = 0; p < stmt->as.func_def.param_count; p++) {
+            emit(cg, "%s.type == ENLNG_VAL_INT%s",
+                 cn(stmt->as.func_def.params[p]),
+                 p < stmt->as.func_def.param_count - 1 ? " && " : "");
+          }
+        }
+        emit(cg, ") {\n");
+        emit(cg, "        int64_t _ur = 0;\n");
+        emit(cg, "        if (__unboxed_%s(", stmt->as.func_def.name);
+        for (int p = 0; p < stmt->as.func_def.param_count; p++) {
+          emit(cg, "%s.as.i, ", cn(stmt->as.func_def.params[p]));
+        }
+        emit(cg, "&_ur)) return enlng_make_int(_ur);\n");
+        emit(cg, "    }\n");
+      }
       emit(cg, "    EnlngVal *_gc_slots[%d];\n", nslots ? nslots : 1);
       emit(cg, "    EnlngRootFrame _gc_frame = { enlng_native_roots, _gc_slots, 0 };\n");
       emit(cg, "    enlng_native_roots = &_gc_frame;\n");
@@ -2387,5 +3533,7 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
   cg_ntry_resumes = 0;
   emit(cg, "}\n");
 
+  unbox_table_free(g_unbox_tbl);
+  g_unbox_tbl = NULL;
   return cg->buffer;
 }
