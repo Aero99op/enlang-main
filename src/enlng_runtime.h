@@ -7629,13 +7629,13 @@ static inline EnlngVal enlng_builtin_net_poll(EnlngVal conns_val,
     socks[i] = (enlng_sock_t)conns->items[i].as.i;
   }
 
+  int poll_err = 0;
 #if defined(__EMSCRIPTEN__)
   free(socks);
   free(ready);
   enlng_net_unavailable();
   return enlng_make_null();
 #elif defined(_WIN32)
-  int poll_err = 0;
   if (enlng_ws.poll_) {
     EnlngWSAPollFd *pfds =
         (EnlngWSAPollFd *)calloc((size_t)n, sizeof(EnlngWSAPollFd));
@@ -7699,7 +7699,6 @@ static inline EnlngVal enlng_builtin_net_poll(EnlngVal conns_val,
     poll_err = 1;
   }
 #else
-  int poll_err = 0;
   struct pollfd *pfds = (struct pollfd *)calloc((size_t)n, sizeof(struct pollfd));
   if (!pfds) {
     free(socks);
