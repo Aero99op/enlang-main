@@ -1,0 +1,255 @@
+type enlng
+
+# Milestone 4 Verification Suite:
+# OS Signals, Raw TTY, and Reproducible Package Lockfile (enlng.lock)
+
+function c_raise with sig from "libc" as "raise":
+    check that sig is a small number
+    give a small number
+
+function find_enlng_bin:
+    remember eb as env("ENLNG_BIN")
+    when eb is not null and len(eb) > 0:
+        give eb
+    when os_name() is "windows":
+        when file_exists("enlng.exe"):
+            give path_join(current_folder(), "enlng.exe")
+        give "enlng"
+    when file_exists("./enlng"):
+        give path_join(current_folder(), "enlng")
+    give "enlng"
+
+function is_hex64 with s:
+    when s is not a text or len(s) is not equal to 64:
+        give false
+    remember hex as "0123456789abcdef"
+    for i from 0 to 63:
+        when not contains(hex, s[i]):
+            give false
+    give true
+
+function rm_tree with p:
+    when p is null or (not file_exists(p) and not is_folder(p)):
+        give null
+    when is_folder(p):
+        remember items as list_folder(p)
+        for each item in items:
+            rm_tree(path_join(p, item))
+        delete_file(p)
+        give null
+    delete_file(p)
+    give null
+
+function run_in_dir with dir, args_list:
+    remember enlng_bin as find_enlng_bin()
+    when os_name() is "windows":
+        remember bat_path as path_join(dir, "_run_" + uuid() + ".bat")
+        remember cmd_line as "\"" + enlng_bin + "\""
+        for each a in args_list:
+            cmd_line = cmd_line + " \"" + a + "\""
+        remember bat_src as "@echo off\r\ncd /d \"" + dir + "\"\r\n" + cmd_line + "\r\n"
+        write_file(bat_path, bat_src)
+        remember res as exec_process(["cmd.exe", "/c", bat_path], "")
+        when file_exists(bat_path):
+            delete_file(bat_path)
+        give res
+    remember sh_args as ["/bin/sh", "-c", "cd \"$1\" && shift && \"$@\"", "sh", dir, enlng_bin]
+    for each a in args_list:
+        append(sh_args, a)
+    give exec_process(sh_args, "")
+
+function extract_lock_sha with lock_text, pkg_name:
+    remember lines as split(replace(lock_text, "\r\n", "\n"), "\n")
+    remember prefix as "pkg " + pkg_name + " "
+    for each line in lines:
+        when starts_with(line, prefix):
+            remember parts as split(line, " sha256 ")
+            when len(parts) >= 2:
+                give trim(parts[len(parts) - 1])
+    give ""
+
+remember sig_hits as 0
+
+function on_sigint_cb:
+    global sig_hits
+    sig_hits increases by 1
+
+function on_sigterm_cb:
+    global sig_hits
+    sig_hits increases by 100
+
+test "OS signals: on_signal, raise(2), poll_signals, unregister, error guards":
+    sig_hits = 0
+    remember reg_ret as on_signal("SIGINT", on_sigint_cb)
+    check that reg_ret is null
+
+    remember r1 as c_raise(2)
+    check that r1 is 0
+    remember d1 as poll_signals()
+    check that sig_hits is 1
+    check that d1 >= 0 and d1 <= 1
+    check that poll_signals() is 0
+
+    # Re-raise to confirm signal handler remains armed on Windows & POSIX
+    remember r2 as c_raise(2)
+    check that r2 is 0
+    remember d2 as poll_signals()
+    check that sig_hits is 2
+    check that d2 >= 0 and d2 <= 1
+
+    # Register and cleanly unregister SIGTERM
+    on_signal("SIGTERM", on_sigterm_cb)
+    on_signal("SIGTERM", null)
+
+    # Unregister SIGINT with null
+    on_signal("SIGINT", null)
+    check that poll_signals() is 0
+
+    # Unknown signal error
+    remember unk_err as false
+    try:
+        on_signal("SIGUNKNOWN_XYZ", on_sigint_cb)
+    on error as err:
+        unk_err = true
+    check that unk_err is true
+
+    # Invalid handler type error
+    remember bad_fn_err as false
+    try:
+        on_signal("SIGINT", 12345)
+    on error as err:
+        bad_fn_err = true
+    check that bad_fn_err is true
+
+test "Raw TTY: terminal check, size, raw_begin/end, read_key safety":
+    remember is_tty as tty_is_terminal()
+    check that type_of(is_tty) is "true/false"
+
+    remember sz as tty_size()
+    check that sz is a map
+    check that has_key(sz, "cols") is true
+    check that has_key(sz, "rows") is true
+    check that sz["cols"] > 0
+    check that sz["rows"] > 0
+
+    remember rb as tty_raw_begin()
+    check that type_of(rb) is "true/false"
+    when not is_tty:
+        check that rb is false
+
+    remember re1 as tty_raw_end()
+    remember re2 as tty_raw_end()
+    check that type_of(re1) is "true/false"
+    check that type_of(re2) is "true/false"
+    when not is_tty:
+        check that re1 is false
+        check that re2 is false
+
+    when not is_tty:
+        remember k as tty_read_key(10)
+        check that k is null
+
+    remember neg_err as false
+    try:
+        tty_read_key(-5)
+    on error as err:
+        neg_err = true
+    check that neg_err is true
+
+function verify_pkg_manager:
+    remember base_dir as path_join(current_folder(), "tmp_pkg_m4_" + uuid())
+    remember src_dir as path_join(base_dir, "sources")
+    remember app_dir as path_join(base_dir, "app")
+    remember pkg_a_src as path_join(src_dir, "pkg_a")
+    remember pkg_b_src as path_join(src_dir, "pkg_b")
+    remember cyc_a_src as path_join(src_dir, "cyc_a")
+    remember cyc_b_src as path_join(src_dir, "cyc_b")
+
+    defer:
+        rm_tree(base_dir)
+
+    make_folder(pkg_a_src)
+    make_folder(pkg_b_src)
+    make_folder(cyc_a_src)
+    make_folder(cyc_b_src)
+    make_folder(app_dir)
+
+    # pkg_b (leaf package)
+    write_file(path_join(pkg_b_src, "main.enlng"), "type enlng\nfunction b_val:\n    give 42\n")
+
+    # pkg_a depends on pkg_b via enlng_packages.txt
+    write_file(path_join(pkg_a_src, "main.enlng"), "type enlng\nuse \"pkg_b\"\nfunction a_val:\n    give b_val() + 8\n")
+    write_file(path_join(pkg_a_src, "enlng_packages.txt"), "pkg_b " + pkg_b_src + "\n")
+
+    # Circular dependency fixtures: cyc_a -> cyc_b -> cyc_a
+    write_file(path_join(cyc_a_src, "main.enlng"), "type enlng\nremember x as 1\n")
+    write_file(path_join(cyc_a_src, "enlng_packages.txt"), "cyc_b " + cyc_b_src + "\n")
+    write_file(path_join(cyc_b_src, "main.enlng"), "type enlng\nremember y as 2\n")
+    write_file(path_join(cyc_b_src, "enlng_packages.txt"), "cyc_a " + cyc_a_src + "\n")
+
+    # Consumer app
+    write_file(path_join(app_dir, "app.enlng"), "type enlng\nuse \"pkg_a\"\nshow \"VAL=\" + to_text(a_val())\n")
+
+    # 1. Add pkg_a -> resolves pkg_a + transitive pkg_b into enlng.lock
+    remember res_add as run_in_dir(app_dir, ["add", pkg_a_src])
+    check that res_add["code"] is 0
+
+    remember pkg_txt_path as path_join(app_dir, "enlng_packages.txt")
+    remember lock_path as path_join(app_dir, "enlng.lock")
+    check that file_exists(pkg_txt_path) is true
+    check that file_exists(lock_path) is true
+
+    remember pkg_txt as read_file(pkg_txt_path)
+    check that contains(pkg_txt, "pkg_a ") is true
+    check that not contains(pkg_txt, "pkg_b ") is true
+
+    remember lock_txt as read_file(lock_path)
+    check that contains(lock_txt, "# enlng.lock v1") is true
+    remember sha_a as extract_lock_sha(lock_txt, "pkg_a")
+    remember sha_b as extract_lock_sha(lock_txt, "pkg_b")
+    check that is_hex64(sha_a) is true
+    check that is_hex64(sha_b) is true
+
+    # 2. Run consumer program using transitive packages
+    remember res_run as run_in_dir(app_dir, ["run", "app.enlng"])
+    check that res_run["code"] is 0
+    check that contains(res_run["stdout"], "VAL=50") is true
+
+    # 3. Verify lockfile passes when untouched
+    remember res_ver_ok as run_in_dir(app_dir, ["install", "--verify"])
+    check that res_ver_ok["code"] is 0
+    remember res_chk_ok as run_in_dir(app_dir, ["install", "--check"])
+    check that res_chk_ok["code"] is 0
+
+    # 4. Circular dependency detection leaves no broken state
+    remember res_cyc as run_in_dir(app_dir, ["add", cyc_a_src])
+    check that res_cyc["code"] is not equal to 0
+    check that contains(res_cyc["stderr"], "Circular package dependency detected") is true
+    check that is_folder(path_join(path_join(app_dir, "enlng_packages"), "cyc_a")) is false
+    check that is_folder(path_join(path_join(app_dir, "enlng_packages"), "cyc_b")) is false
+    remember lock_after_cyc as read_file(lock_path)
+    check that not contains(lock_after_cyc, "cyc_a") is true
+
+    # 5. Tamper installed package -> enlng install --verify fails
+    remember inst_a_main as path_join(path_join(path_join(app_dir, "enlng_packages"), "pkg_a"), "main.enlng")
+    write_file(inst_a_main, "type enlng\nuse \"pkg_b\"\nfunction a_val:\n    give 999\n")
+    remember res_ver_bad as run_in_dir(app_dir, ["install", "--verify"])
+    check that res_ver_bad["code"] is not equal to 0
+
+    # 6. Tamper source package -> enlng install fails checksum check against enlng.lock
+    write_file(path_join(pkg_a_src, "main.enlng"), "type enlng\nuse \"pkg_b\"\nfunction a_val:\n    give 777\n")
+    remember res_inst_bad as run_in_dir(app_dir, ["install"])
+    check that res_inst_bad["code"] is not equal to 0
+    check that contains(res_inst_bad["stderr"], "checksum mismatch") is true
+    check that is_folder(path_join(path_join(app_dir, "enlng_packages"), "pkg_a")) is false
+
+    # 7. Remove pkg_a updates enlng_packages.txt and enlng.lock
+    remember res_rm as run_in_dir(app_dir, ["remove", "pkg_a"])
+    check that res_rm["code"] is 0
+    remember pkg_txt_after as read_file(pkg_txt_path)
+    remember lock_after_rm as read_file(lock_path)
+    check that not contains(pkg_txt_after, "pkg_a") is true
+    check that not contains(lock_after_rm, "pkg pkg_a ") is true
+
+test "Package manager: transitive enlng.lock, cycle detection, tamper verification":
+    verify_pkg_manager()

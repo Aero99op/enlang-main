@@ -66,7 +66,7 @@ static void print_help(void) {
     printf("  enlng run --native <file.enlng>     Compile with gcc, then run (faster for heavy programs)\n");
     printf("  enlng build <file.enlng> -o <out>   Compile to standalone native executable (.exe)\n");
     printf("  enlng add <folder|file|git url> [name]   Install a package into enlng_packages (then: use \"name\")\n");
-    printf("  enlng install                       Install every package listed in enlng_packages.txt\n");
+    printf("  enlng install [--verify]            Install packages or verify checksums against enlng.lock\n");
     printf("  enlng remove <name>                 Remove a package\n");
     printf("  enlng packages                      List the installed packages\n");
     printf("  enlng lsp                           Editor help over LSP: errors, hover, completion, go to definition\n");
@@ -80,27 +80,38 @@ static void print_help(void) {
 }
 
 /* ---------------------------------------------------------------------
- * Packages: enlng add / install / remove / packages
+ * Packages: enlng add / install [--verify|--check] / remove / packages
  *
  * A package is a folder (with main.enlng) or one .enlng file, kept in the
  * folder enlng_packages next to the program. enlng_packages.txt lists
- * where each came from, one per line as `name source`, so that
- * `enlng install` can bring them all back.
+ * direct dependencies as `name source`, while enlng.lock records all
+ * resolved direct + transitive dependencies with pinned git commits and
+ * deterministic SHA-256 integrity hashes.
  * ------------------------------------------------------------------ */
 static char* read_file_string(const char* filepath);
 
 #define PKG_DIR "enlng_packages"
 #define PKG_LIST "enlng_packages.txt"
+#define PKG_LOCK "enlng.lock"
+#define PKG_MAX_ENTRIES 256
+#define PKG_MAX_DEPTH 64
+
+typedef struct {
+    char name[100];
+    char source[920];
+    char commit[64];
+    char sha256[65];
+} PkgLockEntry;
 
 static int pkg_safe_name(const char* s) {
-    if (!*s || strlen(s) > 80 || s[0] == '.') return 0;
+    if (!s || !*s || strlen(s) > 80 || s[0] == '.') return 0;
     for (; *s; s++)
         if (!isalnum((unsigned char)*s) && *s != '_' && *s != '-' && *s != '.') return 0;
     return 1;
 }
 
 static int pkg_safe_source(const char* s) {
-    return *s && strlen(s) < 900 && !strpbrk(s, "\"&|<>^%`$;\n\r") && s[0] != '-';
+    return s && *s && strlen(s) < 900 && !strpbrk(s, "\"&|<>^%`$;\n\r") && s[0] != '-';
 }
 
 static void pkg_native_path(char* s) {
@@ -112,22 +123,28 @@ static void pkg_native_path(char* s) {
 }
 
 static int pkg_is_dir(const char* path) {
-    char cmdline[1100];
-#ifdef _WIN32
-    char p[1000];
-    snprintf(p, sizeof(p), "%s", path);
-    pkg_native_path(p);
-    snprintf(cmdline, sizeof(cmdline), "if exist \"%s\\\" (exit 0) else (exit 1)", p);
-#else
-    snprintf(cmdline, sizeof(cmdline), "test -d \"%s\"", path);
-#endif
-    return system(cmdline) == 0;
+    if (!path || !*path) return 0;
+    return enlng_is_dir(path) ? 1 : 0;
 }
 
 static int pkg_exists(const char* path) {
     FILE* f = fopen(path, "rb");
     if (!f) return 0;
     fclose(f);
+    return 1;
+}
+
+static int pkg_is_git_source(const char* source) {
+    return strncmp(source, "http://", 7) == 0 || strncmp(source, "https://", 8) == 0 ||
+           strncmp(source, "git@", 4) == 0 || strncmp(source, "git://", 6) == 0 ||
+           strncmp(source, "file://", 7) == 0;
+}
+
+static int pkg_is_hex_str(const char* s, size_t expected_len) {
+    if (!s || strlen(s) != expected_len) return 0;
+    for (size_t i = 0; i < expected_len; i++) {
+        if (!isxdigit((unsigned char)s[i])) return 0;
+    }
     return 1;
 }
 
@@ -160,19 +177,310 @@ static int pkg_remove_files(const char* name) {
     return 0;
 }
 
-/* Adds or replaces `name source` in the list. */
+typedef struct {
+    char** items;
+    int count;
+    int cap;
+} PkgFileList;
+
+static int pkg_cmp_cstr(const void* a, const void* b) {
+    return strcmp(*(const char* const*)a, *(const char* const*)b);
+}
+
+static int pkg_cmp_lock(const void* a, const void* b) {
+    const PkgLockEntry* la = (const PkgLockEntry*)a;
+    const PkgLockEntry* lb = (const PkgLockEntry*)b;
+    return strcmp(la->name, lb->name);
+}
+
+static int pkg_collect_files_rec(const char* root_dir, const char* rel_prefix,
+                                 PkgFileList* list, int depth) {
+    if (depth > 32) return -1;
+    char dir_path[1200];
+    if (rel_prefix[0]) {
+        snprintf(dir_path, sizeof(dir_path), "%s/%s", root_dir, rel_prefix);
+    } else {
+        snprintf(dir_path, sizeof(dir_path), "%s", root_dir);
+    }
+
+#ifdef _WIN32
+    char pattern[1280];
+    snprintf(pattern, sizeof(pattern), "%s/*", dir_path);
+    pkg_native_path(pattern);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    do {
+        const char* nm = fd.cFileName;
+        if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0 || strcmp(nm, ".git") == 0)
+            continue;
+        char next_rel[1024];
+        if (rel_prefix[0]) snprintf(next_rel, sizeof(next_rel), "%s/%s", rel_prefix, nm);
+        else snprintf(next_rel, sizeof(next_rel), "%s", nm);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (pkg_collect_files_rec(root_dir, next_rel, list, depth + 1) != 0) {
+                FindClose(h);
+                return -1;
+            }
+        } else {
+            if (list->count >= 8192) {
+                FindClose(h);
+                return -1;
+            }
+            if (list->count >= list->cap) {
+                int ncap = list->cap ? list->cap * 2 : 32;
+                char** ni = (char**)realloc(list->items, sizeof(char*) * (size_t)ncap);
+                if (!ni) { FindClose(h); return -1; }
+                list->items = ni;
+                list->cap = ncap;
+            }
+            list->items[list->count++] = enlng_strdup(next_rel);
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return 0;
+#else
+    DIR* d = opendir(dir_path);
+    if (!d) return -1;
+    struct dirent* de;
+    while ((de = readdir(d)) != NULL) {
+        const char* nm = de->d_name;
+        if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0 || strcmp(nm, ".git") == 0)
+            continue;
+        char next_rel[1024], full[1280];
+        if (rel_prefix[0]) snprintf(next_rel, sizeof(next_rel), "%s/%s", rel_prefix, nm);
+        else snprintf(next_rel, sizeof(next_rel), "%s", nm);
+        snprintf(full, sizeof(full), "%s/%s", root_dir, next_rel);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (pkg_collect_files_rec(root_dir, next_rel, list, depth + 1) != 0) {
+                closedir(d);
+                return -1;
+            }
+        } else if (S_ISREG(st.st_mode)) {
+            if (list->count >= 8192) {
+                closedir(d);
+                return -1;
+            }
+            if (list->count >= list->cap) {
+                int ncap = list->cap ? list->cap * 2 : 32;
+                char** ni = (char**)realloc(list->items, sizeof(char*) * (size_t)ncap);
+                if (!ni) { closedir(d); return -1; }
+                list->items = ni;
+                list->cap = ncap;
+            }
+            list->items[list->count++] = enlng_strdup(next_rel);
+        }
+    }
+    closedir(d);
+    return 0;
+#endif
+}
+
+static int pkg_sha_feed_file(EnlngSha* sha, const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long sz_long = ftell(f);
+    if (sz_long < 0) { fclose(f); return -1; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+    uint64_t fsize = (uint64_t)sz_long;
+    uint8_t sz_hdr[8];
+    for (int b = 0; b < 8; b++) sz_hdr[b] = (uint8_t)(fsize >> (56 - b * 8));
+    enlng_sha_update(sha, sz_hdr, 8);
+    uint8_t buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        enlng_sha_update(sha, buf, n);
+    }
+    int err = ferror(f);
+    fclose(f);
+    return err ? -1 : 0;
+}
+
+/* Pure-C deterministic SHA-256 of installed package (sorted forward-slash paths). */
+static int pkg_hash_installed(const char* name, char out_hex[65]) {
+    static const char hex[] = "0123456789abcdef";
+    char dir_path[300], flat_path[300];
+    snprintf(dir_path, sizeof(dir_path), PKG_DIR "/%s", name);
+    snprintf(flat_path, sizeof(flat_path), PKG_DIR "/%s.enlng", name);
+
+    EnlngSha sha;
+    enlng_sha_init(&sha);
+
+    if (pkg_is_dir(dir_path)) {
+        PkgFileList list = {NULL, 0, 0};
+        if (pkg_collect_files_rec(dir_path, "", &list, 0) != 0) {
+            for (int i = 0; i < list.count; i++) free(list.items[i]);
+            free(list.items);
+            return -1;
+        }
+        if (list.count > 1) {
+            qsort(list.items, (size_t)list.count, sizeof(char*), pkg_cmp_cstr);
+        }
+        int rc = 0;
+        for (int i = 0; i < list.count; i++) {
+            const uint8_t tag[2] = {'F', '\0'};
+            enlng_sha_update(&sha, tag, 2);
+            enlng_sha_update(&sha, (const uint8_t*)list.items[i], strlen(list.items[i]) + 1u);
+            char full[1400];
+            snprintf(full, sizeof(full), "%s/%s", dir_path, list.items[i]);
+            pkg_native_path(full);
+            if (pkg_sha_feed_file(&sha, full) != 0) {
+                rc = -1;
+                break;
+            }
+        }
+        for (int i = 0; i < list.count; i++) free(list.items[i]);
+        free(list.items);
+        if (rc != 0) return -1;
+    } else {
+        pkg_native_path(flat_path);
+        if (!pkg_exists(flat_path)) return -1;
+        const uint8_t tag[2] = {'S', '\0'};
+        char rel_name[128];
+        snprintf(rel_name, sizeof(rel_name), "%s.enlng", name);
+        enlng_sha_update(&sha, tag, 2);
+        enlng_sha_update(&sha, (const uint8_t*)rel_name, strlen(rel_name) + 1u);
+        if (pkg_sha_feed_file(&sha, flat_path) != 0) return -1;
+    }
+
+    uint8_t digest[32];
+    enlng_sha_final(&sha, digest);
+    for (int i = 0; i < 32; i++) {
+        out_hex[i * 2] = hex[(digest[i] >> 4) & 0x0Fu];
+        out_hex[i * 2 + 1] = hex[digest[i] & 0x0Fu];
+    }
+    out_hex[64] = '\0';
+    return 0;
+}
+
+static int pkg_lock_read(PkgLockEntry* entries, int max_entries) {
+    char* text = read_file_string(PKG_LOCK);
+    if (!text) return 0;
+    int count = 0;
+    char* p = text;
+    while (*p && count < max_entries) {
+        char* nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        size_t len = strlen(p);
+        if (len > 0 && p[len - 1] == '\r') p[--len] = '\0';
+        char* line = p;
+        while (*line == ' ' || *line == '\t') line++;
+        if (strncmp(line, "pkg ", 4) == 0) {
+            char* name_start = line + 4;
+            char* src_kw = strstr(name_start, " source ");
+            if (src_kw && src_kw > name_start) {
+                size_t nlen = (size_t)(src_kw - name_start);
+                char* src_start = src_kw + 8;
+                /* Find the rightmost " commit " and " sha256 " delimiters so spaces in source stay intact */
+                char* last_sha = NULL;
+                for (char* q = src_start; (q = strstr(q, " sha256 ")) != NULL; q++) last_sha = q;
+                char* last_com = NULL;
+                if (last_sha) {
+                    for (char* q = src_start; q < last_sha; q++) {
+                        if (strncmp(q, " commit ", 8) == 0) last_com = q;
+                    }
+                }
+                if (last_com && last_sha && last_com > src_start) {
+                    size_t slen = (size_t)(last_com - src_start);
+                    char* com_start = last_com + 8;
+                    size_t clen = (size_t)(last_sha - com_start);
+                    char* sha_start = last_sha + 8;
+                    while (*sha_start == ' ') sha_start++;
+                    if (nlen < sizeof(entries[count].name) &&
+                        slen < sizeof(entries[count].source) &&
+                        clen > 0 && clen < sizeof(entries[count].commit) &&
+                        pkg_is_hex_str(sha_start, 64)) {
+                        memcpy(entries[count].name, name_start, nlen);
+                        entries[count].name[nlen] = '\0';
+                        memcpy(entries[count].source, src_start, slen);
+                        entries[count].source[slen] = '\0';
+                        memcpy(entries[count].commit, com_start, clen);
+                        entries[count].commit[clen] = '\0';
+                        memcpy(entries[count].sha256, sha_start, 65);
+                        if (pkg_safe_name(entries[count].name)) {
+                            count++;
+                        }
+                    }
+                }
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(text);
+    return count;
+}
+
+static int pkg_lock_write(const PkgLockEntry* entries, int count) {
+    PkgLockEntry sorted[PKG_MAX_ENTRIES];
+    int n = count < PKG_MAX_ENTRIES ? count : PKG_MAX_ENTRIES;
+    if (n > 0) {
+        memcpy(sorted, entries, sizeof(PkgLockEntry) * (size_t)n);
+        if (n > 1) qsort(sorted, (size_t)n, sizeof(PkgLockEntry), pkg_cmp_lock);
+    }
+    FILE* f = fopen(PKG_LOCK, "wb");
+    if (!f) {
+        fprintf(stderr, "[ENLANG ERROR] Could not write " PKG_LOCK ".\n");
+        return 1;
+    }
+    fprintf(f, "# enlng.lock v1\n");
+    for (int i = 0; i < n; i++) {
+        fprintf(f, "pkg %s source %s commit %s sha256 %s\n",
+                sorted[i].name, sorted[i].source, sorted[i].commit, sorted[i].sha256);
+    }
+    fclose(f);
+    return 0;
+}
+
+static const PkgLockEntry* pkg_lock_find(const PkgLockEntry* entries, int count, const char* name) {
+    for (int i = 0; i < count; i++) {
+        if (strcmp(entries[i].name, name) == 0) return &entries[i];
+    }
+    return NULL;
+}
+
+static void pkg_git_head_sha(const char* dest, char out_sha[64]) {
+    snprintf(out_sha, 64, "none");
+    char cmd[600];
+    snprintf(cmd, sizeof(cmd), "git -C \"%s\" rev-parse HEAD", dest);
+    FILE* p = enlng_popen(cmd, "r");
+    if (!p) return;
+    char buf[128] = {0};
+    if (fgets(buf, sizeof(buf), p)) {
+        size_t len = strlen(buf);
+        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
+                           buf[len - 1] == ' ' || buf[len - 1] == '\t')) {
+            buf[--len] = '\0';
+        }
+        if (pkg_is_hex_str(buf, 40)) {
+            for (size_t i = 0; i < 40; i++) buf[i] = (char)tolower((unsigned char)buf[i]);
+            snprintf(out_sha, 64, "%s", buf);
+        }
+    }
+    enlng_pclose(p);
+}
+
+/* Adds or replaces `name source` in enlng_packages.txt (direct dependencies only). */
 static void pkg_list_set(const char* name, const char* source) {
     char* old = read_file_string(PKG_LIST);
     FILE* f = fopen(PKG_LIST, "wb");
     if (!f) { free(old); return; }
     size_t nl = strlen(name);
     if (old) {
-        char* line = strtok(old, "\n");
-        while (line) {
-            size_t len = strlen(line);
-            if (len && line[len - 1] == '\r') line[len - 1] = '\0';
-            if (!(strncmp(line, name, nl) == 0 && line[nl] == ' ') && *line) fprintf(f, "%s\n", line);
-            line = strtok(NULL, "\n");
+        char* p = old;
+        while (*p) {
+            char* eol = strchr(p, '\n');
+            if (eol) *eol = '\0';
+            size_t len = strlen(p);
+            if (len && p[len - 1] == '\r') p[--len] = '\0';
+            if (!(strncmp(p, name, nl) == 0 && (p[nl] == ' ' || p[nl] == '\t')) && *p) {
+                fprintf(f, "%s\n", p);
+            }
+            if (!eol) break;
+            p = eol + 1;
         }
         free(old);
     }
@@ -180,22 +488,19 @@ static void pkg_list_set(const char* name, const char* source) {
     fclose(f);
 }
 
-static int pkg_install(const char* source, const char* name_in) {
-    char name[100];
+static int pkg_install_single(const char* source, const char* name,
+                              const char* pinned_commit,
+                              char out_commit[64], char out_sha256[65]) {
     if (!pkg_safe_source(source)) {
         fprintf(stderr, "[ENLANG ERROR] That source has characters that are not allowed: %s\n", source);
         return 1;
     }
-    if (name_in) snprintf(name, sizeof(name), "%s", name_in);
-    else pkg_default_name(source, name, sizeof(name));
     if (!pkg_safe_name(name)) {
         fprintf(stderr, "[ENLANG ERROR] '%s' is not a good package name. Use letters, digits, _ and -; "
                         "give one with: enlng add <source> <name>\n", name);
         return 1;
     }
-    int is_git = strncmp(source, "http://", 7) == 0 || strncmp(source, "https://", 8) == 0 ||
-                 strncmp(source, "git@", 4) == 0 || strncmp(source, "git://", 6) == 0 ||
-                 strncmp(source, "file://", 7) == 0;
+    int is_git = pkg_is_git_source(source);
     pkg_remove_files(name);
     char dest[300], from[1000], cmdline[2400];
     snprintf(dest, sizeof(dest), PKG_DIR "/%s", name);
@@ -205,11 +510,28 @@ static int pkg_install(const char* source, const char* name_in) {
 #else
     system("mkdir -p " PKG_DIR);
 #endif
+    snprintf(out_commit, 64, "none");
     int rc = 0;
     if (is_git) {
-        snprintf(cmdline, sizeof(cmdline), "git clone --depth 1 -q \"%s\" \"%s\"", source, dest);
+        int has_pin = (pinned_commit && pinned_commit[0] && strcmp(pinned_commit, "none") != 0);
+        if (has_pin) {
+            snprintf(cmdline, sizeof(cmdline), "git clone -q \"%s\" \"%s\"", source, dest);
+        } else {
+            snprintf(cmdline, sizeof(cmdline), "git clone --depth 1 -q \"%s\" \"%s\"", source, dest);
+        }
         rc = system(cmdline);
+        if (rc == 0 && has_pin) {
+            snprintf(cmdline, sizeof(cmdline), "git -C \"%s\" checkout -q \"%s\"", dest, pinned_commit);
+            rc = system(cmdline);
+        }
         if (rc == 0) {
+            pkg_git_head_sha(dest, out_commit);
+            if (has_pin && strcmp(out_commit, pinned_commit) != 0) {
+                fprintf(stderr, "[ENLANG ERROR] Package '%s' git commit mismatch (expected %s, got %s).\n",
+                        name, pinned_commit, out_commit);
+                pkg_remove_files(name);
+                return 1;
+            }
             char git_dir[320];
             snprintf(git_dir, sizeof(git_dir), "%s/.git", dest);
             pkg_native_path(git_dir);
@@ -247,44 +569,314 @@ static int pkg_install(const char* source, const char* name_in) {
         pkg_remove_files(name);
         return 1;
     }
-    char main_file[400], single[400];
+    char main_file[400], single[400], flat[400];
     snprintf(main_file, sizeof(main_file), PKG_DIR "/%s/main.enlng", name);
     snprintf(single, sizeof(single), PKG_DIR "/%s/%s.enlng", name, name);
-    char flat[400];
     snprintf(flat, sizeof(flat), PKG_DIR "/%s.enlng", name);
     if (!pkg_exists(main_file) && !pkg_exists(single) && !pkg_exists(flat)) {
         fprintf(stderr, "[ENLANG ERROR] '%s' has no main.enlng, so 'use \"%s\"' could not find it. Nothing was installed.\n", name, name);
         pkg_remove_files(name);
         return 1;
     }
-    pkg_list_set(name, source);
-    printf("Installed '%s'. Use it with:  use \"%s\"\n", name, name);
+    if (pkg_hash_installed(name, out_sha256) != 0) {
+        fprintf(stderr, "[ENLANG ERROR] Could not compute SHA-256 for '%s'.\n", name);
+        pkg_remove_files(name);
+        return 1;
+    }
     return 0;
 }
 
-static int pkg_install_all(void) {
+typedef struct {
+    PkgLockEntry resolved[PKG_MAX_ENTRIES];
+    int resolved_count;
+    char active_stack[PKG_MAX_DEPTH][100];
+    int active_depth;
+    char newly_installed[PKG_MAX_ENTRIES][100];
+    int newly_count;
+    const PkgLockEntry* old_lock;
+    int old_lock_count;
+    int verify_locked_hash;
+} PkgResolveCtx;
+
+static void pkg_rollback_newly(const PkgResolveCtx* ctx) {
+    for (int i = ctx->newly_count - 1; i >= 0; i--) {
+        pkg_remove_files(ctx->newly_installed[i]);
+    }
+}
+
+static int pkg_resolve_dfs(PkgResolveCtx* ctx, const char* name,
+                           const char* source, const char* parent_src_dir) {
+    /* 1. Active DFS stack cycle check */
+    for (int i = 0; i < ctx->active_depth; i++) {
+        if (strcmp(ctx->active_stack[i], name) == 0) {
+            char chain[1024] = {0};
+            size_t off = 0;
+            for (int k = i; k < ctx->active_depth; k++) {
+                int w = snprintf(chain + off, sizeof(chain) - off, "%s -> ",
+                                 ctx->active_stack[k]);
+                if (w > 0 && (size_t)w < sizeof(chain) - off) off += (size_t)w;
+            }
+            snprintf(chain + off, sizeof(chain) - off, "%s", name);
+            fprintf(stderr, "[ENLANG ERROR] Circular package dependency detected: %s\n", chain);
+            return 1;
+        }
+    }
+    /* 2. Already resolved in this run (diamond DAG) */
+    for (int i = 0; i < ctx->resolved_count; i++) {
+        if (strcmp(ctx->resolved[i].name, name) == 0) {
+            return 0;
+        }
+    }
+    if (ctx->active_depth >= PKG_MAX_DEPTH || ctx->resolved_count >= PKG_MAX_ENTRIES) {
+        fprintf(stderr, "[ENLANG ERROR] Package dependency graph exceeds maximum depth/count.\n");
+        return 1;
+    }
+    if (!pkg_safe_name(name)) {
+        fprintf(stderr, "[ENLANG ERROR] '%s' is not a good package name.\n", name);
+        return 1;
+    }
+
+    char eff_source[920];
+    snprintf(eff_source, sizeof(eff_source), "%s", source);
+    if (!pkg_is_git_source(eff_source) && !pkg_is_dir(eff_source) && !pkg_exists(eff_source) &&
+        parent_src_dir && parent_src_dir[0]) {
+        char rel_cand[1200];
+        snprintf(rel_cand, sizeof(rel_cand), "%s/%s", parent_src_dir, source);
+        if (strlen(rel_cand) < sizeof(eff_source) &&
+            (pkg_is_dir(rel_cand) || pkg_exists(rel_cand))) {
+            snprintf(eff_source, sizeof(eff_source), "%s", rel_cand);
+        }
+    }
+
+    snprintf(ctx->active_stack[ctx->active_depth], 100, "%s", name);
+    ctx->active_depth++;
+
+    const PkgLockEntry* locked = pkg_lock_find(ctx->old_lock, ctx->old_lock_count, name);
+    const char* pinned_commit = (ctx->verify_locked_hash && locked) ? locked->commit : NULL;
+    char commit[64], sha256[65];
+    if (pkg_install_single(eff_source, name, pinned_commit, commit, sha256) != 0) {
+        ctx->active_depth--;
+        return 1;
+    }
+    if (ctx->newly_count < PKG_MAX_ENTRIES) {
+        snprintf(ctx->newly_installed[ctx->newly_count++], 100, "%s", name);
+    }
+    if (ctx->verify_locked_hash && locked && pkg_is_hex_str(locked->sha256, 64)) {
+        if (strcmp(sha256, locked->sha256) != 0) {
+            fprintf(stderr,
+                    "[ENLANG ERROR] Package '%s' checksum mismatch (expected %s, got %s). Removing tampered install.\n",
+                    name, locked->sha256, sha256);
+            ctx->active_depth--;
+            return 1;
+        }
+    }
+
+    PkgLockEntry* ent = &ctx->resolved[ctx->resolved_count++];
+    snprintf(ent->name, sizeof(ent->name), "%s", name);
+    snprintf(ent->source, sizeof(ent->source), "%s", eff_source);
+    snprintf(ent->commit, sizeof(ent->commit), "%s", commit);
+    snprintf(ent->sha256, sizeof(ent->sha256), "%s", sha256);
+
+    /* Inspect package's own enlng_packages.txt for transitive dependencies */
+    char sub_list_path[400];
+    snprintf(sub_list_path, sizeof(sub_list_path), PKG_DIR "/%s/" PKG_LIST, name);
+    pkg_native_path(sub_list_path);
+    char* sub_list = read_file_string(sub_list_path);
+    if (sub_list) {
+        const char* next_parent_dir = (!pkg_is_git_source(eff_source) && pkg_is_dir(eff_source))
+                                          ? eff_source
+                                          : NULL;
+        char* p = sub_list;
+        while (*p) {
+            char* eol = strchr(p, '\n');
+            if (eol) *eol = '\0';
+            size_t len = strlen(p);
+            while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ' || p[len - 1] == '\t'))
+                p[--len] = '\0';
+            char* line = p;
+            while (*line == ' ' || *line == '\t') line++;
+            if (*line && *line != '#') {
+                char* sp = line;
+                while (*sp && *sp != ' ' && *sp != '\t') sp++;
+                if (*sp) {
+                    *sp = '\0';
+                    char* dep_src = sp + 1;
+                    while (*dep_src == ' ' || *dep_src == '\t') dep_src++;
+                    if (*dep_src) {
+                        if (pkg_resolve_dfs(ctx, line, dep_src, next_parent_dir) != 0) {
+                            free(sub_list);
+                            ctx->active_depth--;
+                            return 1;
+                        }
+                    }
+                }
+            }
+            if (!eol) break;
+            p = eol + 1;
+        }
+        free(sub_list);
+    }
+
+    ctx->active_depth--;
+    return 0;
+}
+
+static int pkg_install(const char* source, const char* name_in) {
+    char name[100];
+    if (!pkg_safe_source(source)) {
+        fprintf(stderr, "[ENLANG ERROR] That source has characters that are not allowed: %s\n", source);
+        return 1;
+    }
+    if (name_in) snprintf(name, sizeof(name), "%s", name_in);
+    else pkg_default_name(source, name, sizeof(name));
+    if (!pkg_safe_name(name)) {
+        fprintf(stderr, "[ENLANG ERROR] '%s' is not a good package name. Use letters, digits, _ and -; "
+                        "give one with: enlng add <source> <name>\n", name);
+        return 1;
+    }
+
+    PkgLockEntry old_lock[PKG_MAX_ENTRIES];
+    int old_lock_count = pkg_lock_read(old_lock, PKG_MAX_ENTRIES);
+
+    PkgResolveCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.old_lock = old_lock;
+    ctx.old_lock_count = old_lock_count;
+    ctx.verify_locked_hash = 0;
+
+    if (pkg_resolve_dfs(&ctx, name, source, NULL) != 0) {
+        pkg_rollback_newly(&ctx);
+        return 1;
+    }
+
+    /* Merge newly resolved direct + transitive entries into enlng.lock */
+    PkgLockEntry merged[PKG_MAX_ENTRIES];
+    int merged_count = 0;
+    for (int i = 0; i < old_lock_count && merged_count < PKG_MAX_ENTRIES; i++) {
+        int replaced = 0;
+        for (int j = 0; j < ctx.resolved_count; j++) {
+            if (strcmp(old_lock[i].name, ctx.resolved[j].name) == 0) {
+                replaced = 1;
+                break;
+            }
+        }
+        if (!replaced) merged[merged_count++] = old_lock[i];
+    }
+    for (int j = 0; j < ctx.resolved_count && merged_count < PKG_MAX_ENTRIES; j++) {
+        merged[merged_count++] = ctx.resolved[j];
+    }
+
+    if (pkg_lock_write(merged, merged_count) != 0) {
+        pkg_rollback_newly(&ctx);
+        return 1;
+    }
+    pkg_list_set(name, source);
+    if (ctx.resolved_count > 1) {
+        printf("Installed '%s' (+%d transitive). Use it with:  use \"%s\"\n",
+               name, ctx.resolved_count - 1, name);
+    } else {
+        printf("Installed '%s'. Use it with:  use \"%s\"\n", name, name);
+    }
+    return 0;
+}
+
+static int pkg_verify_lock(void) {
+    PkgLockEntry entries[PKG_MAX_ENTRIES];
+    if (!pkg_exists(PKG_LOCK)) {
+        fprintf(stderr, "[ENLANG ERROR] No " PKG_LOCK " found to verify.\n");
+        return 1;
+    }
+    int count = pkg_lock_read(entries, PKG_MAX_ENTRIES);
+    int bad = 0;
+    for (int i = 0; i < count; i++) {
+        char actual[65];
+        if (pkg_hash_installed(entries[i].name, actual) != 0) {
+            fprintf(stderr, "[ENLANG ERROR] Package '%s' is missing from " PKG_DIR "/.\n",
+                    entries[i].name);
+            bad++;
+        } else if (strcmp(actual, entries[i].sha256) != 0) {
+            fprintf(stderr,
+                    "[ENLANG ERROR] Package '%s' checksum mismatch (expected %s, got %s).\n",
+                    entries[i].name, entries[i].sha256, actual);
+            bad++;
+        }
+    }
+    if (bad > 0) return 1;
+    printf("Verified %d package%s against " PKG_LOCK ".\n", count, count == 1 ? "" : "s");
+    return 0;
+}
+
+static int pkg_install_all(int argc, char** argv) {
+    for (int ai = 2; ai < argc; ai++) {
+        if (strcmp(argv[ai], "--verify") == 0 || strcmp(argv[ai], "--check") == 0) {
+            return pkg_verify_lock();
+        } else {
+            fprintf(stderr, "[ENLANG ERROR] Unknown option for install: %s\n"
+                            "Usage: enlng install [--verify|--check]\n", argv[ai]);
+            return 1;
+        }
+    }
+
     char* list = read_file_string(PKG_LIST);
     if (!list) {
         printf("No " PKG_LIST " here, so there is nothing to install.\n");
         return 0;
     }
-    int bad = 0, count = 0;
-    char* line = strtok(list, "\n");
-    char* lines[256];
-    int n = 0;
-    while (line && n < 256) { lines[n++] = enlng_strdup(line); line = strtok(NULL, "\n"); }
-    free(list);
-    for (int i = 0; i < n; i++) {
-        size_t len = strlen(lines[i]);
-        if (len && lines[i][len - 1] == '\r') lines[i][len - 1] = '\0';
-        char* sp = strchr(lines[i], ' ');
-        if (!sp) continue;
-        *sp = '\0';
-        count++;
-        if (pkg_install(sp + 1, lines[i]) != 0) bad++;
+
+    PkgLockEntry old_lock[PKG_MAX_ENTRIES];
+    int old_lock_count = pkg_lock_read(old_lock, PKG_MAX_ENTRIES);
+
+    PkgResolveCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.old_lock = old_lock;
+    ctx.old_lock_count = old_lock_count;
+    ctx.verify_locked_hash = (old_lock_count > 0);
+
+    int bad = 0, direct_count = 0;
+    char* p = list;
+    while (*p) {
+        char* eol = strchr(p, '\n');
+        if (eol) *eol = '\0';
+        size_t len = strlen(p);
+        while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ' || p[len - 1] == '\t'))
+            p[--len] = '\0';
+        char* line = p;
+        while (*line == ' ' || *line == '\t') line++;
+        if (*line && *line != '#') {
+            char* sp = line;
+            while (*sp && *sp != ' ' && *sp != '\t') sp++;
+            if (*sp) {
+                *sp = '\0';
+                char* src = sp + 1;
+                while (*src == ' ' || *src == '\t') src++;
+                if (*src) {
+                    direct_count++;
+                    if (pkg_resolve_dfs(&ctx, line, src, NULL) != 0) {
+                        bad++;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
     }
-    printf("%d package%s installed, %d failed.\n", count - bad, count - bad == 1 ? "" : "s", bad);
-    return bad ? 1 : 0;
+    free(list);
+
+    if (bad > 0) {
+        pkg_rollback_newly(&ctx);
+        printf("%d package%s installed, %d failed.\n", 0, "s", bad);
+        return 1;
+    }
+
+    if (pkg_lock_write(ctx.resolved, ctx.resolved_count) != 0) {
+        pkg_rollback_newly(&ctx);
+        return 1;
+    }
+    printf("%d package%s installed, 0 failed.\n",
+           ctx.resolved_count ? ctx.resolved_count : direct_count,
+           (ctx.resolved_count ? ctx.resolved_count : direct_count) == 1 ? "" : "s");
+    return 0;
 }
 
 static int pkg_list(void) {
@@ -313,6 +905,16 @@ static int pkg_remove(const char* name) {
     }
     pkg_remove_files(name);
     pkg_list_set(name, NULL);
+    if (pkg_exists(PKG_LOCK)) {
+        PkgLockEntry entries[PKG_MAX_ENTRIES];
+        int count = pkg_lock_read(entries, PKG_MAX_ENTRIES);
+        PkgLockEntry kept[PKG_MAX_ENTRIES];
+        int kept_count = 0;
+        for (int i = 0; i < count; i++) {
+            if (strcmp(entries[i].name, name) != 0) kept[kept_count++] = entries[i];
+        }
+        pkg_lock_write(kept, kept_count);
+    }
     printf("Removed '%s'.\n", name);
     return 0;
 }
@@ -519,7 +1121,7 @@ int main(int argc, char* argv[]) {
         if (argc < 3) { fprintf(stderr, "[ENLANG ERROR] Say what to add: enlng add <folder, file or git address> [name]\n"); return 1; }
         return pkg_install(argv[2], argc >= 4 ? argv[3] : NULL);
     }
-    if (strcmp(argv[1], "install") == 0) return pkg_install_all();
+    if (strcmp(argv[1], "install") == 0) return pkg_install_all(argc, argv);
     if (strcmp(argv[1], "packages") == 0) return pkg_list();
     if (strcmp(argv[1], "remove") == 0) {
         if (argc < 3) { fprintf(stderr, "[ENLANG ERROR] Say which package: enlng remove <name>\n"); return 1; }

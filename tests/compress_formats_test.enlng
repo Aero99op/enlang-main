@@ -1,0 +1,394 @@
+type enlng
+
+# Milestone 3 Verification Suite: Pure-C99 Compression + CSV/TOML/YAML Formats
+
+function get_temp_dir:
+    remember t as env("TEMP")
+    when t is null or len(t) is 0:
+        t = env("TMPDIR")
+    when t is null or len(t) is 0:
+        t = "."
+    give t
+
+function build_dynamic_huff_bomb:
+    # Crafts a ~65 KB RFC 1951 BTYPE=10 stream that expands to 1 + 260112*258 = 67,108,897 bytes (> 64 MiB)
+    # 1 byte literal 'A' + 260,112 x (length=258, dist=1) matches (2 bits per match = 65,028 zero bytes)
+    remember bits as []
+    function push_lsb with val, nb:
+        for i from 0 to nb minus 1:
+            append(bits, bit_and(shift_right(val, i), 1))
+    function push_msb with val, nb:
+        for i from 0 to nb minus 1:
+            remember shift as nb minus 1 minus i
+            append(bits, bit_and(shift_right(val, shift), 1))
+
+    # BFINAL=1, BTYPE=2 (dynamic), HLIT=29 (286), HDIST=0 (1), HCLEN=15 (19)
+    push_lsb(1, 1)
+    push_lsb(2, 2)
+    push_lsb(29, 5)
+    push_lsb(0, 5)
+    push_lsb(15, 4)
+
+    # cl_order: 16,17,18,0, 8,7,9,6,10,5,11,4,12,3,13, 2, 14, 1, 15
+    # cl_lens: 18->2, 0->2, 2->2, 1->2 (canonical codes: 0->00, 1->01, 2->10, 18->11)
+    remember cl_order_lens as [0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0]
+    for each cl in cl_order_lens:
+        push_lsb(cl, 3)
+
+    # litlen[0..64] = 0 (65 zeros: sym 18 + 54)
+    push_msb(3, 2)
+    push_lsb(54, 7)
+    # litlen[65] ('A') = 2
+    push_msb(2, 2)
+    # litlen[66..255] = 0 (190 zeros: 138 + 52)
+    push_msb(3, 2)
+    push_lsb(127, 7)
+    push_msb(3, 2)
+    push_lsb(41, 7)
+    # litlen[256] (EOB) = 2
+    push_msb(2, 2)
+    # litlen[257..284] = 0 (28 zeros: sym 18 + 17)
+    push_msb(3, 2)
+    push_lsb(17, 7)
+    # litlen[285] (len 258) = 1
+    push_msb(1, 2)
+    # dist[0] (dist 1) = 1
+    push_msb(1, 2)
+
+    # Literal 'A' (code 10 MSB-first = 2)
+    push_msb(2, 2)
+
+    # Align remaining bits of header into bytes, followed by 65028 zero bytes (520,224 zero bits = 260,112 matches)
+    remember hdr_bytes as (len(bits) plus 7) / 8
+    remember total_len as hdr_bytes plus 65032
+    remember out as bytes_new(total_len)
+    for bi from 0 to hdr_bytes minus 1:
+        remember byte_v as 0
+        for b from 0 to 7:
+            remember idx as bi * 8 plus b
+            when idx < len(bits):
+                when bits[idx] is 1:
+                    byte_v = byte_v plus shift_left(1, b)
+        bytes_set(out, bi, byte_v)
+    # EOB (11) at end of zero run
+    bytes_set(out, total_len minus 1, 3)
+    give out
+
+test "deflate round-trip: empty, text, all 256 bytes, repetitive, incompressible":
+    # Empty
+    remember c_empty as deflate_compress("")
+    check that type_of(c_empty) is "bytes"
+    remember d_empty as deflate_decompress(c_empty)
+    check that bytes_len(d_empty) is 0
+    check that bytes_to_text(d_empty) is ""
+
+    # Text
+    remember msg as "Enlang 2026.3 pure C99 compression suite!"
+    remember c_msg as deflate_compress(msg)
+    check that bytes_to_text(deflate_decompress(c_msg)) is msg
+
+    # All 256 byte values (including NUL)
+    remember all256 as bytes_new(256)
+    for i from 0 to 255:
+        bytes_set(all256, i, i)
+    remember d_all as deflate_decompress(deflate_compress(all256))
+    check that d_all is all256
+
+    # Repetitive data must compress significantly
+    remember rep as "ABCDABCDABCDABCD" times 200
+    remember c_rep as deflate_compress(rep)
+    check that bytes_len(c_rep) < len(rep) / 4
+    check that bytes_to_text(deflate_decompress(c_rep)) is rep
+
+    # Incompressible pseudo-random data triggers stored fallback (expansion <= 5 bytes per 64KB)
+    remember rnd as bytes_new(2048)
+    remember x as 123456789
+    for i from 0 to 2047:
+        x = bit_and((x * 1103515245 plus 12345), 2147483647)
+        bytes_set(rnd, i, bit_and(shift_right(x, 16), 255))
+    remember c_rnd as deflate_compress(rnd)
+    check that bytes_len(c_rnd) <= 2048 plus 5
+    check that deflate_decompress(c_rnd) is rnd
+
+test "deflate negative: BTYPE=11, truncated, invalid distance, dynamic bomb >64 MiB":
+    # BTYPE=11 (0x07)
+    remember btype11_err as false
+    try:
+        deflate_decompress(bytes_from_hex("07"))
+    on error as err:
+        btype11_err = true
+    check that btype11_err is true
+
+    # Truncated
+    remember trunc_err as false
+    try:
+        deflate_decompress(bytes_from_hex("010500faff41"))
+    on error as err:
+        trunc_err = true
+    check that trunc_err is true
+
+    # Bad stored NLEN
+    remember bad_nlen_err as false
+    try:
+        deflate_decompress(bytes_from_hex("010100000041"))
+    on error as err:
+        bad_nlen_err = true
+    check that bad_nlen_err is true
+
+    # Invalid distance (> output length) in fixed Huffman stream:
+    # BFINAL=1 (1), BTYPE=01 (01), sym 257 (len 3, code 0000001 -> LSB 1000000), dist 0 (dist 1, 00000) -> 0x03, 0x02, 0x00
+    remember bad_dist_err as false
+    try:
+        deflate_decompress(bytes_from_hex("030200"))
+    on error as err:
+        bad_dist_err = contains(err, "distance")
+    check that bad_dist_err is true
+
+    # Dynamic Huffman bomb (>64 MiB) rejected cleanly without OOM
+    remember bomb as build_dynamic_huff_bomb()
+    check that bytes_len(bomb) < 70000
+    remember bomb_err as false
+    try:
+        deflate_decompress(bomb)
+    on error as err:
+        bomb_err = contains(err, "64 MiB")
+    check that bomb_err is true
+
+test "gzip round-trip, header flags, and negative verification":
+    remember empty_gz as gzip_compress(bytes_new(0))
+    check that bytes_len(gzip_decompress(empty_gz)) is 0
+
+    remember txt as "Hello GZIP world! " times 50
+    remember gz as gzip_compress(txt)
+    check that bytes_get(gz, 0) is 31
+    check that bytes_get(gz, 1) is 139
+    check that bytes_get(gz, 2) is 8
+    check that bytes_to_text(gzip_decompress(gz)) is txt
+
+    # All 256 byte values via gzip
+    remember b256 as bytes_new(256)
+    for i from 0 to 255:
+        bytes_set(b256, i, 255 minus i)
+    check that gzip_decompress(gzip_compress(b256)) is b256
+
+    # Gzip with FEXTRA + FNAME + FCOMMENT + FHCRC
+    remember raw_payload as bytes_from_text("flag-test")
+    remember defl_p as deflate_compress(raw_payload)
+    # Build header: 1f 8b 08 1e (FHCRC|FEXTRA|FNAME|FCOMMENT) mtime(4)=0 xfl=0 os=ff
+    # FEXTRA: len=2 ("EX"), FNAME: "a.txt\0", FCOMMENT: "ok\0"
+    remember hdr_pre as bytes_from_hex("1f8b081e0000000000ff02004558612e747874006f6b00")
+    remember hcrc_val as bit_and(crc32(hdr_pre), 65535)
+    remember hcrc_b as bytes_new(2)
+    bytes_set(hcrc_b, 0, bit_and(hcrc_val, 255))
+    bytes_set(hcrc_b, 1, bit_and(shift_right(hcrc_val, 8), 255))
+    remember pcrc as crc32(raw_payload)
+    remember trl as bytes_new(8)
+    bytes_set(trl, 0, bit_and(pcrc, 255))
+    bytes_set(trl, 1, bit_and(shift_right(pcrc, 8), 255))
+    bytes_set(trl, 2, bit_and(shift_right(pcrc, 16), 255))
+    bytes_set(trl, 3, bit_and(shift_right(pcrc, 24), 255))
+    bytes_set(trl, 4, 9)
+    remember full_flagged as bytes_concat(bytes_concat(hdr_pre, hcrc_b), bytes_concat(defl_p, trl))
+    check that bytes_to_text(gzip_decompress(full_flagged)) is "flag-test"
+
+    # Bad CRC32
+    remember bad_crc as bytes_slice(gz, 0, bytes_len(gz))
+    remember crc_idx as bytes_len(bad_crc) minus 8
+    bytes_set(bad_crc, crc_idx, bit_xor(bytes_get(bad_crc, crc_idx), 1))
+    remember crc_err as false
+    try:
+        gzip_decompress(bad_crc)
+    on error as err:
+        crc_err = contains(err, "CRC32")
+    check that crc_err is true
+
+    # Bad ISIZE
+    remember bad_sz as bytes_slice(gz, 0, bytes_len(gz))
+    remember sz_idx as bytes_len(bad_sz) minus 4
+    bytes_set(bad_sz, sz_idx, bit_xor(bytes_get(bad_sz, sz_idx), 1))
+    remember sz_err as false
+    try:
+        gzip_decompress(bad_sz)
+    on error as err:
+        sz_err = contains(err, "ISIZE")
+    check that sz_err is true
+
+    # Trailing garbage rejected
+    remember trailing_gz as bytes_concat(gz, bytes_from_hex("00"))
+    remember tr_err as false
+    try:
+        gzip_decompress(trailing_gz)
+    on error as err:
+        tr_err = true
+    check that tr_err is true
+
+test "zip_create, zip_list, zip_read round-trip and traversal rejection":
+    remember zpath as path_join(get_temp_dir(), "enlng_m3_test_" + uuid() + ".zip")
+
+    remember bin_data as bytes_new(256)
+    for i from 0 to 255:
+        bytes_set(bin_data, i, i)
+
+    remember entries as {
+        "hello.txt": "Hello ZIP world!",
+        "rep/big.txt": "repetitive-zip-content-" times 80,
+        "tiny.bin": bytes_from_hex("deadbeef"),
+        "empty.txt": "",
+        "sub/all256.bin": bin_data
+    }
+    try:
+        check that zip_create(zpath, entries) is true
+
+        remember listed as zip_list(zpath)
+        check that len(listed) is 5
+        check that contains(listed, "hello.txt") is true
+        check that contains(listed, "rep/big.txt") is true
+        check that contains(listed, "sub/all256.bin") is true
+
+        check that bytes_to_text(zip_read(zpath, "hello.txt")) is "Hello ZIP world!"
+        check that bytes_to_text(zip_read(zpath, "rep/big.txt")) is ("repetitive-zip-content-" times 80)
+        check that zip_read(zpath, "tiny.bin") is bytes_from_hex("deadbeef")
+        check that bytes_len(zip_read(zpath, "empty.txt")) is 0
+        check that zip_read(zpath, "sub/all256.bin") is bin_data
+
+        # Traversal rejection on zip_create
+        remember bad_names as ["../evil.txt", "a/../../b", "/abs/path.txt", "C:\\x.txt", ""]
+        for each bn in bad_names:
+            remember rejected_c as false
+            try:
+                remember bad_map as {}
+                bad_map[bn] = "x"
+                zip_create(zpath, bad_map)
+            on error as err:
+                rejected_c = true
+            check that rejected_c is true
+
+        # Traversal rejection on zip_read
+        for each bn in bad_names:
+            remember rejected_r as false
+            try:
+                zip_read(zpath, bn)
+            on error as err:
+                rejected_r = true
+            check that rejected_r is true
+
+        # Missing entry error
+        remember miss_err as false
+        try:
+            zip_read(zpath, "does_not_exist.txt")
+        on error as err:
+            miss_err = true
+        check that miss_err is true
+    on error as zerr:
+        when file_exists(zpath):
+            delete_file(zpath)
+        fail zerr
+
+    when file_exists(zpath):
+        delete_file(zpath)
+    check that file_exists(zpath) is false
+
+test "RFC 4180 CSV fixtures via parse_csv and to_csv":
+    remember csv_in as "name,role,note\r\nAsha,\"Engineer, Lead\",\"Says \"\"hello\"\"\"\r\n\"Rao, K\",,\"line1\nline2\"\r\n\"\",\"\"\"\",\"a,b,c\"\n"
+    remember rows as parse_csv(csv_in)
+    check that len(rows) is 4
+    check that rows[0] is ["name", "role", "note"]
+    check that rows[1] is ["Asha", "Engineer, Lead", "Says \"hello\""]
+    check that rows[2] is ["Rao, K", "", "line1\nline2"]
+    check that rows[3] is ["", "\"", "a,b,c"]
+
+    remember serialized as to_csv(rows)
+    remember round as parse_csv(serialized)
+    check that round is rows
+
+    check that parse_csv("") is []
+    check that parse_csv("a,,c") is [["a", "", "c"]]
+
+test "TOML parse_toml and to_toml round-trip":
+    remember doc as "# Root config\ntitle = \"Enlang Config\"\ncount = 1_000\nhex = 0xdead_beef\noct = 0o755\nbin = 0b1010_0101\nratio = 3.14_15\nflag = true\ncreated = 2026-12-03T13:30:00Z\nlit = 'C:\\raw\\path'\n\nmulti = \"\"\"\nline1\nline2\"\"\"\n\n[owner]\nname = \"Ada\"\nmeta = { role = \"admin\", level = 5 }\ntags = [\"c99\", \"toml\", \"wave1\"]\n\n[owner.sub]\nactive = false\n\n[[products]]\nname = \"Hammer\"\nsku = 738594937\n\n[[products]]\nname = \"Nail\"\nsku = 284758393\n"
+    remember m as parse_toml(doc)
+    check that m["title"] is "Enlang Config"
+    check that m["count"] is 1000
+    check that m["hex"] is 3735928559
+    check that m["oct"] is 493
+    check that m["bin"] is 165
+    check that m["flag"] is true
+    check that m["created"] is "2026-12-03T13:30:00Z"
+    check that m["lit"] is "C:\\raw\\path"
+    check that m["multi"] is "line1\nline2"
+    check that m["owner"]["name"] is "Ada"
+    check that m["owner"]["meta"]["role"] is "admin"
+    check that m["owner"]["meta"]["level"] is 5
+    check that m["owner"]["tags"] is ["c99", "toml", "wave1"]
+    check that m["owner"]["sub"]["active"] is false
+    check that len(m["products"]) is 2
+    check that m["products"][0]["name"] is "Hammer"
+    check that m["products"][1]["sku"] is 284758393
+
+    # Round-trip through to_toml
+    remember toml_out as to_toml(m)
+    remember m2 as parse_toml(toml_out)
+    check that m2["title"] is m["title"]
+    check that m2["count"] is m["count"]
+    check that m2["owner"]["meta"] is m["owner"]["meta"]
+    check that m2["owner"]["sub"] is m["owner"]["sub"]
+    check that m2["products"] is m["products"]
+
+    # Error reporting with line number
+    remember toml_err as false
+    try:
+        parse_toml("ok = 1\nbad = ")
+    on error as err:
+        toml_err = contains(err, "line 2")
+    check that toml_err is true
+
+    # Multiline literal '''...''' and line-ending backslash in """...""" + depth cap 64
+    remember ml_doc as "raw = '''\nhello\\nworld\n'''\ntrimmed = \"\"\"\n  a \\\n  b\n\"\"\"\n"
+    remember ml_m as parse_toml(ml_doc)
+    check that ml_m["raw"] is "hello\\nworld\n"
+    check that ml_m["trimmed"] is "  a b\n"
+
+    remember deep_toml as "a = " + ("[" times 66) + "1" + ("]" times 66)
+    remember deep_toml_err as false
+    try:
+        parse_toml(deep_toml)
+    on error as err:
+        deep_toml_err = contains(err, "64")
+    check that deep_toml_err is true
+
+test "YAML parse_yaml nested mappings, sequences, flow syntax, and block scalars":
+    remember ydoc as "---\n# Sample YAML\napp: enlng\nversion: 3\npi: 3.14\nenabled: true\nempty_v: ~\nnote: \"hello\\nworld\"\nlit_str: 'it''s raw'\nflow_list: [1, 2, \"three\", true]\nflow_map: {x: 10, y: 20}\nserver:\n  host: localhost\n  port: 8080\n  tls: false\nitems:\n  - name: alpha\n    count: 1\n    tags:\n      - fast\n      - c99\n  - name: beta\n    count: 2\n    tags: [small, safe]\nscript: |\n  echo hi\n  echo bye\nsummary: >\n  first line\n  second line\n...\n"
+    remember y as parse_yaml(ydoc)
+    check that y["app"] is "enlng"
+    check that y["version"] is 3
+    check that y["enabled"] is true
+    check that y["empty_v"] is null
+    check that y["note"] is "hello\nworld"
+    check that y["lit_str"] is "it's raw"
+    check that y["flow_list"] is [1, 2, "three", true]
+    check that y["flow_map"]["x"] is 10
+    check that y["flow_map"]["y"] is 20
+    check that y["server"]["host"] is "localhost"
+    check that y["server"]["port"] is 8080
+    check that y["server"]["tls"] is false
+    check that len(y["items"]) is 2
+    check that y["items"][0]["name"] is "alpha"
+    check that y["items"][0]["count"] is 1
+    check that y["items"][0]["tags"] is ["fast", "c99"]
+    check that y["items"][1]["name"] is "beta"
+    check that y["items"][1]["tags"] is ["small", "safe"]
+    check that y["script"] is "echo hi\necho bye\n"
+    check that y["summary"] is "first line second line\n"
+
+    # Block scalar chomp |- and >- + depth cap 64
+    remember y2 as parse_yaml("a: |-\n  one\n  two\nb: >-\n  foo\n  bar\n")
+    check that y2["a"] is "one\ntwo"
+    check that y2["b"] is "foo bar"
+
+    remember deep_yaml as "x: " + ("[" times 66) + "1" + ("]" times 66)
+    remember deep_yaml_err as false
+    try:
+        parse_yaml(deep_yaml)
+    on error as err:
+        deep_yaml_err = contains(err, "64")
+    check that deep_yaml_err is true

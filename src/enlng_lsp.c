@@ -408,10 +408,48 @@ static const struct { const char *word; const char *doc; } LSP_DOCS[] = {
     {"blueprint", "`blueprint Name:`\nDescribes what a kind of object has and can do."},
     {"class", "`class Name:`\nMakes a kind of object."},
     {"method", "`method name with inputs:`\nA function that belongs to a class."},
-    {"is", "`x is 5`, `x is a number`, `x is in list`\nCompares, or checks the kind of a value (number, whole number, small number, decimal, text, list, map, pointer, function)."},
-    {"from", "`function name with x from \"libm\":`\nDeclares a C library function via FFI."},
+    {"is", "`x is 5`, `x is a number`, `x is in list`\nCompares, or checks the kind of a value (number, whole number, small number, small float, unsigned whole number, decimal, boolean, text, bytes, list, map, pointer, function, or FFI aliases f32, f64, i32, i64, u64, bool, cstr, ptr)."},
+    {"from", "`function name with x from \"libm\" as \"c_sym\":`\nDeclares a C library function via FFI."},
     {"contains", "`list contains value`\nTrue when the value is in the list or text."},
     {"every", "`every n in list where n is greater than 10`\nMakes a list from the items that match. `n times 2 for every n in list` makes a list from every item."},
+    {"on_signal", "`on_signal(sig_name, fn)`\nRegisters an async-signal-safe handler for `\"SIGINT\"` or `\"SIGTERM\"` (pass `null` to restore `SIG_DFL`)."},
+    {"poll_signals", "`poll_signals()`\nDispatches any pending OS signals queued since the last poll and returns the count dispatched."},
+    {"tty_is_terminal", "`tty_is_terminal()`\nReturns `true` when standard input is connected to an interactive terminal."},
+    {"tty_size", "`tty_size()`\nReturns a map `{\"cols\": int, \"rows\": int}` with the terminal dimensions (defaults to `80x24` when non-TTY)."},
+    {"tty_raw_begin", "`tty_raw_begin()`\nEnables raw non-canonical/no-echo terminal input mode with automatic `atexit` restore. Returns `false` in non-TTY/WASM."},
+    {"tty_raw_end", "`tty_raw_end()`\nRestores the terminal mode saved by `tty_raw_begin()`."},
+    {"tty_read_key", "`tty_read_key(timeout_ms)`\nWaits up to `timeout_ms` milliseconds for a keypress, returning key name (`\"UP\"`, `\"ENTER\"`, `\"ESC\"`, etc.), UTF-8 char, or `null`."},
+    {"bytes_ptr", "`bytes_ptr(bytes)`\nReturns the raw memory address of a non-frozen `bytes` buffer as a whole number pointer."},
+    {"mem_alloc", "`mem_alloc(size)`\nAllocates zero-initialized native memory (`0..256 MB`) and returns its pointer."},
+    {"mem_free", "`mem_free(ptr)`\nFrees memory allocated with `mem_alloc` (guards against double-free)."},
+    {"mem_read_bytes", "`mem_read_bytes(ptr, size)`\nReads `size` bytes from native memory into a `bytes` value."},
+    {"mem_write_bytes", "`mem_write_bytes(ptr, data)`\nWrites `bytes` or `text` into native memory at `ptr`."},
+    {"struct_pack", "`struct_pack(format, values)`\nPacks a list of values into `bytes` using `<`/`>`/`!`/`=` endianness and format codes (`bBhHiIqQf d?x`)."},
+    {"struct_unpack", "`struct_unpack(format, bytes)`\nUnpacks `bytes` into a list of values according to `format`."},
+    {"ffi_callback", "`ffi_callback(fn, signature)`\nCreates a C-callable function pointer trampoline for `fn` matching `signature` (e.g. `\"ptr, ptr -> i32\"`)."},
+    {"ffi_callback_free", "`ffi_callback_free(cb)`\nReleases a callback trampoline slot allocated by `ffi_callback`."},
+    {"sha512", "`sha512(data)`\nComputes the FIPS 180-4 SHA-512 digest as 128 lowercase hex characters."},
+    {"blake2b", "`blake2b(data, out_len, key)`\nComputes RFC 7693 BLAKE2b (`out_len` 1..64, optional `key` or `null`) as lowercase hex."},
+    {"aes256_gcm_encrypt", "`aes256_gcm_encrypt(key, nonce, plaintext, aad)`\nEncrypts with AES-256-GCM, returning `ciphertext || 16-byte tag`."},
+    {"aes256_gcm_decrypt", "`aes256_gcm_decrypt(key, nonce, ciphertext_and_tag, aad)`\nVerifies the 16-byte tag in constant time and decrypts AES-256-GCM."},
+    {"chacha20_poly1305_encrypt", "`chacha20_poly1305_encrypt(key, nonce, plaintext, aad)`\nEncrypts with RFC 8439 ChaCha20-Poly1305, returning `ciphertext || 16-byte tag`."},
+    {"chacha20_poly1305_decrypt", "`chacha20_poly1305_decrypt(key, nonce, ciphertext_and_tag, aad)`\nVerifies the Poly1305 tag in constant time and decrypts."},
+    {"x25519_keypair", "`x25519_keypair()`\nGenerates an X25519 keypair map `{\"private\": bytes(32), \"public\": bytes(32)}`."},
+    {"x25519_shared", "`x25519_shared(private_key, peer_public_key)`\nComputes the 32-byte RFC 7748 X25519 shared secret."},
+    {"ed25519_keypair", "`ed25519_keypair()`\nGenerates an Ed25519 keypair map `{\"private\": bytes(32), \"public\": bytes(32)}`."},
+    {"ed25519_sign", "`ed25519_sign(private_key, message)`\nSigns `message` with RFC 8032 PureEd25519, returning a 64-byte signature."},
+    {"ed25519_verify", "`ed25519_verify(public_key, message, signature)`\nVerifies an RFC 8032 Ed25519 signature, returning `true` or `false`."},
+    {"argon2id", "`argon2id(password, salt, time_cost, mem_kib, parallelism, hash_len)`\nDerives a key using RFC 9106 Argon2id."},
+    {"deflate_compress", "`deflate_compress(data)`\nCompresses `bytes` or `text` into RFC 1951 DEFLATE `bytes`."},
+    {"deflate_decompress", "`deflate_decompress(data)`\nDecompresses RFC 1951 DEFLATE `bytes` (up to 64 MiB)."},
+    {"gzip_compress", "`gzip_compress(data)`\nCompresses `bytes` or `text` into RFC 1952 gzip `bytes`."},
+    {"gzip_decompress", "`gzip_decompress(data)`\nDecompresses RFC 1952 gzip `bytes` with CRC32 and ISIZE verification."},
+    {"zip_create", "`zip_create(path, entries_map)`\nCreates a ZIP archive at `path` from a map of `{entry_name: bytes_or_text}`."},
+    {"zip_list", "`zip_list(path)`\nReturns a list of entry names inside a ZIP archive."},
+    {"zip_read", "`zip_read(path, name)`\nReads and verifies an entry from a ZIP archive as `bytes`."},
+    {"parse_toml", "`parse_toml(text)`\nParses TOML text into an Enlang map."},
+    {"to_toml", "`to_toml(map)`\nSerializes an Enlang map to deterministic TOML text."},
+    {"parse_yaml", "`parse_yaml(text)`\nParses practical YAML text into Enlang values."},
 };
 
 /* A few built-in functions, to offer when finishing a word. */
@@ -426,15 +464,34 @@ static const char *LSP_BUILTINS[] = {
     "bytes_to_hex", "bytes_from_hex", "bytes_to_base64", "bytes_from_base64",
     "random_bytes", "hmac_sha256", "pbkdf2_sha256", "secure_equal", "crc32",
     "net_set_timeout", "net_poll", "udp_open", "udp_send", "udp_recv", "udp_close",
-    "error_trace"};
+    "error_trace",
+    "bytes_ptr", "mem_alloc", "mem_free", "mem_read_bytes", "mem_write_bytes",
+    "ptr_read_i8", "ptr_read_u8", "ptr_read_i16", "ptr_read_i32", "ptr_read_i64",
+    "ptr_read_f32", "ptr_read_f64", "ptr_read_ptr",
+    "ptr_write_i8", "ptr_write_u8", "ptr_write_i16", "ptr_write_i32", "ptr_write_i64",
+    "ptr_write_f32", "ptr_write_f64", "ptr_write_ptr",
+    "struct_pack", "struct_unpack", "ffi_callback", "ffi_callback_free",
+    "sha512", "blake2b", "aes256_gcm_encrypt", "aes256_gcm_decrypt",
+    "chacha20_poly1305_encrypt", "chacha20_poly1305_decrypt",
+    "x25519_keypair", "x25519_shared", "ed25519_keypair", "ed25519_sign", "ed25519_verify",
+    "argon2id",
+    "deflate_compress", "deflate_decompress", "gzip_compress", "gzip_decompress",
+    "zip_create", "zip_list", "zip_read",
+    "parse_toml", "to_toml", "parse_yaml",
+    "on_signal", "poll_signals",
+    "tty_is_terminal", "tty_size", "tty_raw_begin", "tty_raw_end", "tty_read_key"};
 
 static const char *LSP_KEYWORDS[] = {
     "remember", "freeze", "show", "display", "when", "otherwise", "for each", "for", "repeat",
     "function", "from", "give", "check that", "test", "try", "on error as", "fail", "use", "stop the program",
     "run together:", "ask", "swap", "sort", "serve", "blueprint", "class", "method", "global",
     "defer", "always do:",
-    "is a number", "is a whole number", "is a small number", "is a text", "is a list", "is a map",
-    "is a pointer", "is in", "contains", "every", "true",
+    "is a number", "is a whole number", "is a small number", "is a small float",
+    "is an unsigned whole number", "is a boolean", "is a bytes",
+    "is a text", "is a list", "is a map", "is a pointer",
+    "small float", "unsigned whole number", "boolean", "bytes",
+    "f32", "u64", "bool", "i64", "i32", "f64", "cstr", "ptr",
+    "is in", "contains", "every", "true",
     "false", "null", "and", "or", "not", "plus", "minus", "times", "divided by", "type enlng"};
 
 static const char *lsp_doc_for(const char *word) {
@@ -539,6 +596,11 @@ static bool lsp_tok_eq(const Token *t, const char *w) {
 static int lsp_read_kind(const Token *toks, int ntok, int idx, char *out, size_t sz) {
   if (idx < ntok && (lsp_tok_eq(&toks[idx], "a") || lsp_tok_eq(&toks[idx], "an")))
     idx++;
+  if (idx + 2 < ntok && lsp_tok_eq(&toks[idx], "unsigned") &&
+      lsp_tok_eq(&toks[idx + 1], "whole") && lsp_tok_eq(&toks[idx + 2], "number")) {
+    snprintf(out, sz, "unsigned whole number");
+    return idx + 3;
+  }
   if (idx + 1 < ntok && lsp_tok_eq(&toks[idx], "whole") && lsp_tok_eq(&toks[idx + 1], "number")) {
     snprintf(out, sz, "whole number");
     return idx + 2;
@@ -547,8 +609,17 @@ static int lsp_read_kind(const Token *toks, int ntok, int idx, char *out, size_t
     snprintf(out, sz, "small number");
     return idx + 2;
   }
+  if (idx + 1 < ntok && lsp_tok_eq(&toks[idx], "small") && lsp_tok_eq(&toks[idx + 1], "float")) {
+    snprintf(out, sz, "small float");
+    return idx + 2;
+  }
   if (idx < ntok && (lsp_tok_eq(&toks[idx], "number") || lsp_tok_eq(&toks[idx], "decimal") ||
-                     lsp_tok_eq(&toks[idx], "text") || lsp_tok_eq(&toks[idx], "pointer"))) {
+                     lsp_tok_eq(&toks[idx], "text") || lsp_tok_eq(&toks[idx], "pointer") ||
+                     lsp_tok_eq(&toks[idx], "boolean") || lsp_tok_eq(&toks[idx], "bool") ||
+                     lsp_tok_eq(&toks[idx], "bytes") || lsp_tok_eq(&toks[idx], "f32") ||
+                     lsp_tok_eq(&toks[idx], "u64") || lsp_tok_eq(&toks[idx], "i64") ||
+                     lsp_tok_eq(&toks[idx], "i32") || lsp_tok_eq(&toks[idx], "f64") ||
+                     lsp_tok_eq(&toks[idx], "cstr") || lsp_tok_eq(&toks[idx], "ptr"))) {
     snprintf(out, sz, "%s", toks[idx].text);
     return idx + 1;
   }
@@ -1234,6 +1305,64 @@ static bool lsp_builtin_sig(const char *callee, char params_out[16][64],
       {"min", {"a", "b"}, 2},
       {"max", {"a", "b"}, 2},
       {"random_number", {"low", "high"}, 2},
+      /* Wave 1 FFI v2 builtins */
+      {"bytes_ptr", {"bytes"}, 1},
+      {"mem_alloc", {"size"}, 1},
+      {"mem_free", {"ptr"}, 1},
+      {"mem_read_bytes", {"ptr", "size"}, 2},
+      {"mem_write_bytes", {"ptr", "data"}, 2},
+      {"ptr_read_i8", {"ptr", "offset"}, 2},
+      {"ptr_read_u8", {"ptr", "offset"}, 2},
+      {"ptr_read_i16", {"ptr", "offset"}, 2},
+      {"ptr_read_i32", {"ptr", "offset"}, 2},
+      {"ptr_read_i64", {"ptr", "offset"}, 2},
+      {"ptr_read_f32", {"ptr", "offset"}, 2},
+      {"ptr_read_f64", {"ptr", "offset"}, 2},
+      {"ptr_read_ptr", {"ptr", "offset"}, 2},
+      {"ptr_write_i8", {"ptr", "offset", "value"}, 3},
+      {"ptr_write_u8", {"ptr", "offset", "value"}, 3},
+      {"ptr_write_i16", {"ptr", "offset", "value"}, 3},
+      {"ptr_write_i32", {"ptr", "offset", "value"}, 3},
+      {"ptr_write_i64", {"ptr", "offset", "value"}, 3},
+      {"ptr_write_f32", {"ptr", "offset", "value"}, 3},
+      {"ptr_write_f64", {"ptr", "offset", "value"}, 3},
+      {"ptr_write_ptr", {"ptr", "offset", "value"}, 3},
+      {"struct_pack", {"format", "values"}, 2},
+      {"struct_unpack", {"format", "bytes"}, 2},
+      {"ffi_callback", {"fn", "signature"}, 2},
+      {"ffi_callback_free", {"callback"}, 1},
+      /* Wave 1 Crypto v2 builtins */
+      {"sha512", {"data"}, 1},
+      {"blake2b", {"data", "out_len", "key"}, 3},
+      {"aes256_gcm_encrypt", {"key", "nonce", "plaintext", "aad"}, 4},
+      {"aes256_gcm_decrypt", {"key", "nonce", "ciphertext_and_tag", "aad"}, 4},
+      {"chacha20_poly1305_encrypt", {"key", "nonce", "plaintext", "aad"}, 4},
+      {"chacha20_poly1305_decrypt", {"key", "nonce", "ciphertext_and_tag", "aad"}, 4},
+      {"x25519_keypair", {NULL}, 0},
+      {"x25519_shared", {"private_key", "peer_public_key"}, 2},
+      {"ed25519_keypair", {NULL}, 0},
+      {"ed25519_sign", {"private_key", "message"}, 2},
+      {"ed25519_verify", {"public_key", "message", "signature"}, 3},
+      {"argon2id", {"password", "salt", "time_cost", "mem_kib", "parallelism", "hash_len"}, 6},
+      /* Wave 1 Compression & Formats builtins */
+      {"deflate_compress", {"data"}, 1},
+      {"deflate_decompress", {"data"}, 1},
+      {"gzip_compress", {"data"}, 1},
+      {"gzip_decompress", {"data"}, 1},
+      {"zip_create", {"path", "entries_map"}, 2},
+      {"zip_list", {"path"}, 1},
+      {"zip_read", {"path", "name"}, 2},
+      {"parse_toml", {"text"}, 1},
+      {"to_toml", {"map"}, 1},
+      {"parse_yaml", {"text"}, 1},
+      /* Wave 1 OS Signals & Raw TTY builtins */
+      {"on_signal", {"sig_name", "handler"}, 2},
+      {"poll_signals", {NULL}, 0},
+      {"tty_is_terminal", {NULL}, 0},
+      {"tty_size", {NULL}, 0},
+      {"tty_raw_begin", {NULL}, 0},
+      {"tty_raw_end", {NULL}, 0},
+      {"tty_read_key", {"timeout_ms"}, 1},
   };
   for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
     if (strcmp(tbl[i].name, callee) == 0) {

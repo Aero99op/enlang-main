@@ -1059,6 +1059,8 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     emit(cg, "_gc_frame.count = _gcs_iter%d;\n", igc);
     emit_indent(cg);
     emit(cg, "enlng_gc_collect_native();\n");
+    emit_indent(cg);
+    emit(cg, "if (enlng_sig_pending_mask != 0) enlng_sig_dispatch_pending();\n");
     cg->indent_level--;
     emit_indent(cg);
     emit(cg, "}\n");
@@ -1124,6 +1126,8 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     emit(cg, "_gc_frame.count = _gcs_iter%d;\n", igc);
     emit_indent(cg);
     emit(cg, "enlng_gc_collect_native();\n");
+    emit_indent(cg);
+    emit(cg, "if (enlng_sig_pending_mask != 0) enlng_sig_dispatch_pending();\n");
     cg->indent_level--;
     emit_indent(cg);
     emit(cg, "}\n");
@@ -1191,6 +1195,8 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     emit(cg, "_gc_frame.count = _gcs_iter%d;\n", igc);
     emit_indent(cg);
     emit(cg, "enlng_gc_collect_native();\n");
+    emit_indent(cg);
+    emit(cg, "if (enlng_sig_pending_mask != 0) enlng_sig_dispatch_pending();\n");
     cg->indent_level--;
     emit_indent(cg);
     emit(cg, "}\n");
@@ -1230,6 +1236,8 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     emit(cg, "_gc_frame.count = _gcs_iter%d;\n", igc);
     emit_indent(cg);
     emit(cg, "enlng_gc_collect_native();\n");
+    emit_indent(cg);
+    emit(cg, "if (enlng_sig_pending_mask != 0) enlng_sig_dispatch_pending();\n");
     cg->indent_level--;
 
     emit_indent(cg);
@@ -1288,6 +1296,8 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     emit(cg, "_gc_frame.count = _gcs_iter%d;\n", igc);
     emit_indent(cg);
     emit(cg, "enlng_gc_collect_native();\n");
+    emit_indent(cg);
+    emit(cg, "if (enlng_sig_pending_mask != 0) enlng_sig_dispatch_pending();\n");
     cg->indent_level--;
 
     emit_indent(cg);
@@ -1327,6 +1337,8 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     emit(cg, "_gc_frame.count = _gcs_iter%d;\n", igc);
     emit_indent(cg);
     emit(cg, "enlng_gc_collect_native();\n");
+    emit_indent(cg);
+    emit(cg, "if (enlng_sig_pending_mask != 0) enlng_sig_dispatch_pending();\n");
     cg->indent_level--;
     emit_indent(cg);
     emit(cg, "}\n");
@@ -1369,7 +1381,7 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
         emit(cg, "_gc_frame.count = _gcs_outer%d; ",
              loop_outer_gc_ids[cg->loop_depth - 1]);
       } else {
-        emit(cg, "_gc_frame.count = _gcs_iter%d; enlng_gc_collect_native(); ",
+        emit(cg, "_gc_frame.count = _gcs_iter%d; enlng_gc_collect_native(); if (enlng_sig_pending_mask != 0) enlng_sig_dispatch_pending(); ",
              loop_iter_gc_ids[cg->loop_depth - 1]);
       }
     }
@@ -1999,6 +2011,9 @@ static const char *ffi_c_type(uint8_t t) {
   case ENLNG_FFI_I64:  return "int64_t";
   case ENLNG_FFI_I32:  return "int32_t";
   case ENLNG_FFI_F64:  return "double";
+  case ENLNG_FFI_F32:  return "float";
+  case ENLNG_FFI_U64:  return "uint64_t";
+  case ENLNG_FFI_BOOL: return "bool";
   case ENLNG_FFI_CSTR: return "const char *";
   case ENLNG_FFI_PTR:  return "void *";
   default:             return "void";
@@ -2021,6 +2036,19 @@ static void emit_ffi_function(CodeGen *cg, ASTNode *stmt) {
     }
   }
   emit(cg, ") {\n");
+  if (pc > 12) {
+    for (int p = 0; p < pc; p++)
+      emit(cg, "    (void)%s;\n", cn(stmt->as.func_def.params[p]));
+    emit(cg, "    char _fmsg[320];\n");
+    emit(cg, "    snprintf(_fmsg, sizeof(_fmsg), \"C library function '%%.120s' cannot take %d inputs (maximum is 12).\", ", pc);
+    emit_escaped_string(cg, stmt->as.func_def.ffi_sym ? stmt->as.func_def.ffi_sym : "");
+    emit(cg, ");\n");
+    emit(cg, "    enlng_throw(_fmsg);\n");
+    emit(cg, "    return enlng_make_null();\n");
+    emit(cg, "}\n\n");
+    return;
+  }
+
   emit(cg, "    static void *_ffi_fn = NULL;\n");
   emit(cg, "    if (!_ffi_fn) _ffi_fn = enlng_ffi_sym(");
   emit_escaped_string(cg, stmt->as.func_def.ffi_lib);
@@ -2053,6 +2081,16 @@ static void emit_ffi_function(CodeGen *cg, ASTNode *stmt) {
       emit(cg, "    }\n");
       emit(cg, "    int32_t _fa%d = (int32_t)%s.as.i;\n", p, pname);
       break;
+    case ENLNG_FFI_U64:
+      emit(cg, "    uint64_t _fa%d = 0;\n", p);
+      emit(cg, "    if (!enlng_val_to_u64(%s, &_fa%d)) {\n", pname, p);
+      emit(cg, "        char _fmsg[320];\n");
+      emit(cg, "        snprintf(_fmsg, sizeof(_fmsg), \"Input %d of C function '%%.120s' needs an unsigned whole number, but got %%s.\", ", p + 1);
+      emit_escaped_string(cg, stmt->as.func_def.ffi_sym ? stmt->as.func_def.ffi_sym : "");
+      emit(cg, ", enlng_kind(%s));\n", pname);
+      emit(cg, "        enlng_throw(_fmsg);\n");
+      emit(cg, "    }\n");
+      break;
     case ENLNG_FFI_F64:
       emit(cg, "    double _fa%d = 0.0;\n", p);
       emit(cg, "    if (%s.type == ENLNG_VAL_FLOAT) _fa%d = %s.as.f;\n", pname, p, pname);
@@ -2064,6 +2102,28 @@ static void emit_ffi_function(CodeGen *cg, ASTNode *stmt) {
       emit(cg, ", enlng_kind(%s));\n", pname);
       emit(cg, "        enlng_throw(_fmsg);\n");
       emit(cg, "    }\n");
+      break;
+    case ENLNG_FFI_F32:
+      emit(cg, "    float _fa%d = 0.0f;\n", p);
+      emit(cg, "    if (%s.type == ENLNG_VAL_FLOAT) _fa%d = (float)%s.as.f;\n", pname, p, pname);
+      emit(cg, "    else if (%s.type == ENLNG_VAL_INT) _fa%d = (float)%s.as.i;\n", pname, p, pname);
+      emit(cg, "    else {\n");
+      emit(cg, "        char _fmsg[320];\n");
+      emit(cg, "        snprintf(_fmsg, sizeof(_fmsg), \"Input %d of C function '%%.120s' needs a small float, but got %%s.\", ", p + 1);
+      emit_escaped_string(cg, stmt->as.func_def.ffi_sym ? stmt->as.func_def.ffi_sym : "");
+      emit(cg, ", enlng_kind(%s));\n", pname);
+      emit(cg, "        enlng_throw(_fmsg);\n");
+      emit(cg, "    }\n");
+      break;
+    case ENLNG_FFI_BOOL:
+      emit(cg, "    if (%s.type != ENLNG_VAL_BOOL) {\n", pname);
+      emit(cg, "        char _fmsg[320];\n");
+      emit(cg, "        snprintf(_fmsg, sizeof(_fmsg), \"Input %d of C function '%%.120s' needs a boolean, but got %%s.\", ", p + 1);
+      emit_escaped_string(cg, stmt->as.func_def.ffi_sym ? stmt->as.func_def.ffi_sym : "");
+      emit(cg, ", enlng_kind(%s));\n", pname);
+      emit(cg, "        enlng_throw(_fmsg);\n");
+      emit(cg, "    }\n");
+      emit(cg, "    bool _fa%d = %s.as.b;\n", p, pname);
       break;
     case ENLNG_FFI_CSTR:
       emit(cg, "    const char *_fa%d = NULL;\n", p);
@@ -2081,6 +2141,10 @@ static void emit_ffi_function(CodeGen *cg, ASTNode *stmt) {
       emit(cg, "    void *_fa%d = NULL;\n", p);
       emit(cg, "    if (%s.type == ENLNG_VAL_NULL) _fa%d = NULL;\n", pname, p);
       emit(cg, "    else if (%s.type == ENLNG_VAL_INT) _fa%d = (void *)(intptr_t)%s.as.i;\n", pname, p, pname);
+      emit(cg, "    else if (%s.type == ENLNG_VAL_BYTES && %s.as.bytes) {\n", pname, pname);
+      emit(cg, "        if (%s.as.bytes->frozen) enlng_throw(\"Cannot pass a frozen bytes buffer as a writable C pointer.\");\n", pname);
+      emit(cg, "        _fa%d = (void *)%s.as.bytes->data;\n", p, pname);
+      emit(cg, "    }\n");
       emit(cg, "    else {\n");
       emit(cg, "        char _fmsg[320];\n");
       emit(cg, "        snprintf(_fmsg, sizeof(_fmsg), \"Input %d of C function '%%.120s' needs a pointer, but got %%s.\", ", p + 1);
@@ -2112,42 +2176,93 @@ static void emit_ffi_function(CodeGen *cg, ASTNode *stmt) {
 
   switch (ret_type) {
   case ENLNG_FFI_VOID:
+    emit(cg, "    enlng_ffi_gil_held++;\n");
     emit(cg, "    _cfn(");
     for (int p = 0; p < pc; p++)
       emit(cg, "_fa%d%s", p, p < pc - 1 ? ", " : "");
     emit(cg, ");\n");
+    emit(cg, "    enlng_ffi_gil_held--;\n");
+    emit(cg, "    if (enlng_cb_failed) { enlng_cb_failed = 0; enlng_throw(enlng_cb_err); }\n");
     emit(cg, "    return enlng_make_null();\n");
     break;
   case ENLNG_FFI_I64:
-    emit(cg, "    return enlng_make_int((int64_t)_cfn(");
+    emit(cg, "    enlng_ffi_gil_held++;\n");
+    emit(cg, "    int64_t _fr = _cfn(");
     for (int p = 0; p < pc; p++)
       emit(cg, "_fa%d%s", p, p < pc - 1 ? ", " : "");
-    emit(cg, "));\n");
+    emit(cg, ");\n");
+    emit(cg, "    enlng_ffi_gil_held--;\n");
+    emit(cg, "    if (enlng_cb_failed) { enlng_cb_failed = 0; enlng_throw(enlng_cb_err); }\n");
+    emit(cg, "    return enlng_make_int(_fr);\n");
     break;
   case ENLNG_FFI_I32:
-    emit(cg, "    return enlng_make_int((int64_t)(int32_t)_cfn(");
+    emit(cg, "    enlng_ffi_gil_held++;\n");
+    emit(cg, "    int32_t _fr = _cfn(");
     for (int p = 0; p < pc; p++)
       emit(cg, "_fa%d%s", p, p < pc - 1 ? ", " : "");
-    emit(cg, "));\n");
+    emit(cg, ");\n");
+    emit(cg, "    enlng_ffi_gil_held--;\n");
+    emit(cg, "    if (enlng_cb_failed) { enlng_cb_failed = 0; enlng_throw(enlng_cb_err); }\n");
+    emit(cg, "    return enlng_make_int((int64_t)_fr);\n");
+    break;
+  case ENLNG_FFI_U64:
+    emit(cg, "    enlng_ffi_gil_held++;\n");
+    emit(cg, "    uint64_t _fr = _cfn(");
+    for (int p = 0; p < pc; p++)
+      emit(cg, "_fa%d%s", p, p < pc - 1 ? ", " : "");
+    emit(cg, ");\n");
+    emit(cg, "    enlng_ffi_gil_held--;\n");
+    emit(cg, "    if (enlng_cb_failed) { enlng_cb_failed = 0; enlng_throw(enlng_cb_err); }\n");
+    emit(cg, "    return enlng_make_u64(_fr);\n");
     break;
   case ENLNG_FFI_F64:
-    emit(cg, "    return enlng_make_float((double)_cfn(");
+    emit(cg, "    enlng_ffi_gil_held++;\n");
+    emit(cg, "    double _fr = _cfn(");
     for (int p = 0; p < pc; p++)
       emit(cg, "_fa%d%s", p, p < pc - 1 ? ", " : "");
-    emit(cg, "));\n");
+    emit(cg, ");\n");
+    emit(cg, "    enlng_ffi_gil_held--;\n");
+    emit(cg, "    if (enlng_cb_failed) { enlng_cb_failed = 0; enlng_throw(enlng_cb_err); }\n");
+    emit(cg, "    return enlng_make_float(_fr);\n");
+    break;
+  case ENLNG_FFI_F32:
+    emit(cg, "    enlng_ffi_gil_held++;\n");
+    emit(cg, "    float _fr = _cfn(");
+    for (int p = 0; p < pc; p++)
+      emit(cg, "_fa%d%s", p, p < pc - 1 ? ", " : "");
+    emit(cg, ");\n");
+    emit(cg, "    enlng_ffi_gil_held--;\n");
+    emit(cg, "    if (enlng_cb_failed) { enlng_cb_failed = 0; enlng_throw(enlng_cb_err); }\n");
+    emit(cg, "    return enlng_make_float((double)_fr);\n");
+    break;
+  case ENLNG_FFI_BOOL:
+    emit(cg, "    enlng_ffi_gil_held++;\n");
+    emit(cg, "    bool _fr = _cfn(");
+    for (int p = 0; p < pc; p++)
+      emit(cg, "_fa%d%s", p, p < pc - 1 ? ", " : "");
+    emit(cg, ");\n");
+    emit(cg, "    enlng_ffi_gil_held--;\n");
+    emit(cg, "    if (enlng_cb_failed) { enlng_cb_failed = 0; enlng_throw(enlng_cb_err); }\n");
+    emit(cg, "    return enlng_make_bool(_fr);\n");
     break;
   case ENLNG_FFI_CSTR:
+    emit(cg, "    enlng_ffi_gil_held++;\n");
     emit(cg, "    const char *_fr = _cfn(");
     for (int p = 0; p < pc; p++)
       emit(cg, "_fa%d%s", p, p < pc - 1 ? ", " : "");
     emit(cg, ");\n");
+    emit(cg, "    enlng_ffi_gil_held--;\n");
+    emit(cg, "    if (enlng_cb_failed) { enlng_cb_failed = 0; enlng_throw(enlng_cb_err); }\n");
     emit(cg, "    return _fr ? enlng_make_string(_fr) : enlng_make_null();\n");
     break;
   case ENLNG_FFI_PTR:
+    emit(cg, "    enlng_ffi_gil_held++;\n");
     emit(cg, "    void *_fr = _cfn(");
     for (int p = 0; p < pc; p++)
       emit(cg, "_fa%d%s", p, p < pc - 1 ? ", " : "");
     emit(cg, ");\n");
+    emit(cg, "    enlng_ffi_gil_held--;\n");
+    emit(cg, "    if (enlng_cb_failed) { enlng_cb_failed = 0; enlng_throw(enlng_cb_err); }\n");
     emit(cg, "    return _fr ? enlng_make_int((int64_t)(intptr_t)_fr) : enlng_make_null();\n");
     break;
   default:
@@ -3197,6 +3312,8 @@ static bool cg_try_emit_fast_for_range(CodeGen *cg, ASTNode *n, int ogc, int igc
   emit(cg, "_gc_frame.count = _gcs_iter%d;\n", igc);
   emit_indent(cg);
   emit(cg, "enlng_gc_collect_native();\n");
+  emit_indent(cg);
+  emit(cg, "if (enlng_sig_pending_mask != 0) enlng_sig_dispatch_pending();\n");
   cg->indent_level--;
   emit_indent(cg);
   emit(cg, "}\n");

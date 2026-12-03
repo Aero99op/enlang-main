@@ -1,0 +1,561 @@
+type enlng
+
+# Wave 1 Milestone 1 Verification Suite: FFI v2 - Full C ABI Bridge
+
+function get_temp_root:
+    remember t as env("TEMP")
+    when t is null or len(t) is 0:
+        t = env("TMPDIR")
+    when t is null or len(t) is 0:
+        t = "."
+    give t
+
+function find_enlng_bin:
+    remember eb as env("ENLNG_BIN")
+    when eb is not null and len(eb) > 0:
+        give eb
+    when os_name() is "windows":
+        when file_exists("enlng.exe"):
+            give "enlng.exe"
+        when file_exists("website/enlng.exe"):
+            give "website/enlng.exe"
+        give "enlng.exe"
+    when file_exists("./enlng"):
+        give "./enlng"
+    give "enlng"
+
+# Standard libc / libm FFI bindings (testing both Enlng-natural phrases and compact aliases)
+function c_qsort with base, num, width, compar from "libc" as "qsort":
+    check that base is a pointer
+    check that num is a pointer
+    check that width is ptr
+    check that compar is ptr
+    give nothing
+
+function c_strtoull with s, endptr, base from "libc" as "strtoull":
+    check that s is text
+    check that endptr is ptr
+    check that base is i32
+    give u64
+
+function c_abs with x from "libc" as "abs":
+    check that x is a small number
+    give a small number
+
+function c_sin with x from "libm" as "sin":
+    check that x is a decimal
+    give f64
+
+function c_sqrt with x from "libm" as "sqrt":
+    check that x is f64
+    give a number
+
+function c_pow with x, y from "libm" as "pow":
+    check that x is f64
+    check that y is f64
+    give f64
+
+test "kind predicates for small float, unsigned whole number, boolean, bytes, and pointer":
+    remember b as bytes_new(4)
+    check that (b is a bytes) is true
+    check that (b is a pointer) is true
+    check that (42 is a pointer) is true
+    check that (true is a boolean) is true
+    check that (false is a boolean) is true
+    check that (123 is a boolean) is false
+    check that (18446744073709551615 is an unsigned whole number) is true
+    check that (-1 is an unsigned whole number) is false
+    check that (3.5 is a small float) is true
+    check that ("hi" is a small float) is false
+
+function run_mem_ptr_checks:
+    remember buf as bytes_new(8)
+    remember bp as bytes_ptr(buf)
+    check that bp is not equal to 0
+
+    remember p as mem_alloc(32)
+    check that p is not equal to 0
+    defer mem_free(p)
+
+    ptr_write_i8(p, 0, -128)
+    ptr_write_u8(p, 1, 255)
+    ptr_write_i16(p, 2, -30000)
+    ptr_write_i32(p, 4, -123456789)
+    ptr_write_i64(p, 8, 9000000000001)
+    ptr_write_f32(p, 16, 1.5)
+    ptr_write_f64(p, 20, 3.25)
+    ptr_write_ptr(p, 28, bp)
+
+    check that ptr_read_i8(p, 0) is -128
+    check that ptr_read_u8(p, 1) is 255
+    check that ptr_read_i16(p, 2) is -30000
+    check that ptr_read_i32(p, 4) is -123456789
+    check that ptr_read_i64(p, 8) is 9000000000001
+    check that abs(ptr_read_f32(p, 16) - 1.5) is less than 0.0001
+    check that abs(ptr_read_f64(p, 20) - 3.25) is less than 0.000001
+    check that ptr_read_ptr(p, 28) is bp
+
+    # Also test ptr_read_* / ptr_write_* directly on a bytes buffer
+    ptr_write_i32(buf, 0, 777)
+    ptr_write_i32(buf, 4, -888)
+    check that ptr_read_i32(buf, 0) is 777
+    check that ptr_read_i32(buf, 4) is -888
+
+    # mem_write_bytes / mem_read_bytes roundtrip
+    remember src_b as bytes_from_text("ABCDEFGH")
+    mem_write_bytes(p, src_b)
+    remember got_b as mem_read_bytes(p, 8)
+    check that bytes_to_text(got_b) is "ABCDEFGH"
+
+    # mem_free(null) and mem_free(0) are safe no-ops
+    mem_free(null)
+    mem_free(0)
+
+    # Double-free guard
+    remember p2 as mem_alloc(16)
+    mem_free(p2)
+    remember df_err as false
+    try:
+        mem_free(p2)
+    on error as e:
+        df_err = true
+    check that df_err is true
+
+    # Invalid / unowned pointer guard for mem_free
+    remember inv_free_err as false
+    try:
+        mem_free(12345)
+    on error as e:
+        inv_free_err = true
+    check that inv_free_err is true
+
+    # Negative / oversized / null guards
+    remember neg_alloc_err as false
+    try:
+        remember badp as mem_alloc(-1)
+    on error as e:
+        neg_alloc_err = true
+    check that neg_alloc_err is true
+
+    remember neg_read_err as false
+    try:
+        remember badr as mem_read_bytes(p, -5)
+    on error as e:
+        neg_read_err = true
+    check that neg_read_err is true
+
+    remember null_read_err as false
+    try:
+        remember r0 as ptr_read_i32(null, 0)
+    on error as e:
+        null_read_err = true
+    check that null_read_err is true
+
+    remember null_write_err as false
+    try:
+        ptr_write_i32(0, 0, 1)
+    on error as e:
+        null_write_err = true
+    check that null_write_err is true
+
+    remember oob_err as false
+    try:
+        remember r_oob as ptr_read_i32(buf, 6)
+    on error as e:
+        oob_err = true
+    check that oob_err is true
+
+    # Frozen bytes guards (ptr_write_* and FFI pointer)
+    freeze fbuf as bytes_from_text("12345678")
+    remember frozen_pw_err as false
+    try:
+        ptr_write_i8(fbuf, 0, 65)
+    on error as e:
+        frozen_pw_err = true
+    check that frozen_pw_err is true
+
+    remember frozen_mw_err as false
+    try:
+        mem_write_bytes(fbuf, bytes_from_text("XY"))
+    on error as e:
+        frozen_mw_err = true
+    check that frozen_mw_err is true
+
+    remember frozen_ffi_err as false
+    try:
+        c_qsort(fbuf, 2, 4, 0)
+    on error as e:
+        frozen_ffi_err = contains(e, "Cannot pass a frozen bytes buffer as a writable C pointer.")
+    check that frozen_ffi_err is true
+
+test "bytes_ptr, mem_alloc, mem_write_bytes, mem_read_bytes, ptr_read_*, ptr_write_*, mem_free":
+    run_mem_ptr_checks()
+
+test "struct_pack and struct_unpack (<, >, !, =, repeat counts, codes)":
+    remember le as struct_pack("<b B h H i I q Q f d ? 2x", [-12, 250, -300, 65000, -100000, 3000000000, -9000000000000, 18446744073709551615, 2.5, 6.25, true])
+    check that bytes_len(le) is 45
+    remember ule as struct_unpack("<b B h H i I q Q f d ? 2x", le)
+    check that len(ule) is 11
+    check that ule[0] is -12
+    check that ule[1] is 250
+    check that ule[2] is -300
+    check that ule[3] is 65000
+    check that ule[4] is -100000
+    check that ule[5] is 3000000000
+    check that ule[6] is -9000000000000
+    check that ule[7] is 18446744073709551615
+    check that abs(ule[8] - 2.5) is less than 0.0001
+    check that abs(ule[9] - 6.25) is less than 0.000001
+    check that ule[10] is true
+
+    remember be as struct_pack(">2H I ?", [4660, 22136, 3735928559, false])
+    check that bytes_to_hex(be) is "12345678deadbeef00"
+    remember ube as struct_unpack("!2H I ?", be)
+    check that ube is [4660, 22136, 3735928559, false]
+
+    remember nat as struct_pack("=i ?", [-42, true])
+    check that struct_unpack("=i ?", nat) is [-42, true]
+
+    # Bounds and range checks
+    remember bad_cnt as false
+    try:
+        remember p_bad as struct_pack("<2i", [1])
+    on error as e:
+        bad_cnt = true
+    check that bad_cnt is true
+
+    remember bad_range as false
+    try:
+        remember p_rng as struct_pack("<B", [256])
+    on error as e:
+        bad_range = true
+    check that bad_range is true
+
+    remember bad_len as false
+    try:
+        remember u_bad as struct_unpack("<i", bytes_new(3))
+    on error as e:
+        bad_len = true
+    check that bad_len is true
+
+test "u64, libm, and libc qsort with Enlng callbacks (ascending, descending, GC, free)":
+    check that abs(c_sin(0.0)) is less than 0.000001
+    check that abs(c_sqrt(9.0) - 3.0) is less than 0.000001
+    check that abs(c_pow(2.0, 5.0) - 32.0) is less than 0.000001
+    check that c_abs(-99) is 99
+
+    remember big_u as c_strtoull("18446744073709551615", null, 10)
+    check that big_u is 18446744073709551615
+
+    # Real libc qsort ascending & descending on int32 bytes buffer
+    remember arr as struct_pack("<6i", [42, -7, 100, 0, -99, 13])
+
+    function cmp_asc with a, b:
+        remember va as ptr_read_i32(a, 0)
+        remember vb as ptr_read_i32(b, 0)
+        when va is less than vb:
+            give -1
+        when va is greater than vb:
+            give 1
+        give 0
+
+    remember dir as -1
+    function cmp_desc with a, b:
+        remember va as ptr_read_i32(a, 0)
+        remember vb as ptr_read_i32(b, 0)
+        when va is less than vb:
+            give -1 * dir
+        when va is greater than vb:
+            give 1 * dir
+        give 0
+
+    remember cb_asc as ffi_callback(cmp_asc, "pointer, pointer -> small number")
+    remember cb_desc as ffi_callback(cmp_desc, "ptr, ptr -> i32")
+
+    # Trigger allocations between callback creation and invocation to test GC root marking
+    remember junk as []
+    for k from 1 to 500:
+        append(junk, "str-" + to_text(k))
+
+    c_qsort(arr, 6, 4, cb_asc)
+    check that struct_unpack("<6i", arr) is [-99, -7, 0, 13, 42, 100]
+
+    c_qsort(arr, 6, 4, cb_desc)
+    check that struct_unpack("<6i", arr) is [100, 42, 13, 0, -7, -99]
+
+    ffi_callback_free(cb_asc)
+    ffi_callback_free(cb_desc)
+
+    # Double-free callback guard
+    remember cb_df_err as false
+    try:
+        ffi_callback_free(cb_asc)
+    on error as e:
+        cb_df_err = true
+    check that cb_df_err is true
+
+    # Callback exception propagation (must be caught cleanly by try/on error)
+    run_cb_boom_check(arr)
+
+function run_cb_boom_check with arr:
+    function cmp_boom with a, b:
+        fail "callback_boom_marker"
+        give 0
+
+    remember cb_boom as ffi_callback(cmp_boom, "(const void*, const void*) -> int")
+    defer ffi_callback_free(cb_boom)
+    remember boom_caught as false
+    try:
+        c_qsort(arr, 6, 4, cb_boom)
+    on error as e:
+        boom_caught = contains(e, "callback_boom_marker")
+    check that boom_caught is true
+
+function run_custom_dll_test:
+    remember sep as "\\" if os_name() is "windows" otherwise "/"
+    remember tmp as get_temp_root()
+    remember uid as uuid()
+    remember c_path as tmp + sep + "ffi_v2_hlp_" + uid + ".c"
+    remember child_path as tmp + sep + "ffi_v2_child_" + uid + ".enlng"
+    remember dll_sfx as ".dll" if os_name() is "windows" otherwise (".dylib" if os_name() is "mac" otherwise ".so")
+    remember dll_path as tmp + sep + "ffi_v2_hlp_" + uid + dll_sfx
+
+    function cleanup_dll_test:
+        when file_exists(c_path):
+            try:
+                delete_file(c_path)
+            on error as e:
+                remember ignored1 as e
+        when file_exists(child_path):
+            try:
+                delete_file(child_path)
+            on error as e:
+                remember ignored2 as e
+        when file_exists(dll_path):
+            try:
+                delete_file(dll_path)
+            on error as e:
+                remember ignored3 as e
+
+    defer cleanup_dll_test()
+
+    remember c_lines as [
+        "#include <stdint.h>",
+        "#include <stdbool.h>",
+        "#include <stddef.h>",
+        "#ifdef _WIN32",
+        "#define EXPORT __declspec(dllexport)",
+        "#else",
+        "#define EXPORT __attribute__((visibility(\"default\")))",
+        "#endif",
+        "EXPORT bool xor_bool(bool a, bool b) { return a != b; }",
+        "EXPORT float add_f32(float a, float b) { return a + b; }",
+        "EXPORT uint64_t add_u64(uint64_t a, uint64_t b) { return a + b; }",
+        "EXPORT void fill_i32_ptr(int32_t *p, int32_t v) { if (p) *p = v; }",
+        "EXPORT double mix8(int64_t a, double b, float c, int32_t d, bool e, uint64_t f, int64_t g, double h) {",
+        "    return (double)a + b + (double)c + (double)d + (e ? 10.0 : 0.0) + (double)(f & 0xffULL) + (double)g + h;",
+        "}",
+        "EXPORT int64_t sum12_i64(int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t a7, int64_t a8, int64_t a9, int64_t a10, int64_t a11, int64_t a12) {",
+        "    return a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+a11+a12;",
+        "}",
+        "EXPORT double mix12(int64_t a1, double a2, int32_t a3, float a4, bool a5, uint64_t a6, int64_t a7, double a8, int32_t a9, float a10, int64_t a11, double a12) {",
+        "    return (double)a1 + a2 + (double)a3 + (double)a4 + (a5 ? 100.0 : 0.0) + (double)(a6 & 0xffULL) + (double)a7 + a8 + (double)a9 + (double)a10 + (double)a11 + a12;",
+        "}",
+        "EXPORT int64_t sum13(int64_t a1,int64_t a2,int64_t a3,int64_t a4,int64_t a5,int64_t a6,int64_t a7,int64_t a8,int64_t a9,int64_t a10,int64_t a11,int64_t a12,int64_t a13) {",
+        "    return a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+a11+a12+a13;",
+        "}",
+        "EXPORT int64_t call_i64_6(int64_t (*cb)(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t)) { return cb(1,2,3,4,5,6); }",
+        "EXPORT void call_void_2(void (*cb)(int32_t, int32_t)) { cb(10, 20); }",
+        "EXPORT double call_f64_2(double (*cb)(double, double)) { return cb(1.5, 2.25); }",
+        "EXPORT float call_f32_1(float (*cb)(float)) { return cb(4.5f); }",
+        "EXPORT void *call_ptr_2(void *(*cb)(void *, void *), void *a, void *b) { return cb(a, b); }"
+    ]
+    write_file(c_path, join(c_lines, "\n") + "\n")
+
+    remember dll_lit as replace(dll_path, "\\", "\\\\")
+    remember enlng_lines as [
+        "type enlng",
+        "function xor_bool with a, b from \"" + dll_lit + "\":",
+        "    check that a is boolean",
+        "    check that b is bool",
+        "    give bool",
+        "function add_f32 with a, b from \"" + dll_lit + "\":",
+        "    check that a is small float",
+        "    check that b is f32",
+        "    give f32",
+        "function add_u64 with a, b from \"" + dll_lit + "\":",
+        "    check that a is u64",
+        "    check that b is unsigned whole number",
+        "    give u64",
+        "function fill_i32_ptr with p, v from \"" + dll_lit + "\":",
+        "    check that p is ptr",
+        "    check that v is i32",
+        "    give void",
+        "function mix8 with a, b, c, d, e, f, g, h from \"" + dll_lit + "\":",
+        "    check that a is i64",
+        "    check that b is f64",
+        "    check that c is f32",
+        "    check that d is i32",
+        "    check that e is bool",
+        "    check that f is u64",
+        "    check that g is i64",
+        "    check that h is f64",
+        "    give f64",
+        "function sum12_i64 with a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12 from \"" + dll_lit + "\":",
+        "    check that a1 is i64",
+        "    check that a2 is i64",
+        "    check that a3 is i64",
+        "    check that a4 is i64",
+        "    check that a5 is i64",
+        "    check that a6 is i64",
+        "    check that a7 is i64",
+        "    check that a8 is i64",
+        "    check that a9 is i64",
+        "    check that a10 is i64",
+        "    check that a11 is i64",
+        "    check that a12 is i64",
+        "    give i64",
+        "function mix12 with a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12 from \"" + dll_lit + "\":",
+        "    check that a1 is i64",
+        "    check that a2 is f64",
+        "    check that a3 is i32",
+        "    check that a4 is f32",
+        "    check that a5 is bool",
+        "    check that a6 is u64",
+        "    check that a7 is i64",
+        "    check that a8 is f64",
+        "    check that a9 is i32",
+        "    check that a10 is f32",
+        "    check that a11 is i64",
+        "    check that a12 is f64",
+        "    give f64",
+        "function sum13 with a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13 from \"" + dll_lit + "\":",
+        "    check that a1 is i64",
+        "    check that a2 is i64",
+        "    check that a3 is i64",
+        "    check that a4 is i64",
+        "    check that a5 is i64",
+        "    check that a6 is i64",
+        "    check that a7 is i64",
+        "    check that a8 is i64",
+        "    check that a9 is i64",
+        "    check that a10 is i64",
+        "    check that a11 is i64",
+        "    check that a12 is i64",
+        "    check that a13 is i64",
+        "    give i64",
+        "function call_i64_6 with cb from \"" + dll_lit + "\":",
+        "    check that cb is ptr",
+        "    give i64",
+        "function call_void_2 with cb from \"" + dll_lit + "\":",
+        "    check that cb is ptr",
+        "    give void",
+        "function call_f64_2 with cb from \"" + dll_lit + "\":",
+        "    check that cb is ptr",
+        "    give f64",
+        "function call_f32_1 with cb from \"" + dll_lit + "\":",
+        "    check that cb is ptr",
+        "    give f32",
+        "function call_ptr_2 with cb, a, b from \"" + dll_lit + "\":",
+        "    check that cb is ptr",
+        "    check that a is ptr",
+        "    check that b is ptr",
+        "    give ptr",
+        "check that xor_bool(true, false) is true",
+        "check that xor_bool(true, true) is false",
+        "check that abs(add_f32(1.25, 2.5) - 3.75) < 0.0001",
+        "check that add_u64(18446744073709551610, 5) is 18446744073709551615",
+        "remember neg_u64_ok as false",
+        "try:",
+        "    remember badu as add_u64(-1, 1)",
+        "on error as ue:",
+        "    neg_u64_ok = true",
+        "check that neg_u64_ok is true",
+        "remember bbuf as bytes_new(4)",
+        "fill_i32_ptr(bbuf, 123456)",
+        "check that ptr_read_i32(bbuf, 0) is 123456",
+        "remember m8 as mix8(10, 2.5, 1.5, -4, true, 18446744073709551615, 7, 0.25)",
+        "check that abs(m8 - 282.25) < 0.001",
+        "check that sum12_i64(1,2,3,4,5,6,7,8,9,10,11,12) is 78",
+        "remember m12 as mix12(1, 2.5, -3, 1.5, true, 18446744073709551615, 4, 0.5, 5, 2.0, 6, 1.0)",
+        "check that abs(m12 - 375.5) < 0.001",
+        "remember over12_err as false",
+        "try:",
+        "    remember s13 as sum13(1,2,3,4,5,6,7,8,9,10,11,12,13)",
+        "on error as e13:",
+        "    over12_err = contains(e13, \"maximum is 12\")",
+        "check that over12_err is true",
+        "function fn_i64_6 with x1, x2, x3, x4, x5, x6:",
+        "    give x1 + x2 + x3 + x4 + x5 + x6",
+        "remember cb6 as ffi_callback(fn_i64_6, \"i64, i64, i64, i64, i64, i64 -> i64\")",
+        "defer ffi_callback_free(cb6)",
+        "check that call_i64_6(cb6) is 21",
+        "remember void_seen as 0",
+        "function fn_v2 with x, y:",
+        "    global void_seen",
+        "    void_seen = x + y",
+        "remember cbv2 as ffi_callback(fn_v2, \"i32, i32 -> void\")",
+        "defer ffi_callback_free(cbv2)",
+        "call_void_2(cbv2)",
+        "check that void_seen is 30",
+        "function fn_d2 with x, y:",
+        "    give x * y",
+        "remember cbd2 as ffi_callback(fn_d2, \"f64, f64 -> f64\")",
+        "defer ffi_callback_free(cbd2)",
+        "check that abs(call_f64_2(cbd2) - 3.375) < 0.00001",
+        "function fn_f1 with x:",
+        "    give x * 2.0",
+        "remember cbf1 as ffi_callback(fn_f1, \"f32 -> f32\")",
+        "defer ffi_callback_free(cbf1)",
+        "check that abs(call_f32_1(cbf1) - 9.0) < 0.0001",
+        "function fn_p2 with a, b:",
+        "    give b",
+        "remember cbp2 as ffi_callback(fn_p2, \"ptr, ptr -> ptr\")",
+        "defer ffi_callback_free(cbp2)",
+        "check that call_ptr_2(cbp2, 111, 222) is 222",
+        "show \"CHILD_FFI_V2_OK\""
+    ]
+    write_file(child_path, join(enlng_lines, "\n") + "\n")
+
+    remember enlng_bin as find_enlng_bin()
+    remember compilers as ["gcc", "cc", "clang"]
+    remember ran_ok as false
+    remember saw_static_skip as false
+    remember all_diags as []
+
+    for each compiler in compilers:
+        remember compile_argv as [compiler, "-O2", "-shared", c_path, "-o", dll_path]
+        when os_name() is "mac":
+            compile_argv = [compiler, "-O2", "-dynamiclib", "-fPIC", c_path, "-o", dll_path]
+        when os_name() is not "windows" and os_name() is not "mac":
+            compile_argv = [compiler, "-O2", "-shared", "-fPIC", c_path, "-o", dll_path]
+
+        remember cres as null
+        try:
+            cres = exec_process(compile_argv, "")
+        on error as ce:
+            append(all_diags, compiler + " exec error: " + ce)
+            cres = null
+
+        when cres is not null and cres["code"] is 0:
+            remember r_vm as exec_process([enlng_bin, "run", child_path], "")
+            when r_vm["code"] is 0 and contains(r_vm["stdout"], "CHILD_FFI_V2_OK"):
+                # Also verify --native when gcc is available for native compilation
+                remember r_nat as exec_process([enlng_bin, "run", "--native", child_path], "")
+                when r_nat["code"] is 0:
+                    check that contains(r_nat["stdout"], "CHILD_FFI_V2_OK") is true
+                ran_ok = true
+                stop
+            append(all_diags, compiler + " run code=" + to_text(r_vm["code"]) + " out=" + r_vm["stdout"] + " err=" + r_vm["stderr"])
+            when contains(r_vm["stderr"], "Could not open C library") and os_name() is "linux":
+                # Only skip gracefully if static Linux binary cannot dlopen custom .so
+                saw_static_skip = true
+        otherwise:
+            when cres is not null:
+                append(all_diags, compiler + " cc code=" + to_text(cres["code"]) + " err=" + cres["stderr"])
+
+    when not ran_ok and not saw_static_skip:
+        fail "Failed to compile/run custom C helper DLL/SO: " + join(all_diags, " | ")
+
+test "custom C helper DLL/SO: >6 args (8-arg & 12-arg), f32/u64/bool, callbacks, and >12-arg error":
+    run_custom_dll_test()

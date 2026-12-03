@@ -1,0 +1,364 @@
+type enlng
+
+# Milestone 2 Verification Suite: Modern Pure-C99 Cryptography Builtins
+
+test "sha512 FIPS 180-4 test vectors (text and bytes)":
+    remember empty_exp as "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+    check that len(empty_exp) is 128
+    check that sha512("") is empty_exp
+    check that sha512(bytes_new(0)) is empty_exp
+
+    remember abc_exp as "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    check that sha512("abc") is abc_exp
+    check that sha512(bytes_from_text("abc")) is abc_exp
+
+    remember s112 as "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    check that sha512(s112) is "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
+
+    remember type_err as false
+    try:
+        remember bad as sha512(123)
+    on error as err:
+        type_err = true
+    check that type_err is true
+
+test "blake2b RFC 7693 unkeyed, keyed, variable out_len, and bounds":
+    check that blake2b("", 64, null) is "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
+    check that blake2b(bytes_new(0), 64, bytes_new(0)) is "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
+
+    remember abc_exp as "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+    check that blake2b("abc", 64, null) is abc_exp
+    check that blake2b(bytes_from_text("abc"), 64, "") is abc_exp
+
+    check that blake2b(bytes_from_hex("00010203"), 64, null) is "77ddf4b14425eb3d053c1e84e3469d92c4cd910ed20f92035e0c99d8a7a86cecaf69f9663c20a7aa230bc82f60d22fb4a00b09d3eb8fc65ef547fe63c8d3ddce"
+
+    # Official blake2b-kat.txt keyed vector: in=00, key=00..3f
+    remember kat_key_hex as ""
+    remember i as 0
+    remember hex_digits as "0123456789abcdef"
+    repeat 64 times:
+        remember hi as floor(i / 16)
+        remember lo as i - hi * 16
+        kat_key_hex = kat_key_hex + slc(hex_digits, hi, hi + 1) + slc(hex_digits, lo, lo + 1)
+        i = i + 1
+    remember kat_key as bytes_from_hex(kat_key_hex)
+    check that blake2b(bytes_from_hex("00"), 64, kat_key) is "961f6dd1e4dd30f63901690c512e78e4b45e4742ed197c3c5e45c549fd25f2e4187b0bc9fe30492b16b0d0bc4ef9b0f34c7003fac09a5ef1532e69430234cebd"
+
+    # Short output lengths
+    remember d1 as blake2b("abc", 1, null)
+    check that len(d1) is 2
+    remember d32 as blake2b("abc", 32, "secret")
+    check that len(d32) is 64
+    check that d32 is not equal to blake2b("abc", 32, null)
+
+    # Bounds checks
+    remember out0_err as false
+    try:
+        remember b1 as blake2b("abc", 0, null)
+    on error as err:
+        out0_err = true
+    check that out0_err is true
+
+    remember out65_err as false
+    try:
+        remember b2 as blake2b("abc", 65, null)
+    on error as err:
+        out65_err = true
+    check that out65_err is true
+
+    remember key65_err as false
+    try:
+        remember b3 as blake2b("abc", 32, bytes_new(65))
+    on error as err:
+        key65_err = true
+    check that key65_err is true
+
+test "aes256_gcm NIST SP 800-38D Test Case 14, 15, 16, arbitrary IV, and tamper rejection":
+    # Test Case 14
+    remember k14 as bytes_new(32)
+    remember iv14 as bytes_new(12)
+    remember pt14 as bytes_new(16)
+    remember c14 as aes256_gcm_encrypt(k14, iv14, pt14, "")
+    check that type_of(c14) is "bytes"
+    check that bytes_to_hex(c14) is "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919"
+    check that aes256_gcm_decrypt(k14, iv14, c14, bytes_new(0)) is pt14
+
+    # Test Case 15
+    remember k15 as bytes_from_hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    remember iv15 as bytes_from_hex("cafebabefacedbaddecaf888")
+    remember pt15 as bytes_from_hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255")
+    remember c15 as aes256_gcm_encrypt(k15, iv15, pt15, bytes_new(0))
+    check that bytes_to_hex(c15) is "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015adb094dac5d93471bdec1a502270e3cc6c"
+    check that aes256_gcm_decrypt(k15, iv15, c15, "") is pt15
+
+    # Test Case 16
+    remember aad16 as bytes_from_hex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+    remember pt16 as bytes_from_hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+    remember c16 as aes256_gcm_encrypt(k15, iv15, pt16, aad16)
+    check that bytes_to_hex(c16) is "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b"
+    check that aes256_gcm_decrypt(k15, iv15, c16, aad16) is pt16
+
+    # Arbitrary IV lengths (8-byte and 58-byte IV GHASH fallback)
+    remember iv8 as bytes_from_hex("cafebabefacedbad")
+    remember c8 as aes256_gcm_encrypt(k15, iv8, pt16, aad16)
+    check that bytes_to_hex(c8) is "c3762df1ca787d32ae47c13bf19844cbaf1ae14d0b976afac52ff7d79bba9de0feb582d33934a4f0954cc2363bc73f7862ac430e64abe499f47c9b1f3a337dbf46a792c45e454913fe2ea8f2"
+    check that aes256_gcm_decrypt(k15, iv8, c8, aad16) is pt16
+
+    remember iv60 as bytes_from_hex("9313225df88406e555909c5aff5269aa6a7a9538534f7da1e4c303d2a318a728c3c0c95156809539fcf0e2429a6b525416aedbf5a0de6a57a637b39a")
+    remember c60 as aes256_gcm_encrypt(k15, iv60, pt16, aad16)
+    check that bytes_to_hex(c60) is "c53dcba13ed19ef5ada248720bb27cf3a33348e8cea5fd09377ab443faec67424720aef4b85b49e7f38696becc43e770be7e1df9bcb41ceda9cb1aeb56cb579f75e23dda7e28e04930c0729b"
+    check that aes256_gcm_decrypt(k15, iv60, c60, aad16) is pt16
+
+    # Text input parity and empty plaintext
+    remember c_empty as aes256_gcm_encrypt(k15, iv15, "", "header-aad")
+    check that bytes_len(c_empty) is 16
+    check that bytes_len(aes256_gcm_decrypt(k15, iv15, c_empty, "header-aad")) is 0
+
+    # Tamper & error checks
+    remember bad_ct as bytes_slice(c16, 0, bytes_len(c16))
+    bytes_set(bad_ct, 0, bit_xor(bytes_get(bad_ct, 0), 1))
+    remember tamper_ct_err as false
+    try:
+        remember d1 as aes256_gcm_decrypt(k15, iv15, bad_ct, aad16)
+    on error as err:
+        tamper_ct_err = true
+    check that tamper_ct_err is true
+
+    remember bad_tag as bytes_slice(c16, 0, bytes_len(c16))
+    remember last_i as bytes_len(bad_tag) - 1
+    bytes_set(bad_tag, last_i, bit_xor(bytes_get(bad_tag, last_i), 1))
+    remember tamper_tag_err as false
+    try:
+        remember d2 as aes256_gcm_decrypt(k15, iv15, bad_tag, aad16)
+    on error as err:
+        tamper_tag_err = true
+    check that tamper_tag_err is true
+
+    remember bad_aad_err as false
+    try:
+        remember d3 as aes256_gcm_decrypt(k15, iv15, c16, "wrong-aad")
+    on error as err:
+        bad_aad_err = true
+    check that bad_aad_err is true
+
+    remember short_err as false
+    try:
+        remember d4 as aes256_gcm_decrypt(k15, iv15, bytes_new(15), aad16)
+    on error as err:
+        short_err = true
+    check that short_err is true
+
+    remember empty_iv_err as false
+    try:
+        remember d5 as aes256_gcm_encrypt(k15, "", "hi", "")
+    on error as err:
+        empty_iv_err = true
+    check that empty_iv_err is true
+
+test "chacha20_poly1305 RFC 8439 section 2.8.2 and tamper rejection":
+    remember key as bytes_from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    remember nonce as bytes_from_hex("070000004041424344454647")
+    remember aad as bytes_from_hex("50515253c0c1c2c3c4c5c6c7")
+    remember pt as "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+
+    remember sealed as chacha20_poly1305_encrypt(key, nonce, pt, aad)
+    check that bytes_to_hex(sealed) is "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"
+    remember opened as chacha20_poly1305_decrypt(key, nonce, sealed, aad)
+    check that bytes_to_text(opened) is pt
+
+    # Tamper & length validation
+    remember bad_sealed as bytes_slice(sealed, 0, bytes_len(sealed))
+    bytes_set(bad_sealed, 5, bit_xor(bytes_get(bad_sealed, 5), 2))
+    remember tamper_err as false
+    try:
+        remember bad_open as chacha20_poly1305_decrypt(key, nonce, bad_sealed, aad)
+    on error as err:
+        tamper_err = true
+    check that tamper_err is true
+
+    remember bad_aad_err as false
+    try:
+        remember bad_open2 as chacha20_poly1305_decrypt(key, nonce, sealed, bytes_new(0))
+    on error as err:
+        bad_aad_err = true
+    check that bad_aad_err is true
+
+    remember bad_nonce_err as false
+    try:
+        remember bad_enc as chacha20_poly1305_encrypt(key, bytes_new(11), pt, aad)
+    on error as err:
+        bad_nonce_err = true
+    check that bad_nonce_err is true
+
+test "x25519 RFC 7748 section 6.1 and random keypair agreement":
+    remember a_priv as bytes_from_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    remember a_pub as bytes_from_hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+    remember b_priv as bytes_from_hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    remember b_pub as bytes_from_hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+    remember expected_ss as bytes_from_hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+
+    remember basepoint as bytes_new(32)
+    bytes_set(basepoint, 0, 9)
+    check that x25519_shared(a_priv, basepoint) is a_pub
+    check that x25519_shared(b_priv, basepoint) is b_pub
+    check that x25519_shared(a_priv, b_pub) is expected_ss
+    check that x25519_shared(b_priv, a_pub) is expected_ss
+
+    # RFC 7748 low-order point produces raw 32-byte all-zero output
+    check that x25519_shared(a_priv, bytes_new(32)) is bytes_new(32)
+
+    # Random keypair round-trip
+    remember kp1 as x25519_keypair()
+    remember kp2 as x25519_keypair()
+    check that has_key(kp1, "private") is true
+    check that has_key(kp1, "public") is true
+    check that bytes_len(kp1["private"]) is 32
+    check that bytes_len(kp1["public"]) is 32
+    remember ss1 as x25519_shared(kp1["private"], kp2["public"])
+    remember ss2 as x25519_shared(kp2["private"], kp1["public"])
+    check that bytes_len(ss1) is 32
+    check that ss1 is ss2
+
+    remember bad_len_err as false
+    try:
+        remember bad_ss as x25519_shared(bytes_new(31), kp2["public"])
+    on error as err:
+        bad_len_err = true
+    check that bad_len_err is true
+
+test "ed25519 RFC 8032 TEST 1/2/3, 64-byte keys, random keypair, and strict rejection":
+    # RFC 8032 TEST 1
+    remember sk1 as bytes_from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    remember pk1 as bytes_from_hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    remember sig1_exp as bytes_from_hex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    remember sig1 as ed25519_sign(sk1, "")
+    check that sig1 is sig1_exp
+    check that ed25519_verify(pk1, "", sig1) is true
+    check that ed25519_verify(pk1, bytes_new(0), sig1) is true
+    # 64-byte seed || pub private key
+    check that ed25519_sign(bytes_concat(sk1, pk1), "") is sig1_exp
+
+    # RFC 8032 TEST 2
+    remember sk2 as bytes_from_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    remember pk2 as bytes_from_hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+    remember msg2 as bytes_from_hex("72")
+    remember sig2_exp as bytes_from_hex("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")
+    check that ed25519_sign(sk2, msg2) is sig2_exp
+    check that ed25519_verify(pk2, "r", sig2_exp) is true
+
+    # RFC 8032 TEST 3
+    remember sk3 as bytes_from_hex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+    remember pk3 as bytes_from_hex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")
+    remember msg3 as bytes_from_hex("af82")
+    remember sig3_exp as bytes_from_hex("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")
+    check that ed25519_sign(sk3, msg3) is sig3_exp
+    check that ed25519_verify(pk3, msg3, sig3_exp) is true
+
+    # Random keypair sign & verify
+    remember ekp as ed25519_keypair()
+    check that bytes_len(ekp["private"]) is 32
+    check that bytes_len(ekp["public"]) is 32
+    remember esig as ed25519_sign(ekp["private"], "enlang-ed25519-payload")
+    check that bytes_len(esig) is 64
+    check that ed25519_verify(ekp["public"], "enlang-ed25519-payload", esig) is true
+
+    # Tamper and RFC 8032 malleability / canonical checks (must return false cleanly)
+    check that ed25519_verify(pk2, "s", sig2_exp) is false
+    check that ed25519_verify(pk1, "r", sig2_exp) is false
+    check that ed25519_verify(bytes_new(31), "r", sig2_exp) is false
+    check that ed25519_verify(pk2, "r", bytes_new(63)) is false
+
+    # High-S >= L rejection: S = L
+    remember l_hex as "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+    remember r_part as bytes_slice(sig2_exp, 0, 32)
+    remember high_s_sig as bytes_concat(r_part, bytes_from_hex(l_hex))
+    check that ed25519_verify(pk2, msg2, high_s_sig) is false
+
+    # Non-canonical y = p (2^255 - 19) public key rejection
+    remember noncanon_pk as bytes_from_hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+    check that ed25519_verify(noncanon_pk, "", sig1_exp) is false
+
+    # Non-canonical x = 0 with sign bit 1
+    remember neg_zero_pk as bytes_from_hex("0100000000000000000000000000000000000000000000000000000000000080")
+    check that ed25519_verify(neg_zero_pk, "", sig1_exp) is false
+
+    # Invalid argument type throws
+    remember bad_arg_err as false
+    try:
+        remember bv as ed25519_verify(123, "", sig1_exp)
+    on error as err:
+        bad_arg_err = true
+    check that bad_arg_err is true
+
+test "argon2id RFC 9106 v0x13 vector and parameter bounds":
+    remember out64m as argon2id("password", "somesalt", 2, 65536, 1, 32)
+    check that type_of(out64m) is "bytes"
+    check that bytes_len(out64m) is 32
+    check that bytes_to_hex(out64m) is "09316115d5cf24ed5a15a31a3ba326e5cf32edc24702987c02b6566f61913cf7"
+    check that argon2id(bytes_from_text("password"), bytes_from_text("somesalt"), 2, 65536, 1, 32) is out64m
+
+    # Multi-lane & variable hash length determinism
+    remember h1 as argon2id("hunter2", "salt1234", 3, 32, 4, 64)
+    remember h2 as argon2id("hunter2", "salt1234", 3, 32, 4, 64)
+    check that bytes_len(h1) is 64
+    check that h1 is h2
+    check that h1 is not equal to argon2id("hunter3", "salt1234", 3, 32, 4, 64)
+
+    # Bounds guards: 1<=t<=100, 8*p<=m<=262144, 1<=p<=16, 4<=h<=1024
+    remember t0_err as false
+    try:
+        remember a1 as argon2id("pw", "salt", 0, 32, 1, 32)
+    on error as err:
+        t0_err = true
+    check that t0_err is true
+
+    remember t101_err as false
+    try:
+        remember a2 as argon2id("pw", "salt", 101, 32, 1, 32)
+    on error as err:
+        t101_err = true
+    check that t101_err is true
+
+    remember p0_err as false
+    try:
+        remember a3 as argon2id("pw", "salt", 1, 32, 0, 32)
+    on error as err:
+        p0_err = true
+    check that p0_err is true
+
+    remember p17_err as false
+    try:
+        remember a4 as argon2id("pw", "salt", 1, 256, 17, 32)
+    on error as err:
+        p17_err = true
+    check that p17_err is true
+
+    remember m_small_err as false
+    try:
+        remember a5 as argon2id("pw", "salt", 1, 31, 4, 32)
+    on error as err:
+        m_small_err = true
+    check that m_small_err is true
+
+    remember m_big_err as false
+    try:
+        remember a6 as argon2id("pw", "salt", 1, 262145, 1, 32)
+    on error as err:
+        m_big_err = true
+    check that m_big_err is true
+
+    remember h_small_err as false
+    try:
+        remember a7 as argon2id("pw", "salt", 1, 32, 1, 3)
+    on error as err:
+        h_small_err = true
+    check that h_small_err is true
+
+    remember h_big_err as false
+    try:
+        remember a8 as argon2id("pw", "salt", 1, 32, 1, 1025)
+    on error as err:
+        h_big_err = true
+    check that h_big_err is true
+
+show "crypto_v2_test.enlng complete"

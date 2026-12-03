@@ -128,7 +128,7 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="/tmp/asan-stage/bin:$PATH"
-          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng; do
+          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng tests/ffi_v2_test.enlng tests/crypto_v2_test.enlng tests/compress_formats_test.enlng tests/os_pkg_test.enlng; do
             echo "=== ASan VM: $t ==="
             /tmp/asan-stage/bin/enlng test "$t"
             echo "=== ASan --native: $t ==="
@@ -307,7 +307,7 @@ jobs:
           export ENLNG_BIN="$PAR/bin/enlng"
           export PATH="$PAR/bin:$PATH"
           python3 tests/test_interp_parity.py "$PAR/bin/enlng"
-          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng; do
+          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng tests/ffi_v2_test.enlng tests/crypto_v2_test.enlng tests/compress_formats_test.enlng tests/os_pkg_test.enlng; do
             echo "=== 2026.2 VM: $t ==="
             "$PAR/bin/enlng" test "$t"
             echo "=== 2026.2 --native: $t ==="
@@ -576,7 +576,7 @@ jobs:
           export ENLNG_BIN="$PAR/bin/enlng"
           export PATH="$PAR/bin:$PATH"
           python3 tests/test_interp_parity.py "$PAR/bin/enlng"
-          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng; do
+          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng tests/ffi_v2_test.enlng tests/crypto_v2_test.enlng tests/compress_formats_test.enlng tests/os_pkg_test.enlng; do
             echo "=== 2026.2 VM: $t ==="
             "$PAR/bin/enlng" test "$t"
             echo "=== 2026.2 --native: $t ==="
@@ -714,6 +714,34 @@ jobs:
             $tail = $out.Substring([Math]::Max(0, $out.Length - 3000)) -replace "`r", "" -replace "`n", "%0A"
             Write-Host "::error title=Setup test failed::$tail"
             exit 1
+          }
+
+      - name: Run 2026.2 & Wave 1 suites (VM + --native)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enlng = (Resolve-Path 'installer\stage\bin\enlng.exe').Path
+          $env:ENLNG_BIN = $enlng
+          $env:PATH = "$(Split-Path $enlng -Parent);$env:PATH"
+          $suites = @(
+            'tests/bytes_test.enlng',
+            'tests/crypto_test.enlng',
+            'tests/process_test.enlng',
+            'tests/net_upgrade_test.enlng',
+            'tests/ergonomics_test.enlng',
+            'tests/unboxed_overflow_test.enlng',
+            'tests/ffi_v2_test.enlng',
+            'tests/crypto_v2_test.enlng',
+            'tests/compress_formats_test.enlng',
+            'tests/os_pkg_test.enlng'
+          )
+          foreach ($t in $suites) {
+            Write-Host "=== Windows VM: $t ==="
+            & $enlng test $t
+            if ($LASTEXITCODE -ne 0) { throw "Windows VM suite failed: $t (exit $LASTEXITCODE)" }
+            Write-Host "=== Windows --native: $t ==="
+            & $enlng run --native $t
+            if ($LASTEXITCODE -ne 0) { throw "Windows --native suite failed: $t (exit $LASTEXITCODE)" }
           }
 
   build-posix-installer:
