@@ -1,8 +1,8 @@
 # Appendix B: Built-in Function Reference
 
-This appendix lists every built-in function available in `v2026.1` without a `use` import: all **145 C built-ins** defined in `src/enlng_runtime.h` (`ENLNG_BUILTINS`), plus the **22 public prelude functions** compiled implicitly from `src/prelude.enlng`.
+This appendix lists every built-in function available in `v2026.2` without a `use` import: all **173 C built-ins** defined in `src/enlng_runtime.h` (`ENLNG_BUILTINS`), plus the **23 public prelude functions** compiled implicitly from `src/prelude.enlng`.
 
-In Enlangg's type names (`type_of`), whole numbers and big integers report `"number"`, IEEE 64-bit floats report `"decimal"`, strings report `"text"`, booleans report `"true/false"`, and `null` reports `"null"`.
+In Enlangg's type names (`type_of`), whole numbers and big integers report `"number"`, IEEE 64-bit floats report `"decimal"`, compact byte buffers report `"bytes"`, strings report `"text"`, booleans report `"true/false"`, and `null` reports `"null"`.
 
 ## C Built-ins (Alphabetical, A--M)
 
@@ -22,6 +22,20 @@ In Enlangg's type names (`type_of`), whole numbers and big integers report `"num
 | `bit_not` | `(a)` | `number` | 64-bit bitwise NOT (`~a`) |
 | `bit_or` | `(a, b)` | `number` | 64-bit bitwise OR (`a \| b`) |
 | `bit_xor` | `(a, b)` | `number` | 64-bit bitwise XOR (`a ^ b`) |
+| `bytes_concat` | `(a, b)` | `bytes` | Concatenates two `bytes` buffers |
+| `bytes_from_base64` | `(text)` | `bytes` or `null` | Decodes Base64 into `bytes` (`null` on invalid) |
+| `bytes_from_hex` | `(text)` | `bytes` or `null` | Decodes hex into `bytes` (`null` on invalid) |
+| `bytes_from_text` | `(text)` | `bytes` | UTF-8 bytes copy of text |
+| `bytes_get` | `(b, i)` | `number` | Byte `0..255` at index `i` |
+| `bytes_len` | `(b)` | `number` | Byte count of `b` |
+| `bytes_new` | `(n)` | `bytes` | Zero-initialized `bytes` buffer of `n` bytes |
+| `bytes_read_file` | `(path)` | `bytes` | Reads binary file into `bytes` |
+| `bytes_set` | `(b, i, byte)` | `null` | Sets byte `0..255` (refuses frozen) |
+| `bytes_slice` | `(b, start, end)` | `bytes` | Copies byte range `[start:end)` |
+| `bytes_to_base64` | `(b)` | `text` | Encodes `bytes` to Base64 string |
+| `bytes_to_hex` | `(b)` | `text` | Encodes `bytes` to lowercase hex string |
+| `bytes_to_text` | `(b)` | `text` | UTF-8 string copy of `bytes` |
+| `bytes_write_file` | `(b, path)` | `true/false` | Writes `bytes` buffer to binary file |
 | `cbrt` | `(x)` | `decimal` | Cube root |
 | `ceil` | `(v)` | `number` | Ceiling as whole number (pass-through on int) |
 | `char_code` | `(v)` | `number` | Unicode code point of first character |
@@ -32,6 +46,7 @@ In Enlangg's type names (`type_of`), whole numbers and big integers report `"num
 | `copy` | `(v)` | `value` | Shallow copy of list or map |
 | `cos` | `(x)` | `decimal` | Cosine (radians) |
 | `cosh` | `(x)` | `decimal` | Hyperbolic cosine |
+| `crc32` | `(data)` | `number` | Standard IEEE 802.3 CRC-32 (`bytes` or text) |
 | `current_folder` | `()` | `text` | Current working directory |
 | `date_parts` | `(secs)` | `map` | `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`, `day_of_year` |
 | `deep_copy` | `(v)` | `value` | Recursive copy of nested lists/maps |
@@ -39,6 +54,8 @@ In Enlangg's type names (`type_of`), whole numbers and big integers report `"num
 | `delete_file` | `(path)` | `true/false` | Deletes file or empty folder |
 | `ends_with` | `(t, p)` | `true/false` | True if text `t` ends with `p` |
 | `env` | `(name)` | `text` or `null` | Environment variable or `null` |
+| `error_trace` | `()` | `list` | Call-stack trace for the active caught error |
+| `exec_process` | `(argv, stdin)` | `map` | Shell-free spawn; returns `{code, stdout, stderr}` |
 | `exp` | `(x)` | `decimal` | `e^x` |
 | `file_exists` | `(path)` | `true/false` | True if readable file exists |
 | `file_size` | `(p)` | `number` | Byte size, or `-1` if missing |
@@ -49,8 +66,10 @@ In Enlangg's type names (`type_of`), whole numbers and big integers report `"num
 | `get` | `(c, key, fallback)` | `value` | Safe map key or list index lookup |
 | `has_key` | `(map, key)` | `true/false` | True if `key` exists in `map` |
 | `hex_encode` | `(text)` | `text` | Lowercase hex encoding of bytes |
+| `hmac_sha256` | `(key, msg)` | `text` | 64-char hex HMAC-SHA256 (`bytes` or text) |
 | `http_get` | `(url)` | `map` | `{"status": int, "body": text}` via `curl` |
 | `http_post` | `(url, body)` | `map` | POST via `curl` (maps/lists sent as JSON) |
+| `http_request` | `(m, url, h, body, ms)` | `map` | Pure-C/TLS HTTP/1.1 request with timeout |
 | `hypot` | `(a, b)` | `decimal` | `sqrt(a^2 + b^2)` |
 | `index_of` | `(hay, piece)` | `number` | First char/element index, or `-1` |
 | `insert_at` | `(list, pos, item)` | `list` | Inserts before `pos` (supports negative) |
@@ -80,10 +99,12 @@ In Enlangg's type names (`type_of`), whole numbers and big integers report `"num
 |---|---|---|---|
 | `net_accept` | `(server)` | `number` | Accepts TCP connection handle |
 | `net_close` | `(conn)` | `null` | Closes socket handle |
-| `net_connect` | `(host, port)` | `number` | Connects TCP socket to `host:port` |
+| `net_connect` | `(host, port)` | `number` | Connects IPv4/IPv6 TCP socket to `host:port` |
 | `net_listen` | `(port)` | `number` | Listens on TCP port `1..65535` |
+| `net_poll` | `(conns, ms)` | `list` | Readable handles from `conns` within `ms` |
 | `net_receive` | `(conn)` | `text` | Reads up to 65,535 bytes (`""` on EOF) |
 | `net_send` | `(text, conn)` | `null` | Sends text over socket |
+| `net_set_timeout` | `(conn, ms)` | `null` | Sets send/recv timeout in milliseconds |
 | `os_name` | `()` | `text` | `"windows"`, `"macos"`, or `"linux"` |
 | `pad_left` | `(t, w, f)` | `text` | Pads `t` on left to char width `w` with `f` |
 | `pad_right` | `(t, w, f)` | `text` | Pads `t` on right to char width `w` with `f` |
@@ -93,10 +114,12 @@ In Enlangg's type names (`type_of`), whole numbers and big integers report `"num
 | `path_dirname` | `(p)` | `text` | Parent directory component |
 | `path_extension` | `(p)` | `text` | Extension with dot (e.g. `".txt"`) or `""` |
 | `path_join` | `(a, b)` | `text` | Joins two path components |
+| `pbkdf2_sha256` | `(pass, salt, it, len)` | `text` | PBKDF2-HMAC-SHA256 hex digest (`bytes`/text) |
 | `pop` | `(list)` | `value` | Removes & returns last item, or `null` |
 | `pow` | `(base, exp)` | `decimal` | Floating-point `pow(base, exp)` |
 | `power` | `(a, b)` | `number` or `decimal` | Exact `int`/`BigInt` on whole `b >= 0` |
 | `radians` | `(x)` | `decimal` | Degrees to radians |
+| `random_bytes` | `(n)` | `bytes` | CSPRNG bytes (`BCryptGenRandom`/`getrandom`) |
 | `random_float` | `()` | `decimal` | Uniform float in `[0.0, 1.0)` |
 | `random_number` | `(low, high)` | `number` | Random integer in `[low, high]` |
 | `random_seed` | `(n)` | `null` | Seeds PRNG |
@@ -118,6 +141,7 @@ In Enlangg's type names (`type_of`), whole numbers and big integers report `"num
 | `round_to` | `(v, digits)` | `decimal` | Rounds to `0..15` decimal places |
 | `run_command` | `(command)` | `map` | `{"code": int, "output": text}` |
 | `run_together` | `(fns)` | `list` | Runs zero-arg functions concurrently |
+| `secure_equal` | `(a, b)` | `true/false` | Constant-time equality (`bytes` or text) |
 | `serve` | `(fn, port)` | `null` | HTTP/1.1 server calling `fn(req)` |
 | `sha256` | `(text)` | `text` | 64-char lowercase SHA-256 hex digest |
 | `shift_left` | `(a, n)` | `number` | `a << n` (`n` in `0..62`, overflow-checked) |
@@ -152,6 +176,10 @@ In Enlangg's type names (`type_of`), whole numbers and big integers report `"num
 | `trim` | `(v)` | `text` | Strips leading & trailing ASCII whitespace |
 | `trunc` | `(v)` | `number` | Truncates decimal toward zero |
 | `type_of` | `(v)` | `text` | Returns kind string (see top of chapter) |
+| `udp_close` | `(sock)` | `null` | Closes UDP socket handle |
+| `udp_open` | `(port)` | `number` | Opens UDP socket (`0` for ephemeral port) |
+| `udp_recv` | `(sock, max)` | `map` | `{"data", "host", "port"}` datagram |
+| `udp_send` | `(s, host, port, data)` | `number` | Sends UDP datagram; returns byte count |
 | `unique` | `(v)` | `list` | Deduplicates list preserving first order |
 | `upper` | `(t)` | `text` | ASCII `a-z` uppercased |
 | `uuid` | `()` | `text` | Random UUID v4 string |
@@ -161,7 +189,7 @@ In Enlangg's type names (`type_of`), whole numbers and big integers report `"num
 
 ## Prelude Higher-Order Functions (`src/prelude.enlng`)
 
-These 22 user-facing functions are always in scope (defined in `src/prelude.enlng`, along with three internal comprehension helpers `_keep_where`, `_map_each`, and `_keep_all`):
+These 23 user-facing functions are always in scope (defined in `src/prelude.enlng`, along with three internal comprehension helpers `_keep_where`, `_map_each`, and `_keep_all`):
 
 | Function | Arguments | Returns | Notes |
 |---|---|---|---|
@@ -180,6 +208,7 @@ These 22 user-facing functions are always in scope (defined in `src/prelude.enln
 | `max_by` | `(xs, f)` | `value` | Item maximizing `f(item)` |
 | `min_by` | `(xs, f)` | `value` | Item minimizing `f(item)` |
 | `product` | `(xs)` | `number` or `decimal` | Product of elements (`1` for empty) |
+| `random_choice` | `(xs)` | `value` | Random element from non-empty `xs` |
 | `range` | `(a, b as null, gap as 1)` | `list` | Half-open `[0..a)` or `[a..b)` by `gap` |
 | `reduce` | `(xs, f, start)` | `value` | Left fold `acc = f(acc, item)` |
 | `shuffle` | `(xs)` | `list` | Fisher-Yates shuffled copy |
@@ -195,7 +224,7 @@ remember nums as range(1, 6)
 remember sq as map(nums, function with x: x squared)
 show "sq=" sq "sum=" sum(sq)
 show "sha=" slc(sha256("enlng"), 0, 12)
-show "b64=" base64_decode(base64_encode("v2026.1"))
+show "b64=" base64_decode(base64_encode("v2026.2"))
 show "gcd=" gcd(48, 18) "lcm=" lcm(12, 18)
 show "trim=" trim("  hi  ") "up=" upper("ok")
 :::

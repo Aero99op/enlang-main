@@ -1,6 +1,6 @@
 # Appendix A: Grammar, Keywords, and Operators
 
-This appendix is extracted directly from `src/enlng_lexer.c` and `src/enlng_parser.c` for toolchain `v2026.1`.
+This appendix is extracted directly from `src/enlng_lexer.c` and `src/enlng_parser.c` for toolchain `v2026.2`.
 
 ## Domain Header and Literals
 
@@ -66,7 +66,7 @@ The lexer merges adjacent space/tab-separated words into a single operator or ke
 These words remain `IDENTIFIER` tokens in the lexer and only take special meaning in the exact syntactic shapes handled by `src/enlng_parser.c` (so variables named `class`, `new`, `try`, `sum`, `first`, or `check` still work elsewhere):
 
 - **OOP**: `class` (`blueprint`, `model`), `inherits` (`extends`), `method`, `new` (`instantiate`), `call ... on/from`, `tell ... to`, `ask ... to` (`ask` is a lexer keyword when followed by a prompt string, and an OOP call when `to` appears on the line), `self`.
-- **Errors, Scope, Concurrency, Testing**: `try:` / `on error [as name]:` / `fail`, `global`, `run together:`, `stop program`, `check [that]`, `test "...":`.
+- **Errors, Scope, Concurrency, Testing**: `try:` / `on error [as name]:` / `fail`, `defer <stmt>` / `defer:` / `always do:`, `global`, `run together:`, `stop program`, `check [that]`, `test "...":`.
 - **Comprehensions & Type/Membership**: `every x in xs [where cond]`, `contains`, `is [not] in`, `is [not] a/an <kind>`.
 - **Power & Math/Container Phrases**: `to [the] power of`, `squared`, `count x in c`, `find x in c`, `split s by/with/on sep`, `join xs with/by sep`, `replace a with b in c`, `trim [spaces [from]] s`, `uppercase of s`, `lowercase of s`, `sum of xs`, `average of xs` (`avg of`), `highest of xs` (`max of`), `lowest of xs` (`min of`), `first of xs`, `last of xs`, `at_first`, `at_last`, `sort xs [ascending|descending]`.
 - **Bytes, Networking & FFI**: `read bytes from`, `write x to`, `listen on port`, `accept from`, `receive from`, `connect to host at port p`, `send x to conn`, `close conn`, `serve fn on port p`, `from "lib" [as "sym"]`, `whole number`, `small number`, `number`, `decimal`, `text`, `pointer`, `void`.

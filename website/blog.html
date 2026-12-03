@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   
-  <link rel="stylesheet" href="style.css?v=2026.1" />
+  <link rel="stylesheet" href="style.css?v=2026.2" />
 </head>
 <body>
 
@@ -94,6 +94,26 @@
     
     <div style="display: flex; flex-direction: column; gap: 36px;">
       
+      <!-- Release notes 2026.2 -->
+      <article style="padding: 32px; background: var(--bg-card); border: 1px solid var(--border-card); border-radius: var(--radius-lg);">
+        <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 14px; font-size: 0.8rem; color: var(--text-muted); flex-wrap: wrap;">
+          <span style="color: var(--accent-emerald); font-weight: 700; background: rgba(16, 185, 129, 0.1); padding: 3px 8px; border-radius: 4px;">Release</span>
+          <span>Toolchain 2026.2 &middot; General-Purpose Core &amp; Unboxed AOT</span>
+        </div>
+        <h2 style="font-size: 1.55rem; font-weight: 700; margin-bottom: 14px; color: var(--text-primary); line-height: 1.3;">
+          2026.2 &mdash; Binary Buffers, Pure-C99 Crypto, Unboxed Native Math, Formatter &amp; LSP v2
+        </h2>
+        <p style="font-size: 0.94rem; color: var(--text-secondary); line-height: 1.7; margin-bottom: 16px;">
+          Toolchain <code>2026.2</code> expands <code>enlng</code> for general-purpose systems and CLI scripting in pure C99 with zero Python build dependencies in the runtime embedder (<code>tools/embed_runtime.c</code>) and full VM-to-<code>gcc</code> native parity:
+        </p>
+        <ul style="font-size: 0.94rem; color: var(--text-secondary); line-height: 1.7; margin-bottom: 16px; padding-left: 20px;">
+          <li><strong>Unboxed <code>int64_t</code> Native AOT Fast Path:</strong> Pure integer recursion and tight <code>for ... from ... to</code> loops in <code>enlng build</code> / <code>--native</code> run in unboxed <code>int64_t</code> C locals with automatic overflow fallback to <code>BigInt</code>, verified cross-platform under GCC and Clang.</li>
+          <li><strong>Binary <code>bytes</code> &amp; Pure-C99 Cryptography:</strong> GC-managed <code>bytes</code> buffers (hex/Base64, binary file I/O, slice/concat) plus <code>random_bytes</code>, <code>hmac_sha256</code>, <code>pbkdf2_sha256</code>, constant-time <code>secure_equal</code>, and IEEE <code>crc32</code>.</li>
+          <li><strong>Process &amp; Networking Upgrades:</strong> Shell-free <code>exec_process</code> (argv + stdin piping + separate stdout/stderr/exit code), IPv6 dual-stack sockets, UDP send/recv, <code>net_poll</code>, socket timeouts, and TLS/chunked <code>http_request</code>.</li>
+          <li><strong>Ergonomics, Formatter &amp; LSP v2:</strong> Scope cleanup via <code>defer</code> / <code>always do:</code> (LIFO across normal returns and <code>try</code>/<code>on error</code> unwinds), <code>error_trace()</code>, <code>use ... as alias</code> isolated module maps, pure-C99 <code>enlng fmt [--check]</code>, and <code>enlng lsp</code> references, rename, and signatureHelp.</li>
+        </ul>
+      </article>
+
       <!-- Release notes 2026.1 -->
       <article style="padding: 32px; background: var(--bg-card); border: 1px solid var(--border-card); border-radius: var(--radius-lg);">
         <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 14px; font-size: 0.8rem; color: var(--text-muted); flex-wrap: wrap;">
@@ -366,7 +386,7 @@ enlng build hello.enlng -o hello # standalone executable (needs gcc)</div>
         <div class="footer-col">
           <h4 class="footer-col-title">Documentation</h4>
           <ul class="footer-links-list">
-            <li><a href="docs.html#ch1">The Enlng Book (169 pp.)</a></li>
+            <li><a href="docs.html#ch1">The Enlng Book (173 pp.)</a></li>
             <li><a href="docs.html#ch2">The 6 Isolated Domains</a></li>
             <li><a href="docs.html#ch3">Values, Lists and Maps</a></li>
             <li><a href="docs.html#ch4">Spoken Control Flow</a></li>

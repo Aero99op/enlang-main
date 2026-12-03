@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  TOOLCHAIN_VERSION: "2026.1"     # must be ENLANGG_VERSION of src/enlangg_version.h (ci.yml checks it)
+  TOOLCHAIN_VERSION: "2026.2"     # must be ENLANGG_VERSION of src/enlangg_version.h (ci.yml checks it)
 
 jobs:
   build-windows:
@@ -36,7 +36,7 @@ jobs:
           $stdlib = @(
             "lib_math.enlng", "lib_strings.enlng", "lib_ds.enlng", "lib_file.enlng",
             "lib_fs.enlng", "lib_ml.enlng", "lib_net.enlng", "lib_db.enlng",
-            "lib_concurrency.enlng", "lib_std.enlng", "lib_enlngdb.enlng"
+            "lib_concurrency.enlng", "lib_std.enlng", "lib_time.enlng", "lib_enlngdb.enlng"
           )
           foreach ($f in $stdlib) {
             Copy-Item -Force $f "$pkgRoot\lib\$f"
@@ -126,7 +126,7 @@ jobs:
           chmod 0755 "$PKG_ROOT/bin/"*
           cp lib_math.enlng lib_strings.enlng lib_ds.enlng lib_file.enlng \
              lib_fs.enlng lib_ml.enlng lib_net.enlng lib_db.enlng \
-             lib_concurrency.enlng lib_std.enlng lib_enlngdb.enlng "$PKG_ROOT/lib/"
+             lib_concurrency.enlng lib_std.enlng lib_time.enlng lib_enlngdb.enlng "$PKG_ROOT/lib/"
           cp src/enlng_runtime.h "$PKG_ROOT/include/"
           cp enlng/c/enlng_mem.h "$PKG_ROOT/include/"
           cp LICENSE README.md "$PKG_ROOT/"
@@ -334,7 +334,7 @@ jobs:
           chmod 0755 "$PKG_ROOT/bin/"*
           cp lib_math.enlng lib_strings.enlng lib_ds.enlng lib_file.enlng \
              lib_fs.enlng lib_ml.enlng lib_net.enlng lib_db.enlng \
-             lib_concurrency.enlng lib_std.enlng lib_enlngdb.enlng "$PKG_ROOT/lib/"
+             lib_concurrency.enlng lib_std.enlng lib_time.enlng lib_enlngdb.enlng "$PKG_ROOT/lib/"
           cp src/enlng_runtime.h "$PKG_ROOT/include/"
           cp enlng/c/enlng_mem.h "$PKG_ROOT/include/"
           cp LICENSE README.md "$PKG_ROOT/"
@@ -391,7 +391,7 @@ jobs:
 
           cp lib_math.enlng lib_strings.enlng lib_ds.enlng lib_file.enlng \
              lib_fs.enlng lib_ml.enlng lib_net.enlng lib_db.enlng \
-             lib_concurrency.enlng lib_std.enlng lib_enlngdb.enlng "$PKG_ROOT/lib/"
+             lib_concurrency.enlng lib_std.enlng lib_time.enlng lib_enlngdb.enlng "$PKG_ROOT/lib/"
           cp src/enlng_runtime.h "$PKG_ROOT/include/"
           cp enlng/c/enlng_mem.h "$PKG_ROOT/include/"
           cp LICENSE README.md "$PKG_ROOT/"
@@ -469,7 +469,7 @@ jobs:
              enlangg.c enlng.c enlngf.c enlngd.c enlngs.c enlngm.c \
              lib_math.enlng lib_strings.enlng lib_ds.enlng lib_file.enlng \
              lib_fs.enlng lib_ml.enlng lib_net.enlng lib_db.enlng \
-             lib_concurrency.enlng lib_std.enlng lib_enlngdb.enlng \
+             lib_concurrency.enlng lib_std.enlng lib_time.enlng lib_enlngdb.enlng \
              "$SRC_STAGE/"
 
           cp -r src enlng enlngdb enlngf enlngd enlngs enlngm "$SRC_STAGE/"

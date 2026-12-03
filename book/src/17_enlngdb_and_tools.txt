@@ -40,7 +40,7 @@ show "In-memory rows:" db_count(db, "pets")
 
 ## Overview of the Other Five Tools
 
-The `enlangg` executable is the master dispatcher: it embeds `enlngdb` and the C99 emitter directly while locating `enlng`, `enlngf`, `enlngd`, `enlngs`, and `enlngm` alongside itself (or on `PATH`). Every tool shares the `2026.1` toolchain version (`src/enlangg_version.h`).
+The `enlangg` executable is the master dispatcher: it embeds `enlngdb` and the C99 emitter directly while locating `enlng`, `enlngf`, `enlngd`, `enlngs`, and `enlngm` alongside itself (or on `PATH`). Every tool shares the `2026.2` toolchain version (`src/enlangg_version.h`).
 
 | Tool | File Types | Primary Commands (Verified from C) |
 |---|---|---|

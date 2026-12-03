@@ -8,7 +8,7 @@ labels: bug
 ## Toolchain Version
 Run `enlng --version` (or the failing tool with `--version`) and paste the output:
 ```text
-enlng version 2026.1 ...
+enlng version 2026.2 ...
 ```
 
 ## OS & Architecture

@@ -1,22 +1,22 @@
 <div align="center">
 
 <a href="https://enlangg.site">
-  <img src="assets/hero-banner.svg" alt="Enlangg 2026.1 — Programming in Plain English" width="100%" />
+  <img src="assets/hero-banner.svg" alt="Enlangg 2026.2 — Programming in Plain English" width="100%" />
 </a>
 
 <br />
 
-[![Release](https://img.shields.io/github/v/release/Aero99op/enlang-main?label=Release&style=flat-square&color=F59E0B&labelColor=0F172A)](https://github.com/Aero99op/enlang-main/releases/tag/toolchain-v2026.1)
+[![Release](https://img.shields.io/github/v/release/Aero99op/enlang-main?label=Release&style=flat-square&color=F59E0B&labelColor=0F172A)](https://github.com/Aero99op/enlang-main/releases/tag/toolchain-v2026.2)
 [![Toolchain CI](https://github.com/Aero99op/enlang-main/actions/workflows/ci.yml/badge.svg)](https://github.com/Aero99op/enlang-main/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square&labelColor=0F172A)](LICENSE)
 [![Implementation: Pure C99](https://img.shields.io/badge/Implementation-Pure%20C99-94A3B8?style=flat-square&labelColor=0F172A)](src/)
 [![Live Playground](https://img.shields.io/badge/Playground-WASM%20Live-FBBF24?style=flat-square&labelColor=0F172A)](https://enlangg.site/playground.html)
-[![The Enlng Book](https://img.shields.io/badge/The%20Enlng%20Book-169%20Pages%20PDF-F59E0B?style=flat-square&labelColor=0F172A)](https://enlangg.site/enlangg_the_enlng.pdf)
+[![The Enlng Book](https://img.shields.io/badge/The%20Enlng%20Book-173%20Pages%20PDF-F59E0B?style=flat-square&labelColor=0F172A)](https://enlangg.site/enlangg_the_enlng.pdf)
 
 <p>
   <a href="https://enlangg.site">Website (enlangg.site)</a> &middot;
   <a href="https://enlangg.site/playground.html">Live WASM Playground</a> &middot;
-  <a href="https://enlangg.site/enlangg_the_enlng.pdf">The Enlng Book (169-page PDF)</a> &middot;
+  <a href="https://enlangg.site/enlangg_the_enlng.pdf">The Enlng Book (173-page PDF)</a> &middot;
   <a href="docs/SYNTAX_REFERENCE.md">Syntax Reference</a> &middot;
   <a href="https://github.com/Aero99op/enlang-main/releases">Releases</a> &middot;
   <a href="CONTRIBUTING.md">Contributing</a>
@@ -133,24 +133,27 @@ Run the zero-dependency benchmark suite locally to reproduce numbers on your own
 python benchmarks/bench_enlng.py
 ```
 
-Measured on `Windows-11-10.0.26300-SP0 (AMD64)`, `12th Gen Intel(R) Core(TM) i5-12450H` (12 logical cores), `enlng version 2026.1 (Native C99)`, `gcc.exe (MinGW.org GCC-6.3.0-1) 6.3.0`, and `CPython 3.13.5` (1 warmup + median of 3 runs; 100% identical stdout across all 3 engines):
+Measured on `Windows-11-10.0.26300-SP0 (AMD64)`, `12th Gen Intel(R) Core(TM) i5-12450H` (12 logical cores), `enlng version 2026.2 (Native C99)`, `gcc.exe (MinGW.org GCC-6.3.0-1) 6.3.0`, and `CPython 3.13.5` (1 warmup + median of 3 runs; 100% identical stdout across all 3 engines):
 
 | Workload | `enlng run` (VM) | `enlng build` (Native) | `enlng build` Compile | Python (CPython) | VM vs Python | Native vs Python |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Recursive Fibonacci (`fib(30)`) | 79.4 ms | 695.0 ms | 2004.9 ms | 155.4 ms | 1.96x | 0.22x |
-| 8-Queens Solver (`92 solutions x 25`) | 47.4 ms | 31.6 ms | 2184.3 ms | 90.0 ms | 1.90x | 2.84x |
-| Prime Sieve (`limit = 100,000`) | 16.7 ms | 46.7 ms | 2147.4 ms | 64.3 ms | 3.85x | 1.38x |
-| Tight Integer Loop (`2,000,000 iters`) | 103.1 ms | 1118.9 ms | 2023.5 ms | 306.0 ms | 2.97x | 0.27x |
-| String + Map Stress (`30,000 ops`) | 236.4 ms | 268.2 ms | 2120.8 ms | 73.4 ms | 0.31x | 0.27x |
+| Recursive Fibonacci (`fib(30)`) | 128.1 ms | 20.0 ms | 2641.6 ms | 205.0 ms | 1.60x | 10.26x |
+| 8-Queens Solver (`92 solutions x 25`) | 47.1 ms | 34.2 ms | 2893.5 ms | 95.0 ms | 2.01x | 2.78x |
+| Prime Sieve (`limit = 100,000`) | 18.9 ms | 89.6 ms | 2960.1 ms | 80.5 ms | 4.26x | 0.90x |
+| Tight Integer Loop (`2,000,000 iters`) | 104.4 ms | 26.0 ms | 2810.3 ms | 328.7 ms | 3.15x | 12.66x |
+| String + Map Stress (`30,000 ops`) | 290.4 ms | 311.9 ms | 2923.7 ms | 82.0 ms | 0.28x | 0.26x |
 
-> **Why `enlng run` (VM) beats `enlng build` (Native) on `fib(30)` and tight integer loops:** The register bytecode VM executes unboxed integer fast paths in flat registers, whereas generated C99 currently boxes values (`EnlngVal`) and maintains shadow-root GC frames on each call. `enlng build` produces standalone zero-runtime executables and excels on array/FFI-heavy workloads like 8-Queens (2.84x vs CPython), while unboxed C codegen and map/string allocation overhead are active optimization targets.
+> **Why `enlng build` (Native) now outpaces both VM and CPython on `fib(30)` and tight integer loops:** Starting in `2026.2`, C99 codegen lowers pure integer functions and `for ... from ... to` loops into unboxed `int64_t` C locals and fast arithmetic with automatic `BigInt` overflow fallback, reaching `10.26x` (`20.0 ms`) and `12.66x` (`26.0 ms`) over CPython `3.13.5`. List-, string-, and map-heavy workloads (Prime Sieve, String + Map Stress) still operate on boxed `EnlngVal` values with shadow-root GC frames (`0.90x` and `0.26x` vs CPython).
 
 ## Key Capabilities
 
+- **Unboxed `int64_t` Native AOT (`--native` / `build`):** Generates standalone ANSI C99 compiled with `gcc`, using unboxed `int64_t` locals with `BigInt` overflow promotion on numeric loops/recursion and `EnlngRootFrame` shadow-root GC tracking for heap values.
+- **Compact Binary `bytes` & Pure-C99 Cryptography:** Fixed-overhead mutable `bytes` buffers (`bytes_new`, hex/Base64, binary file I/O, slice/concat) plus `random_bytes`, `hmac_sha256`, `pbkdf2_sha256`, constant-time `secure_equal`, and IEEE `crc32`.
+- **Safe Subprocesses & Upgraded Networking:** Shell-free `exec_process(argv, stdin)` returning `{code, stdout, stderr}`, IPv6 dual-stack TCP, UDP sockets (`udp_open`/`udp_send`/`udp_recv`/`udp_close`), `net_poll`, socket timeouts, and TLS/chunked `http_request`.
+- **Resource Safety, Module Isolation & Pure-C Formatting:** Scope cleanup via `defer` / `always do:` (LIFO across returns and `try`/`on error` unwinds), `error_trace()`, `use ... as alias` isolated module maps, and deterministic pure-C99 `enlng fmt [--check]`.
 - **Native C FFI (`function ... from "..."`):** Call shared C libraries directly with `check that ... is a <kind>` and `give a <kind>`, cross-platform library aliases (`"libm"`, `"libc"`), optional `as "<c_symbol>"` aliasing, `try`/`on error` handling, and `--native` support. See [examples/c_ffi_demo.enlng](examples/c_ffi_demo.enlng) and [docs/SYNTAX_REFERENCE.md](docs/SYNTAX_REFERENCE.md#16-native-c-library-calls-c-ffi).
-- **Native Codegen & Shadow-Root GC (`--native` / `build`):** Generates standalone ANSI C99 compiled with `gcc` and shadow-root GC tracking (`EnlngRootFrame`) for long-running loops.
-- **VS Code Extension `v2.0.0` (`enlng lsp`):** Install `vscode-enlang/enlang-official-2.0.0.vsix` for live diagnostics, hover docs, completions, go-to-definition, and document outline powered by `enlng lsp`. See [docs/SYNTAX_REFERENCE.md](docs/SYNTAX_REFERENCE.md#17-vs-code-extension-v200-enlng-lsp-setup-guide).
-- **Continuous Hardening:** Tested under Linux ASan + UBSan CI (`test-asan-ubsan-fuzz`), 602 adversarial parser/CLI fuzz cases, 42 `enlngdb` V5 crash/tamper fault-tolerance tests, and 277 VM-vs-native parity programs.
+- **VS Code Extension `v2.0.0` (`enlng lsp`):** Install `vscode-enlang/enlang-official-2.0.0.vsix` for live diagnostics, hover docs, completions, go-to-definition, document outline, find-references, symbol rename, and signature help powered by `enlng lsp`. See [docs/SYNTAX_REFERENCE.md](docs/SYNTAX_REFERENCE.md#17-vs-code-extension-v200-enlng-lsp-setup-guide).
+- **Continuous Hardening:** Tested under Linux ASan + UBSan CI (`test-asan-ubsan-fuzz`), 602 adversarial parser/CLI fuzz cases, 42 `enlngdb` V5 crash/tamper fault-tolerance tests, pure-Enlng `2026.2` suites across VM & native (`gcc`/`clang`), and 282+ VM-vs-native parity programs.
 
 ## Tools
 
@@ -164,9 +167,9 @@ Measured on `Windows-11-10.0.26300-SP0 (AMD64)`, `12th Gen Intel(R) Core(TM) i5-
 | `enlngm` | `.enlngm` | Mobile screen definition tool and C exporter |
 | `enlangg` | any of the above | Unified front-door dispatcher for all six domain file types |
 
-## The Enlng Book (Edition 2026.1)
+## The Enlng Book (Edition 2026.2)
 
-[The Enlng Book](https://enlangg.site/enlangg_the_enlng.pdf) ([PDF in repo](book/enlangg_the_enlng.pdf)) is a 24-chapter, 169-page manual derived directly from the C99 implementation. All 86 runnable program blocks and 66 diagnostic error blocks are executed live against `enlng 2026.1` during the book build ([`book/build_book.py`](book/build_book.py)), covering dual syntax, closures, C3 MRO classes, sockets, `run together:` threads, C FFI, all 12 standard library modules, 145 C built-ins + 22 prelude functions, and CLI/migration appendices.
+[The Enlng Book](https://enlangg.site/enlangg_the_enlng.pdf) ([PDF in repo](book/enlangg_the_enlng.pdf)) is a 24-chapter, 173-page manual derived directly from the C99 implementation. All runnable program blocks and diagnostic error blocks are executed live against `enlng 2026.2` during the book build ([`book/build_book.py`](book/build_book.py)), covering dual syntax, closures, C3 MRO classes, sockets, `run together:` threads, C FFI, all 12 standard library modules, 173 C built-ins + 23 prelude functions, and CLI/migration appendices.
 
 ## Packages, Debugger & LSP
 
@@ -195,7 +198,7 @@ enlngf/ enlngd/ enlngs/ enlngm/   companion domain tools
 lib_*.enlng     standard library modules written in Enlng
 docs/           syntax reference, pointers guide, and EnlngDB documentation
 examples/       runnable sample programs (including C FFI and Log Sentinel)
-book/           The Enlng Book (24 chapters, Edition 2026.1) and EnlngDB manual
+book/           The Enlng Book (24 chapters, Edition 2026.2) and EnlngDB manual
 website/        enlangg.site static pages, WASM playground, installers, and social metadata
 desktop/        Enlangg Studio desktop app
 installer/      Windows setup compiler and POSIX installer builder

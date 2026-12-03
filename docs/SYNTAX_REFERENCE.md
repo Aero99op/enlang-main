@@ -17,7 +17,7 @@
 9. [Functions, Both Dialects, Named Inputs, Kinds & Lambdas](#9-functions-both-dialects-named-inputs-kinds--lambdas)
 10. [Object-Oriented Programming (Classes & MRO)](#10-object-oriented-programming-classes--mro)
 11. [Modules & Packages (`use ... as ...`)](#11-modules--packages-use--as-)
-12. [Error Handling (`try` / `on error` / `fail`)](#12-error-handling-try--on-error--fail)
+12. [Error Handling, Cleanup & Traces (`try` / `defer` / `always do:`)](#12-error-handling-cleanup--traces-try--defer--always-do)
 13. [Concurrency (`run together:`)](#13-concurrency-run-together)
 14. [Tests & Checks (`test` / `check`)](#14-tests--checks-test--check)
 15. [Bytes, File I/O, Networking & Web Server (`serve`)](#15-bytes-file-io-networking--web-server-serve)
@@ -494,22 +494,23 @@ Search order for `use "<target>"`:
 
 ---
 
-## 12. Error Handling (`try` / `on error` / `fail`)
+## 12. Error Handling, Cleanup & Traces (`try` / `defer` / `always do:`)
 
 ```enlng
-try:
-    when x is 0:
-        fail "x cannot be zero"
-    show 10 divided by x
-on error as problem:
-    show "Caught:" problem
-
-# Bare `on error:` binds the implicit variable `error`
-try:
-    fail "boom"
-on error:
-    show "Handled:" error
+function load_data with path:
+    defer show "closing resource"
+    always do:
+        show "block cleanup"
+    try:
+        when path is "":
+            fail "empty path"
+    on error as problem:
+        show "Caught:" problem
+        show error_trace()
 ```
+
+- `defer <stmt>` and multi-line `defer:` / `always do:` push cleanup actions per function/try scope and execute them in **LIFO order** on normal completion, early `give`, or `try` / `on error` unwinding.
+- `error_trace()` returns the formatted call-stack trace for the most recent uncaught/caught runtime error (`[{name, line}, ...]` trace frames).
 
 Errors thrown via `fail`, runtime type/bounds/division errors, `check` failures, frozen-value mutations, and C FFI load/call errors all unwind through `try` / `on error` (including across function calls and `run together:` blocks).
 
@@ -550,27 +551,43 @@ test "arithmetic works":
 
 ## 15. Bytes, File I/O, Networking & Web Server (`serve`)
 
-### Bytes & Files
+### Bytes Buffers & Cryptography
+
+The `bytes` type holds compact binary byte arrays with `0`–`255` bounds checking:
+
+- `bytes_new(n)`, `bytes_len(b)`, `bytes_get(b, i)`, `bytes_set(b, i, byte)`, `bytes_slice(b, start, end)`, `bytes_concat(a, b)`
+- Conversions & binary file I/O: `bytes_from_text(s)`, `bytes_to_text(b)`, `bytes_to_hex(b)`, `bytes_from_hex(h)`, `bytes_to_base64(b)`, `bytes_from_base64(s)`, `bytes_read_file(path)`, `bytes_write_file(buf, path)`
+- Pure-C99 crypto: `random_bytes(n)`, `hmac_sha256(key, msg)`, `pbkdf2_sha256(pass, salt, iterations, dk_len)`, `secure_equal(a, b)`, `crc32(data)`
+
+### Safe Subprocesses & Text/File I/O
 
 ```enlng
+remember res as exec_process(["git", "--version"], "")
+# res = {"code": 0, "stdout": "...", "stderr": "..."}
+
 write [72, 105, 10] to "bytes.bin"
 remember raw as read bytes from "bytes.bin"
 write "hello" to "note.txt"
 ```
 
-Built-ins: `read_file(path)`, `write_file(path, text)`, `append_file(path, text)`, `file_exists(path)`, `file_size(path)`, `make_folder(path)`, `is_folder(path)`, `list_folder(path)`, `rename_file(old, new)`, `delete_file(path)`, `path_join`, `path_basename`, `path_dirname`, `path_extension`, `current_folder`, `os_name`.
+Built-ins: `exec_process(argv, stdin_text)`, `read_file(path)`, `write_file(path, text)`, `append_file(path, text)`, `file_exists(path)`, `file_size(path)`, `make_folder(path)`, `is_folder(path)`, `list_folder(path)`, `rename_file(old, new)`, `delete_file(path)`, `path_join`, `path_basename`, `path_dirname`, `path_extension`, `current_folder`, `os_name`.
 
-### TCP Sockets
+### TCP, UDP, Polling & HTTP Sockets
 
 ```enlng
 remember srv as listen on port 8080
+remember ready as net_poll([srv], 3000)
 remember client as accept from srv
+net_set_timeout(client, 3000)
 remember req as receive from client
 send "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" to client
 close client
 ```
 
-Client connections use `connect to "example.com" at port 80`.
+- Client connections support IPv4 and IPv6 hosts (`connect to "example.com" at port 80` / `net_connect(host, port)`).
+- Timeouts & readiness: `net_set_timeout(conn, timeout_ms)` and `net_poll(conns, timeout_ms)`.
+- UDP sockets: `udp_open(port)`, `udp_send(sock, host, port, data)`, `udp_recv(sock, max_bytes)`, `udp_close(sock)`.
+- HTTP/1.1 client (`http_request(method, url, headers, body, timeout_ms)`) returns `{"status", "headers", "body"}` with TLS (HTTPS) and chunked transfer decoding support.
 
 ### HTTP Server (`serve`)
 
@@ -662,7 +679,7 @@ The official VS Code extension (`vscode-enlang/enlang-official-2.0.0.vsix`) conn
 
 ### Prerequisites
 
-- Install the **Enlangg** toolchain (`enlng` 5.6.0 or newer; current 2026.1) so `enlng lsp` is available.
+- Install the **Enlangg** toolchain (`enlng` 5.6.0 or newer; current 2026.2) so `enlng lsp` is available.
 
 ### Installing `v2.0.0` from `.vsix`
 
@@ -679,9 +696,10 @@ code --install-extension vscode-enlang/enlang-official-2.0.0.vsix
 ### LSP Capabilities (`enlng lsp`)
 
 - **Live Diagnostics:** Runs the real Enlng lexer, parser, and static kind-checker on open, newline, and save (`textDocument/publishDiagnostics`), matching `enlng run` errors line-for-line.
-- **Hover Documentation:** Displays signatures and line numbers for user-defined functions, methods, classes, and built-in keywords.
+- **Hover Documentation & Signature Help:** Displays signatures (`textDocument/hover`, `textDocument/signatureHelp`) and line numbers for user-defined functions, methods, classes, and built-in keywords.
 - **Context-Aware Autocomplete:** Suggests in-file symbols, Enlng built-ins, and language keywords.
-- **Go to Definition (`F12`) & Document Outline (`Ctrl+Shift+O`):** Jumps to functions, methods, classes/blueprints, and top-level `remember`/`freeze` bindings.
+- **Navigation & Refactoring:** Go to Definition (`F12`), Find References (`textDocument/references`), Symbol Rename (`textDocument/rename`), and Document Outline (`Ctrl+Shift+O`) across functions, methods, classes/blueprints, and bindings.
+- **Code Formatting:** Deterministic pure-C99 source formatter via `enlng fmt [--check] <file.enlng>`.
 - **All 6 Enlangg File Types:** `.enlng`/`.enlg`, `.enlngdb`/`.enlgdb`, `.enlngf`/`.enlgf`, `.enlngd`/`.enlgd`, `.enlngs`/`.enlgs`, `.enlngm`/`.enlgm`.
 
 ### Extension Settings

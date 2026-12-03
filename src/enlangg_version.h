@@ -28,7 +28,7 @@
 #endif
 
 /* Unified Toolchain Version (Independent of Enlangg Studio IDE Version) */
-#define ENLANGG_VERSION "2026.1"
+#define ENLANGG_VERSION "2026.2"
 
 #define ENLNG_VERSION   ENLANGG_VERSION
 #define ENLNGDB_VERSION ENLANGG_VERSION

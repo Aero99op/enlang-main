@@ -6,7 +6,7 @@ This chapter introduces Enlng's core philosophy, the mandatory `type enlng` file
 
 Enlng is designed to be **a bridge, not a barrier** between human intent and native machine execution. You can write a program in plain English sentences, in compact symbols like `=` and `+`, or in any mix of the two, and both forms compile to the same abstract syntax tree (AST).
 
-Enlng (`enlng`) sits at the center of a seven-tool pure-C99 suite (Edition `2026.1`):
+Enlng (`enlng`) sits at the center of a seven-tool pure-C99 suite (Edition `2026.2`):
 
 | Tool | Purpose |
 |---|---|

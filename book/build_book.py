@@ -1,4 +1,4 @@
-"""Build The Enlng Book PDF (Edition 2026.1).
+"""Build The Enlng Book PDF (Edition 2026.2).
 
 Source files live in book/src/*.txt. Format (one chapter per file):
 
@@ -55,7 +55,7 @@ ENLNG = os.environ.get('ENLNG_BIN', os.path.join(ROOT, 'website', 'enlng.exe'))
 CACHE = os.path.join(HERE, '.runcache.json')
 OUT = os.path.join(HERE, 'out', 'enlangg_the_enlng.pdf')
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
-VERSION = '2026.1'
+VERSION = '2026.2'
 
 F = 'C:/Windows/Fonts/'
 pdfmetrics.registerFont(TTFont('Body', F + 'georgia.ttf'))
@@ -83,7 +83,7 @@ PART_DIVIDERS = {
     7: ('Part II', 'Abstractions, Modules & I/O', 'Chapters 7 to 12: text/regex/JSON, functions and closures, classes and MRO, errors and testing, modules and packages, files and OS.'),
     13: ('Part III', 'Systems, Concurrency, FFI & Ecosystem', 'Chapters 13 to 18: networking and HTTP, structured concurrency and AOT compilation, native C FFI, the standard library, EnlngDB and companion tools, debugger and LSP.'),
     19: ('Part IV', 'Algorithms & Case Study', 'Chapters 19 to 20: classic DSA patterns with Big-O guarantees and an end-to-end Log Sentinel analyzer.'),
-    21: ('Part V', 'Benchmarks, Safety & Limits', 'Chapter 21: verified 2026.1 benchmarks against CPython, sanitizer and fuzz guarantees, and exact implementation bounds.'),
+    21: ('Part V', 'Benchmarks, Safety & Limits', 'Chapter 21: verified 2026.2 benchmarks against CPython, sanitizer and fuzz guarantees, and exact implementation bounds.'),
     22: ('Part VI', 'Authoritative Appendices', 'Chapters 22 to 24: complete keyword and grammar tables, all C/prelude built-ins, CLI flags, and Python/C/JS migration.'),
 }
 

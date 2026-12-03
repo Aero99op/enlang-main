@@ -3034,12 +3034,12 @@ const BOOK_VOLUMES = {
     badge: 'MASTER SPECIFICATION',
     title: 'ENLANGG<br>THE ENLNG',
     author: 'Canonical Architecture Manual',
-    pagesPill: '169 Pages',
+    pagesPill: '173 Pages',
     spineTitle: 'ENLANGG: THE ENLNG',
-    spinePages: '169 PAGES',
+    spinePages: '173 PAGES',
     backBadge: 'CANONICAL SPECIFICATION',
     backTitle: 'THE ENLNG ARCHITECTURE',
-    backBlurb: 'The complete 169-page canonical manual for the English-syntax computing platform. Covers the grammar, the six domains and the standard library.',
+    backBlurb: 'The complete 173-page canonical manual for the English-syntax computing platform. Covers the grammar, the six domains and the standard library.',
     backFeatures: [
       '• No Python or Node Needed',
       '• 6 Isolated Tier Domains',
@@ -3050,21 +3050,21 @@ const BOOK_VOLUMES = {
     insideTitle: 'ENLANGG FOUNDATION',
     insideSubtitle: 'Plain-English Computing Architecture',
     insideSpec: 'SPEC-2026',
-    infoKicker: 'Canonical Volume · Edition 2026.1',
+    infoKicker: 'Canonical Volume · Edition 2026.2',
     infoHeading: 'The Definitive Language Manual: Enlangg Architecture',
-    infoDesc: 'The complete 169-page architectural treatise covering natural English grammar semantics, the six domains, the toolchain, and standard library references.',
+    infoDesc: 'The complete 173-page architectural treatise covering natural English grammar semantics, the six domains, the toolchain, and standard library references.',
     primaryDlHref: 'enlangg_the_enlng.pdf',
     primaryDlDownload: 'enlangg_the_enlng.pdf',
-    primaryDlText: 'Download PDF Book (475 KB)',
+    primaryDlText: 'Download PDF Book (483 KB)',
     meta: [
-      { val: '169', lbl: 'Master Pages' },
+      { val: '173', lbl: 'Master Pages' },
       { val: '24', lbl: 'Live Chapters' },
       { val: '100%', lbl: 'Standard Parity' }
     ],
     pages: [
       {
         chapter: 'PART I (CH 1-6)',
-        pages: 'pp. 4-48 / 169',
+        pages: 'pp. 4-48 / 173',
         badge: 'Core Architectural Philosophy',
         title: 'Plain-English Grammar',
         excerpt: 'Natural English syntax removes symbol friction. Programs run through a built-in Register VM or compile to C99.',
@@ -3073,7 +3073,7 @@ const BOOK_VOLUMES = {
       },
       {
         chapter: 'PART II (CH 7-12)',
-        pages: 'pp. 49-87 / 169',
+        pages: 'pp. 49-87 / 173',
         badge: 'Abstractions & I/O',
         title: 'Functions, OOP, Modules & I/O',
         excerpt: 'Dual-dialect functions, closures, C3 MRO inheritance, structured errors, package installs, and binary file I/O.',
@@ -3082,7 +3082,7 @@ const BOOK_VOLUMES = {
       },
       {
         chapter: 'PART III (CH 13-18)',
-        pages: 'pp. 88-123 / 169',
+        pages: 'pp. 88-124 / 173',
         badge: 'Systems, FFI & Toolchain',
         title: 'Threads, C FFI & 7-Tool Suite',
         excerpt: 'TCP/HTTP sockets, structured run together threads, direct C FFI via from "lib", all 12 lib modules, EnlngDB V5, and LSP.',
@@ -3091,7 +3091,7 @@ const BOOK_VOLUMES = {
       },
       {
         chapter: 'PART IV (CH 19-20)',
-        pages: 'pp. 124-142 / 169',
+        pages: 'pp. 125-144 / 173',
         badge: 'Algorithms & Production Case Study',
         title: 'DSA Patterns & Log Sentinel',
         excerpt: 'Two Sum, N-Queens, Dijkstra, 0/1 Knapsack, LRU Cache, and an end-to-end HTTP log analyzer walkthrough.',
@@ -3100,19 +3100,19 @@ const BOOK_VOLUMES = {
       },
       {
         chapter: 'PART V (CH 21)',
-        pages: 'pp. 143-148 / 169',
+        pages: 'pp. 145-150 / 173',
         badge: 'Benchmarks & Safety',
         title: 'Benchmarks, Fuzz & Bounds',
-        excerpt: 'Live v2026.1 benchmarks against CPython, ASan/UBSan + 602-case fuzz guarantees, and exact C99 runtime limits.',
+        excerpt: 'Live v2026.2 benchmarks against CPython, ASan/UBSan + fuzz safety guarantees, and exact C99 runtime limits.',
         snippet: '<span class="code-kw">type</span> <span class="code-val">enlng</span>\n<span class="code-kw">remember</span> <span class="code-id">scores</span> <span class="code-kw">as</span> [<span class="code-num">88</span>, <span class="code-num">94</span>, <span class="code-num">79</span>]\n<span class="code-kw">show</span> <span class="code-val">"Total:"</span> (<span class="code-kw">sum of</span> <span class="code-id">scores</span>)\n<span class="code-kw">show</span> <span class="code-val">"Top:"</span> (<span class="code-kw">highest of</span> <span class="code-id">scores</span>)',
         seal: 'Verified Safety Guarantees'
       },
       {
         chapter: 'PART VI (CH 22-24)',
-        pages: 'pp. 149-169 / 169',
+        pages: 'pp. 151-173 / 173',
         badge: 'Complete Specification Reference',
         title: 'Keywords, Built-ins & CLI',
-        excerpt: 'Authoritative C-extracted tables covering all lexer tokens, precedence levels, 167 core/prelude built-ins, and migration guides.',
+        excerpt: 'Authoritative C-extracted tables covering all lexer tokens, precedence levels, 173 C + 23 prelude built-ins, and migration guides.',
         snippet: '<span class="code-kw">type</span> <span class="code-val">enlng</span>\n<span class="code-kw">remember</span> <span class="code-id">count</span> <span class="code-kw">as</span> <span class="code-num">0</span>\n<span class="code-kw">while</span> <span class="code-id">count</span> &lt; <span class="code-num">3</span>:\n  <span class="code-id">count</span> <span class="code-kw">increases by</span> <span class="code-num">1</span>\n  <span class="code-kw">show</span> f<span class="code-val">"Step {count}"</span>',
         seal: 'Canonical Reference Index'
       }
