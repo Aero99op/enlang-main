@@ -42,7 +42,10 @@
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -4315,6 +4318,587 @@ static inline EnlngVal enlng_builtin_run_command(EnlngVal command) {
   return m;
 }
 
+/* exec_process(argv_list, stdin_text) -> {"code": int, "stdout": text, "stderr": text} */
+#define ENLNG_PROC_MAX_CAP ((size_t)64u * 1024u * 1024u)
+
+#if defined(_WIN32)
+typedef struct {
+  HANDLE hRead;
+  char *buf;
+  size_t len;
+  size_t cap;
+  int err;
+} EnlngWinPipeReader;
+
+static DWORD WINAPI enlng_win_pipe_reader_thread(LPVOID arg) {
+  EnlngWinPipeReader *r = (EnlngWinPipeReader *)arg;
+  char tmp[4096];
+  for (;;) {
+    DWORD got = 0;
+    BOOL ok = ReadFile(r->hRead, tmp, (DWORD)sizeof(tmp), &got, NULL);
+    if (!ok || got == 0)
+      break;
+    if (r->len < ENLNG_PROC_MAX_CAP) {
+      size_t take = (size_t)got;
+      if (take > ENLNG_PROC_MAX_CAP - r->len)
+        take = ENLNG_PROC_MAX_CAP - r->len;
+      if (r->len + take > r->cap) {
+        size_t ncap = r->cap ? r->cap * 2u : 4096u;
+        while (ncap < r->len + take) {
+          if (ncap > ENLNG_PROC_MAX_CAP / 2u) {
+            ncap = ENLNG_PROC_MAX_CAP;
+            break;
+          }
+          ncap *= 2u;
+        }
+        if (ncap > ENLNG_PROC_MAX_CAP)
+          ncap = ENLNG_PROC_MAX_CAP;
+        char *nb = (char *)realloc(r->buf, ncap);
+        if (!nb) {
+          r->err = 1;
+          break;
+        }
+        r->buf = nb;
+        r->cap = ncap;
+      }
+      memcpy(r->buf + r->len, tmp, take);
+      r->len += take;
+    }
+  }
+  return 0;
+}
+
+static inline int enlng_win_buf_push(char **buf, size_t *len, size_t *cap, char ch) {
+  if (*len + 1u >= *cap) {
+    size_t ncap = *cap ? *cap * 2u : 256u;
+    char *nb = (char *)realloc(*buf, ncap);
+    if (!nb)
+      return -1;
+    *buf = nb;
+    *cap = ncap;
+  }
+  (*buf)[(*len)++] = ch;
+  return 0;
+}
+
+static inline char *enlng_win_build_cmdline(EnlngList *argv_list) {
+  char *cmd = NULL;
+  size_t len = 0, cap = 0;
+  for (int i = 0; i < argv_list->count; i++) {
+    if (i > 0 && enlng_win_buf_push(&cmd, &len, &cap, ' ') != 0) {
+      free(cmd);
+      return NULL;
+    }
+    const char *a = argv_list->items[i].as.s;
+    size_t alen = strlen(a);
+    bool quote = (alen == 0);
+    for (size_t j = 0; j < alen && !quote; j++) {
+      char c = a[j];
+      if (c == ' ' || c == '\t' || c == '"' || c == '&' || c == '|' ||
+          c == '<' || c == '>' || c == '^')
+        quote = true;
+    }
+    if (!quote) {
+      for (size_t j = 0; j < alen; j++) {
+        if (enlng_win_buf_push(&cmd, &len, &cap, a[j]) != 0) {
+          free(cmd);
+          return NULL;
+        }
+      }
+      continue;
+    }
+    if (enlng_win_buf_push(&cmd, &len, &cap, '"') != 0) {
+      free(cmd);
+      return NULL;
+    }
+    for (size_t j = 0; j < alen; ) {
+      size_t bs = 0;
+      while (j < alen && a[j] == '\\') {
+        bs++;
+        j++;
+      }
+      if (j == alen) {
+        for (size_t k = 0; k < bs * 2u; k++) {
+          if (enlng_win_buf_push(&cmd, &len, &cap, '\\') != 0) {
+            free(cmd);
+            return NULL;
+          }
+        }
+        break;
+      } else if (a[j] == '"') {
+        for (size_t k = 0; k < bs * 2u + 1u; k++) {
+          if (enlng_win_buf_push(&cmd, &len, &cap, '\\') != 0) {
+            free(cmd);
+            return NULL;
+          }
+        }
+        if (enlng_win_buf_push(&cmd, &len, &cap, '"') != 0) {
+          free(cmd);
+          return NULL;
+        }
+        j++;
+      } else {
+        for (size_t k = 0; k < bs; k++) {
+          if (enlng_win_buf_push(&cmd, &len, &cap, '\\') != 0) {
+            free(cmd);
+            return NULL;
+          }
+        }
+        if (enlng_win_buf_push(&cmd, &len, &cap, a[j]) != 0) {
+          free(cmd);
+          return NULL;
+        }
+        j++;
+      }
+    }
+    if (enlng_win_buf_push(&cmd, &len, &cap, '"') != 0) {
+      free(cmd);
+      return NULL;
+    }
+  }
+  if (enlng_win_buf_push(&cmd, &len, &cap, '\0') != 0) {
+    free(cmd);
+    return NULL;
+  }
+  cmd[len - 1u] = '\0';
+  return cmd;
+}
+#elif !defined(__EMSCRIPTEN__)
+static inline int enlng_posix_append_pipe(int fd, char **buf, size_t *len,
+                                          size_t *cap, bool *eof_hit) {
+  char tmp[4096];
+  for (;;) {
+    ssize_t r = read(fd, tmp, sizeof(tmp));
+    if (r > 0) {
+      if (*len < ENLNG_PROC_MAX_CAP) {
+        size_t take = (size_t)r;
+        if (take > ENLNG_PROC_MAX_CAP - *len)
+          take = ENLNG_PROC_MAX_CAP - *len;
+        if (*len + take > *cap) {
+          size_t ncap = *cap ? *cap * 2u : 4096u;
+          while (ncap < *len + take) {
+            if (ncap > ENLNG_PROC_MAX_CAP / 2u) {
+              ncap = ENLNG_PROC_MAX_CAP;
+              break;
+            }
+            ncap *= 2u;
+          }
+          if (ncap > ENLNG_PROC_MAX_CAP)
+            ncap = ENLNG_PROC_MAX_CAP;
+          char *nb = (char *)realloc(*buf, ncap);
+          if (!nb)
+            return -1;
+          *buf = nb;
+          *cap = ncap;
+        }
+        memcpy(*buf + *len, tmp, take);
+        *len += take;
+      }
+    } else if (r == 0) {
+      *eof_hit = true;
+      return 0;
+    } else if (errno == EINTR) {
+      continue;
+    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      return 0;
+    } else {
+      *eof_hit = true;
+      return 0;
+    }
+  }
+}
+#endif
+
+static inline EnlngVal enlng_builtin_exec_process(EnlngVal argv_val,
+                                                  EnlngVal stdin_val) {
+  if (argv_val.type != ENLNG_VAL_LIST || !argv_val.as.l ||
+      argv_val.as.l->count <= 0)
+    enlng_throw("exec_process: argv_list must be a non-empty list of text.");
+  EnlngList *argv_list = argv_val.as.l;
+  for (int i = 0; i < argv_list->count; i++) {
+    EnlngVal item = argv_list->items[i];
+    if (item.type != ENLNG_VAL_STRING || !item.as.s)
+      enlng_throw("exec_process: every argv element must be text.");
+    if (enlng_str_len(item.as.s) != strlen(item.as.s))
+      enlng_throw("exec_process: argv element cannot contain NUL bytes.");
+    if (i == 0 && item.as.s[0] == '\0')
+      enlng_throw("exec_process: program name cannot be empty.");
+  }
+
+  const uint8_t *stdin_ptr = NULL;
+  size_t stdin_len = 0;
+  if (stdin_val.type == ENLNG_VAL_NULL) {
+    stdin_ptr = NULL;
+    stdin_len = 0;
+  } else if (stdin_val.type == ENLNG_VAL_STRING && stdin_val.as.s) {
+    stdin_ptr = (const uint8_t *)stdin_val.as.s;
+    stdin_len = enlng_str_len(stdin_val.as.s);
+  } else if (stdin_val.type == ENLNG_VAL_BYTES && stdin_val.as.bytes) {
+    stdin_ptr = stdin_val.as.bytes->data;
+    stdin_len = stdin_val.as.bytes->len;
+  } else {
+    enlng_throw("exec_process: stdin must be text, bytes, or null.");
+  }
+
+#if defined(__EMSCRIPTEN__)
+  (void)stdin_ptr;
+  (void)stdin_len;
+  enlng_throw("Subprocess execution is not available in the browser version.");
+  return enlng_make_null();
+#elif defined(_WIN32)
+  char *cmdline = enlng_win_build_cmdline(argv_list);
+  if (!cmdline)
+    enlng_out_of_memory(256u);
+
+  SECURITY_ATTRIBUTES sa;
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = NULL;
+  sa.bInheritHandle = TRUE;
+
+  HANDLE hInRd = NULL, hInWr = NULL;
+  HANDLE hOutRd = NULL, hOutWr = NULL;
+  HANDLE hErrRd = NULL, hErrWr = NULL;
+
+  if (!CreatePipe(&hInRd, &hInWr, &sa, 0) ||
+      !SetHandleInformation(hInWr, HANDLE_FLAG_INHERIT, 0) ||
+      !CreatePipe(&hOutRd, &hOutWr, &sa, 0) ||
+      !SetHandleInformation(hOutRd, HANDLE_FLAG_INHERIT, 0) ||
+      !CreatePipe(&hErrRd, &hErrWr, &sa, 0) ||
+      !SetHandleInformation(hErrRd, HANDLE_FLAG_INHERIT, 0)) {
+    if (hInRd) CloseHandle(hInRd);
+    if (hInWr) CloseHandle(hInWr);
+    if (hOutRd) CloseHandle(hOutRd);
+    if (hOutWr) CloseHandle(hOutWr);
+    if (hErrRd) CloseHandle(hErrRd);
+    if (hErrWr) CloseHandle(hErrWr);
+    free(cmdline);
+    enlng_throw("exec_process: failed to create pipes.");
+  }
+
+  STARTUPINFOA si;
+  PROCESS_INFORMATION pi;
+  memset(&si, 0, sizeof(si));
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = hInRd;
+  si.hStdOutput = hOutWr;
+  si.hStdError = hErrWr;
+  memset(&pi, 0, sizeof(pi));
+
+  fflush(stdout);
+  fflush(stderr);
+  BOOL created = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE,
+                                CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+  DWORD create_err = created ? 0 : GetLastError();
+  CloseHandle(hInRd);
+  CloseHandle(hOutWr);
+  CloseHandle(hErrWr);
+  free(cmdline);
+
+  if (!created) {
+    CloseHandle(hInWr);
+    CloseHandle(hOutRd);
+    CloseHandle(hErrRd);
+    char msg[300];
+    snprintf(msg, sizeof(msg), "exec_process: failed to launch '%s' (error %lu).",
+             argv_list->items[0].as.s, (unsigned long)create_err);
+    enlng_throw(msg);
+  }
+
+  EnlngWinPipeReader out_pb = {hOutRd, NULL, 0, 0, 0};
+  EnlngWinPipeReader err_pb = {hErrRd, NULL, 0, 0, 0};
+  HANDLE th_out = CreateThread(NULL, 65536u, enlng_win_pipe_reader_thread,
+                               &out_pb, 0, NULL);
+  HANDLE th_err = CreateThread(NULL, 65536u, enlng_win_pipe_reader_thread,
+                               &err_pb, 0, NULL);
+
+  enlng_wait_begin();
+  size_t written = 0;
+  while (written < stdin_len && stdin_ptr) {
+    size_t chunk = stdin_len - written;
+    if (chunk > 65536u)
+      chunk = 65536u;
+    DWORD wrote = 0;
+    if (!WriteFile(hInWr, stdin_ptr + written, (DWORD)chunk, &wrote, NULL) ||
+        wrote == 0) {
+      break;
+    }
+    written += (size_t)wrote;
+  }
+  CloseHandle(hInWr);
+
+  if (th_out) {
+    WaitForSingleObject(th_out, INFINITE);
+    CloseHandle(th_out);
+  } else {
+    enlng_win_pipe_reader_thread(&out_pb);
+  }
+  if (th_err) {
+    WaitForSingleObject(th_err, INFINITE);
+    CloseHandle(th_err);
+  } else {
+    enlng_win_pipe_reader_thread(&err_pb);
+  }
+  WaitForSingleObject(pi.hProcess, INFINITE);
+  enlng_wait_end();
+
+  DWORD exit_code = 0;
+  if (!GetExitCodeProcess(pi.hProcess, &exit_code))
+    exit_code = 1;
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  CloseHandle(hOutRd);
+  CloseHandle(hErrRd);
+
+  if (out_pb.err || err_pb.err) {
+    free(out_pb.buf);
+    free(err_pb.buf);
+    enlng_out_of_memory(4096u);
+  }
+
+  enlng_gc_hold++;
+  EnlngVal out_str = enlng_make_string_len(out_pb.buf ? out_pb.buf : "", out_pb.len);
+  EnlngVal err_str = enlng_make_string_len(err_pb.buf ? err_pb.buf : "", err_pb.len);
+  free(out_pb.buf);
+  free(err_pb.buf);
+  EnlngVal m = enlng_make_map(enlng_map_create());
+  enlng_map_set(m, "code", enlng_make_int((int64_t)(int32_t)exit_code));
+  enlng_map_set(m, "stdout", out_str);
+  enlng_map_set(m, "stderr", err_str);
+  enlng_gc_hold--;
+  return m;
+#else
+  int in_pipe[2] = {-1, -1};
+  int out_pipe[2] = {-1, -1};
+  int err_pipe[2] = {-1, -1};
+  int exec_pipe[2] = {-1, -1};
+
+  if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 ||
+      pipe(err_pipe) != 0 || pipe(exec_pipe) != 0) {
+    if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
+    if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+    if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+    if (exec_pipe[0] >= 0) { close(exec_pipe[0]); close(exec_pipe[1]); }
+    enlng_throw("exec_process: failed to create pipes.");
+  }
+  (void)fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC);
+
+  char **c_argv = (char **)malloc(sizeof(char *) * (size_t)(argv_list->count + 1));
+  if (!c_argv) {
+    close(in_pipe[0]); close(in_pipe[1]);
+    close(out_pipe[0]); close(out_pipe[1]);
+    close(err_pipe[0]); close(err_pipe[1]);
+    close(exec_pipe[0]); close(exec_pipe[1]);
+    enlng_out_of_memory(sizeof(char *) * (size_t)(argv_list->count + 1));
+  }
+  for (int i = 0; i < argv_list->count; i++)
+    c_argv[i] = argv_list->items[i].as.s;
+  c_argv[argv_list->count] = NULL;
+
+  fflush(NULL);
+  pid_t pid = fork();
+  if (pid < 0) {
+    free(c_argv);
+    close(in_pipe[0]); close(in_pipe[1]);
+    close(out_pipe[0]); close(out_pipe[1]);
+    close(err_pipe[0]); close(err_pipe[1]);
+    close(exec_pipe[0]); close(exec_pipe[1]);
+    enlng_throw("exec_process: fork failed.");
+  }
+
+  if (pid == 0) {
+    signal(SIGPIPE, SIG_DFL);
+    while (dup2(in_pipe[0], STDIN_FILENO) < 0 && errno == EINTR) {}
+    while (dup2(out_pipe[1], STDOUT_FILENO) < 0 && errno == EINTR) {}
+    while (dup2(err_pipe[1], STDERR_FILENO) < 0 && errno == EINTR) {}
+    close(in_pipe[0]); close(in_pipe[1]);
+    close(out_pipe[0]); close(out_pipe[1]);
+    close(err_pipe[0]); close(err_pipe[1]);
+    close(exec_pipe[0]);
+    execvp(c_argv[0], c_argv);
+    int child_err = errno;
+    ssize_t unused = write(exec_pipe[1], &child_err, sizeof(child_err));
+    (void)unused;
+    _exit(127);
+  }
+
+  free(c_argv);
+  close(in_pipe[0]);
+  close(out_pipe[1]);
+  close(err_pipe[1]);
+  close(exec_pipe[1]);
+
+  int exec_errno = 0;
+  ssize_t er = 0;
+  do {
+    er = read(exec_pipe[0], &exec_errno, sizeof(exec_errno));
+  } while (er < 0 && errno == EINTR);
+  close(exec_pipe[0]);
+
+  if (er > 0) {
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    close(in_pipe[1]);
+    close(out_pipe[0]);
+    close(err_pipe[0]);
+    char msg[300];
+    snprintf(msg, sizeof(msg), "exec_process: failed to launch '%s': %s.",
+             argv_list->items[0].as.s, strerror(exec_errno));
+    enlng_throw(msg);
+  }
+
+  int fl;
+  if ((fl = fcntl(in_pipe[1], F_GETFL, 0)) >= 0)
+    (void)fcntl(in_pipe[1], F_SETFL, fl | O_NONBLOCK);
+  if ((fl = fcntl(out_pipe[0], F_GETFL, 0)) >= 0)
+    (void)fcntl(out_pipe[0], F_SETFL, fl | O_NONBLOCK);
+  if ((fl = fcntl(err_pipe[0], F_GETFL, 0)) >= 0)
+    (void)fcntl(err_pipe[0], F_SETFL, fl | O_NONBLOCK);
+
+  int in_fd = in_pipe[1];
+  int out_fd = out_pipe[0];
+  int err_fd = err_pipe[0];
+  if (stdin_len == 0 || !stdin_ptr) {
+    close(in_fd);
+    in_fd = -1;
+  }
+
+  sigset_t sp_set, old_set;
+  sigemptyset(&sp_set);
+  sigaddset(&sp_set, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &sp_set, &old_set);
+
+  char *out_buf = NULL, *err_buf = NULL;
+  size_t out_len = 0, out_cap = 0;
+  size_t err_len = 0, err_cap = 0;
+  size_t written = 0;
+  int oom = 0;
+
+  enlng_wait_begin();
+  while (in_fd >= 0 || out_fd >= 0 || err_fd >= 0) {
+    struct pollfd pfds[3];
+    nfds_t nfds = 0;
+    int idx_in = -1, idx_out = -1, idx_err = -1;
+    if (in_fd >= 0) {
+      idx_in = (int)nfds;
+      pfds[nfds].fd = in_fd;
+      pfds[nfds].events = POLLOUT;
+      pfds[nfds].revents = 0;
+      nfds++;
+    }
+    if (out_fd >= 0) {
+      idx_out = (int)nfds;
+      pfds[nfds].fd = out_fd;
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      nfds++;
+    }
+    if (err_fd >= 0) {
+      idx_err = (int)nfds;
+      pfds[nfds].fd = err_fd;
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      nfds++;
+    }
+    int pr = poll(pfds, nfds, -1);
+    if (pr < 0) {
+      if (errno == EINTR)
+        continue;
+      break;
+    }
+    if (idx_in >= 0 && pfds[idx_in].revents != 0) {
+      if (pfds[idx_in].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        close(in_fd);
+        in_fd = -1;
+      } else if (pfds[idx_in].revents & POLLOUT) {
+        while (written < stdin_len) {
+          ssize_t w = write(in_fd, stdin_ptr + written, stdin_len - written);
+          if (w > 0) {
+            written += (size_t)w;
+          } else if (w < 0 && errno == EINTR) {
+            continue;
+          } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+          } else {
+            close(in_fd);
+            in_fd = -1;
+            break;
+          }
+        }
+        if (in_fd >= 0 && written >= stdin_len) {
+          close(in_fd);
+          in_fd = -1;
+        }
+      }
+    }
+    if (idx_out >= 0 && pfds[idx_out].revents != 0) {
+      bool eof = false;
+      if (enlng_posix_append_pipe(out_fd, &out_buf, &out_len, &out_cap, &eof) != 0) {
+        oom = 1;
+        close(out_fd);
+        out_fd = -1;
+      } else if (eof || (pfds[idx_out].revents & (POLLHUP | POLLERR | POLLNVAL))) {
+        if (!eof) {
+          (void)enlng_posix_append_pipe(out_fd, &out_buf, &out_len, &out_cap, &eof);
+        }
+        close(out_fd);
+        out_fd = -1;
+      }
+    }
+    if (idx_err >= 0 && pfds[idx_err].revents != 0) {
+      bool eof = false;
+      if (enlng_posix_append_pipe(err_fd, &err_buf, &err_len, &err_cap, &eof) != 0) {
+        oom = 1;
+        close(err_fd);
+        err_fd = -1;
+      } else if (eof || (pfds[idx_err].revents & (POLLHUP | POLLERR | POLLNVAL))) {
+        if (!eof) {
+          (void)enlng_posix_append_pipe(err_fd, &err_buf, &err_len, &err_cap, &eof);
+        }
+        close(err_fd);
+        err_fd = -1;
+      }
+    }
+  }
+  if (in_fd >= 0) close(in_fd);
+  if (out_fd >= 0) close(out_fd);
+  if (err_fd >= 0) close(err_fd);
+
+  int st = 0;
+  while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+  enlng_wait_end();
+
+  sigset_t pending;
+  sigemptyset(&pending);
+  if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) &&
+      !sigismember(&old_set, SIGPIPE)) {
+    int sig = 0;
+    (void)sigwait(&sp_set, &sig);
+  }
+  pthread_sigmask(SIG_SETMASK, &old_set, NULL);
+
+  if (oom) {
+    free(out_buf);
+    free(err_buf);
+    enlng_out_of_memory(4096u);
+  }
+
+  int code = WIFEXITED(st) ? WEXITSTATUS(st)
+                           : (WIFSIGNALED(st) ? 128 + WTERMSIG(st) : -1);
+  enlng_gc_hold++;
+  EnlngVal out_str = enlng_make_string_len(out_buf ? out_buf : "", out_len);
+  EnlngVal err_str = enlng_make_string_len(err_buf ? err_buf : "", err_len);
+  free(out_buf);
+  free(err_buf);
+  EnlngVal m = enlng_make_map(enlng_map_create());
+  enlng_map_set(m, "code", enlng_make_int((int64_t)code));
+  enlng_map_set(m, "stdout", out_str);
+  enlng_map_set(m, "stderr", err_str);
+  enlng_gc_hold--;
+  return m;
+#endif
+}
+
 /* --- The web: http_get(url), http_post(url, body) ---
    These use the curl program, which comes with Windows 10 and later, macOS
    and most Linux systems. The result is {"status": 200, "body": "..."}. */
@@ -7034,8 +7618,8 @@ static inline EnlngVal enlng_builtin_run_together(EnlngVal fns) {
   X(regex_find, 2) X(regex_find_all, 2) X(regex_groups, 2)                    \
   X(regex_replace, 3) X(regex_split, 2) X(format_time, 2) X(date_parts, 1)    \
   X(make_time, 1) X(is_folder, 1) X(list_folder, 1) X(make_folder, 1)         \
-  X(delete_file, 1) X(rename_file, 2) X(run_command, 1) X(http_get, 1)        \
-  X(http_post, 2) ENLNG_MORE_BUILTINS2(X)
+  X(delete_file, 1) X(rename_file, 2) X(run_command, 1) X(exec_process, 2)    \
+  X(http_get, 1) X(http_post, 2) ENLNG_MORE_BUILTINS2(X)
 
 /* --- The table of built-ins ---------------------------------------------
    One row per built-in: its name and how many inputs it takes. The
