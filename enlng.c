@@ -17,4 +17,5 @@
 #include "src/enlng_vm.c"
 #include "src/enlng_interp.c"
 #include "src/enlng_lsp.c"
+#include "src/enlng_fmt.c"
 #include "src/enlng_main.c"

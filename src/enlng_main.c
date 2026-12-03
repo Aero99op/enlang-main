@@ -70,6 +70,7 @@ static void print_help(void) {
     printf("  enlng remove <name>                 Remove a package\n");
     printf("  enlng packages                      List the installed packages\n");
     printf("  enlng lsp                           Editor help over LSP: errors, hover, completion, go to definition\n");
+    printf("  enlng fmt [--check] <file.enlng>    Format an Enlang source file (or check formatting)\n");
     printf("  enlng debug <file.enlng>            Step through a program, with breakpoints and values\n");
     printf("  enlng emit-c <file.enlng>           Emit generated ANSI C99 source code to stdout\n");
     printf("  enlng <file.enlng>                  Direct run\n");
@@ -512,6 +513,7 @@ int main(int argc, char* argv[]) {
     }
 
     if (strcmp(argv[1], "lsp") == 0) return enlng_lsp();
+    if (strcmp(argv[1], "fmt") == 0) return enlng_fmt_cmd(argc, argv);
 
     if (strcmp(argv[1], "add") == 0) {
         if (argc < 3) { fprintf(stderr, "[ENLANG ERROR] Say what to add: enlng add <folder, file or git address> [name]\n"); return 1; }
