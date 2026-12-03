@@ -11858,7 +11858,7 @@ static inline void *enlng_ffi_sym(const char *lib, const char *sym) {
   ENLNG_FFI_X6_3(M, b5, 0) ENLNG_FFI_X6_3(M, b5, 1)
 #define ENLNG_FFI_X6(M) ENLNG_FFI_X6_4(M, 0) ENLNG_FFI_X6_4(M, 1)
 
-/* Register-bank mixed {double, float} packing with 6 int64_t register slots */
+/* Register-bank mixed {double, float} packing with 6/7/8 int64_t slots */
 #define ENLNG_FFI_FT0 double
 #define ENLNG_FFI_FT1 float
 #define ENLNG_FFI_FV0(i) dbank[i]
@@ -11867,52 +11867,100 @@ static inline void *enlng_ffi_sym(const char *lib, const char *sym) {
   int64_t, int64_t, int64_t, int64_t, int64_t, int64_t
 #define ENLNG_FFI_6I_VALS                                                      \
   ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5]
+#define ENLNG_FFI_7I_TYPES ENLNG_FFI_6I_TYPES, int64_t
+#define ENLNG_FFI_7I_VALS ENLNG_FFI_6I_VALS, ibank[6]
+#define ENLNG_FFI_8I_TYPES ENLNG_FFI_7I_TYPES, int64_t
+#define ENLNG_FFI_8I_VALS ENLNG_FFI_7I_VALS, ibank[7]
 
-#define ENLNG_FFI_FB2(b1, b0)                                                  \
+#define ENLNG_FFI_FB2N(IPFX, b1, b0)                                           \
   case (((b1) << 1) | (b0)):                                                   \
     ENLNG_FFI_CALL_CASE(                                                       \
-        ret_type, fn, (ENLNG_FFI_6I_TYPES, ENLNG_FFI_FT##b0, ENLNG_FFI_FT##b1),\
-        (ENLNG_FFI_6I_VALS, ENLNG_FFI_FV##b0(0), ENLNG_FFI_FV##b1(1)));        \
+        ret_type, fn, (IPFX##_TYPES, ENLNG_FFI_FT##b0, ENLNG_FFI_FT##b1),      \
+        (IPFX##_VALS, ENLNG_FFI_FV##b0(0), ENLNG_FFI_FV##b1(1)));              \
     break;
-#define ENLNG_FFI_FB3(b2, b1, b0)                                              \
+#define ENLNG_FFI_FB3N(IPFX, b2, b1, b0)                                       \
   case (((b2) << 2) | ((b1) << 1) | (b0)):                                     \
     ENLNG_FFI_CALL_CASE(                                                       \
         ret_type, fn,                                                          \
-        (ENLNG_FFI_6I_TYPES, ENLNG_FFI_FT##b0, ENLNG_FFI_FT##b1,               \
-         ENLNG_FFI_FT##b2),                                                    \
-        (ENLNG_FFI_6I_VALS, ENLNG_FFI_FV##b0(0), ENLNG_FFI_FV##b1(1),          \
+        (IPFX##_TYPES, ENLNG_FFI_FT##b0, ENLNG_FFI_FT##b1, ENLNG_FFI_FT##b2),  \
+        (IPFX##_VALS, ENLNG_FFI_FV##b0(0), ENLNG_FFI_FV##b1(1),                \
          ENLNG_FFI_FV##b2(2)));                                                \
     break;
-#define ENLNG_FFI_FB4(b3, b2, b1, b0)                                          \
+#define ENLNG_FFI_FB4N(IPFX, b3, b2, b1, b0)                                   \
   case (((b3) << 3) | ((b2) << 2) | ((b1) << 1) | (b0)):                       \
     ENLNG_FFI_CALL_CASE(                                                       \
         ret_type, fn,                                                          \
-        (ENLNG_FFI_6I_TYPES, ENLNG_FFI_FT##b0, ENLNG_FFI_FT##b1,               \
-         ENLNG_FFI_FT##b2, ENLNG_FFI_FT##b3),                                  \
-        (ENLNG_FFI_6I_VALS, ENLNG_FFI_FV##b0(0), ENLNG_FFI_FV##b1(1),          \
+        (IPFX##_TYPES, ENLNG_FFI_FT##b0, ENLNG_FFI_FT##b1, ENLNG_FFI_FT##b2,   \
+         ENLNG_FFI_FT##b3),                                                    \
+        (IPFX##_VALS, ENLNG_FFI_FV##b0(0), ENLNG_FFI_FV##b1(1),                \
          ENLNG_FFI_FV##b2(2), ENLNG_FFI_FV##b3(3)));                           \
     break;
-#define ENLNG_FFI_FB5(b4, b3, b2, b1, b0)                                      \
+#define ENLNG_FFI_FB5N(IPFX, b4, b3, b2, b1, b0)                               \
   case (((b4) << 4) | ((b3) << 3) | ((b2) << 2) | ((b1) << 1) | (b0)):         \
     ENLNG_FFI_CALL_CASE(                                                       \
         ret_type, fn,                                                          \
-        (ENLNG_FFI_6I_TYPES, ENLNG_FFI_FT##b0, ENLNG_FFI_FT##b1,               \
-         ENLNG_FFI_FT##b2, ENLNG_FFI_FT##b3, ENLNG_FFI_FT##b4),                \
-        (ENLNG_FFI_6I_VALS, ENLNG_FFI_FV##b0(0), ENLNG_FFI_FV##b1(1),          \
+        (IPFX##_TYPES, ENLNG_FFI_FT##b0, ENLNG_FFI_FT##b1, ENLNG_FFI_FT##b2,   \
+         ENLNG_FFI_FT##b3, ENLNG_FFI_FT##b4),                                  \
+        (IPFX##_VALS, ENLNG_FFI_FV##b0(0), ENLNG_FFI_FV##b1(1),                \
          ENLNG_FFI_FV##b2(2), ENLNG_FFI_FV##b3(3), ENLNG_FFI_FV##b4(4)));      \
     break;
-#define ENLNG_FFI_FB6(b5, b4, b3, b2, b1, b0)                                  \
+#define ENLNG_FFI_FB6N(IPFX, b5, b4, b3, b2, b1, b0)                           \
   case (((b5) << 5) | ((b4) << 4) | ((b3) << 3) | ((b2) << 2) | ((b1) << 1) |  \
         (b0)):                                                                 \
     ENLNG_FFI_CALL_CASE(                                                       \
         ret_type, fn,                                                          \
-        (ENLNG_FFI_6I_TYPES, ENLNG_FFI_FT##b0, ENLNG_FFI_FT##b1,               \
-         ENLNG_FFI_FT##b2, ENLNG_FFI_FT##b3, ENLNG_FFI_FT##b4,               \
-         ENLNG_FFI_FT##b5),                                                    \
-        (ENLNG_FFI_6I_VALS, ENLNG_FFI_FV##b0(0), ENLNG_FFI_FV##b1(1),          \
+        (IPFX##_TYPES, ENLNG_FFI_FT##b0, ENLNG_FFI_FT##b1, ENLNG_FFI_FT##b2,   \
+         ENLNG_FFI_FT##b3, ENLNG_FFI_FT##b4, ENLNG_FFI_FT##b5),                \
+        (IPFX##_VALS, ENLNG_FFI_FV##b0(0), ENLNG_FFI_FV##b1(1),                \
          ENLNG_FFI_FV##b2(2), ENLNG_FFI_FV##b3(3), ENLNG_FFI_FV##b4(4),        \
          ENLNG_FFI_FV##b5(5)));                                                \
     break;
+
+#define ENLNG_FFI_FB2_6(b1, b0) ENLNG_FFI_FB2N(ENLNG_FFI_6I, b1, b0)
+#define ENLNG_FFI_FB3_6(b2, b1, b0) ENLNG_FFI_FB3N(ENLNG_FFI_6I, b2, b1, b0)
+#define ENLNG_FFI_FB4_6(b3, b2, b1, b0)                                        \
+  ENLNG_FFI_FB4N(ENLNG_FFI_6I, b3, b2, b1, b0)
+#define ENLNG_FFI_FB5_6(b4, b3, b2, b1, b0)                                    \
+  ENLNG_FFI_FB5N(ENLNG_FFI_6I, b4, b3, b2, b1, b0)
+#define ENLNG_FFI_FB6_6(b5, b4, b3, b2, b1, b0)                                \
+  ENLNG_FFI_FB6N(ENLNG_FFI_6I, b5, b4, b3, b2, b1, b0)
+
+#define ENLNG_FFI_FB2_7(b1, b0) ENLNG_FFI_FB2N(ENLNG_FFI_7I, b1, b0)
+#define ENLNG_FFI_FB3_7(b2, b1, b0) ENLNG_FFI_FB3N(ENLNG_FFI_7I, b2, b1, b0)
+#define ENLNG_FFI_FB4_7(b3, b2, b1, b0)                                        \
+  ENLNG_FFI_FB4N(ENLNG_FFI_7I, b3, b2, b1, b0)
+#define ENLNG_FFI_FB5_7(b4, b3, b2, b1, b0)                                    \
+  ENLNG_FFI_FB5N(ENLNG_FFI_7I, b4, b3, b2, b1, b0)
+#define ENLNG_FFI_FB6_7(b5, b4, b3, b2, b1, b0)                                \
+  ENLNG_FFI_FB6N(ENLNG_FFI_7I, b5, b4, b3, b2, b1, b0)
+
+#define ENLNG_FFI_FB2_8(b1, b0) ENLNG_FFI_FB2N(ENLNG_FFI_8I, b1, b0)
+#define ENLNG_FFI_FB3_8(b2, b1, b0) ENLNG_FFI_FB3N(ENLNG_FFI_8I, b2, b1, b0)
+#define ENLNG_FFI_FB4_8(b3, b2, b1, b0)                                        \
+  ENLNG_FFI_FB4N(ENLNG_FFI_8I, b3, b2, b1, b0)
+#define ENLNG_FFI_FB5_8(b4, b3, b2, b1, b0)                                    \
+  ENLNG_FFI_FB5N(ENLNG_FFI_8I, b4, b3, b2, b1, b0)
+#define ENLNG_FFI_FB6_8(b5, b4, b3, b2, b1, b0)                                \
+  ENLNG_FFI_FB6N(ENLNG_FFI_8I, b5, b4, b3, b2, b1, b0)
+
+#define ENLNG_FFI_FB_SWITCH(IPFX_SUF)                                          \
+  switch (nf) {                                                                \
+  case 2:                                                                      \
+    switch (fpmask) { ENLNG_FFI_X2(ENLNG_FFI_FB2_##IPFX_SUF) }                 \
+    break;                                                                     \
+  case 3:                                                                      \
+    switch (fpmask) { ENLNG_FFI_X3(ENLNG_FFI_FB3_##IPFX_SUF) }                 \
+    break;                                                                     \
+  case 4:                                                                      \
+    switch (fpmask) { ENLNG_FFI_X4(ENLNG_FFI_FB4_##IPFX_SUF) }                 \
+    break;                                                                     \
+  case 5:                                                                      \
+    switch (fpmask) { ENLNG_FFI_X5(ENLNG_FFI_FB5_##IPFX_SUF) }                 \
+    break;                                                                     \
+  case 6:                                                                      \
+    switch (fpmask) { ENLNG_FFI_X6(ENLNG_FFI_FB6_##IPFX_SUF) }                 \
+    break;                                                                     \
+  }
 #define ENLNG_FFI_X2_0(M, b1) M(b1, 0) M(b1, 1)
 #define ENLNG_FFI_X2(M) ENLNG_FFI_X2_0(M, 0) ENLNG_FFI_X2_0(M, 1)
 #define ENLNG_FFI_X3_0(M, b2, b1) M(b2, b1, 0) M(b2, b1, 1)
@@ -12365,7 +12413,7 @@ static inline EnlngVal enlng_ffi_call(const char *lib, const char *sym, int argc
       switch (fmask) { ENLNG_FFI_X6(ENLNG_FFI_S6) }
       break;
     }
-  } else if (ni <= 6 && nf <= 6) {
+  } else if (ni <= 8 && nf <= 6) {
     if (nf32 == 0) {
       switch ((ni << 4) | nf) {
       case 0x11: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, double), (ibank[0], dbank[0]));
@@ -12404,6 +12452,15 @@ static inline EnlngVal enlng_ffi_call(const char *lib, const char *sym, int argc
       case 0x64: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double, double, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], dbank[0], dbank[1], dbank[2], dbank[3]));
       case 0x65: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double, double, double, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], dbank[0], dbank[1], dbank[2], dbank[3], dbank[4]));
       case 0x66: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double, double, double, double, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], dbank[0], dbank[1], dbank[2], dbank[3], dbank[4], dbank[5]));
+      case 0x71: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, double), (ENLNG_FFI_7I_VALS, dbank[0]));
+      case 0x72: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, double, double), (ENLNG_FFI_7I_VALS, dbank[0], dbank[1]));
+      case 0x73: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, double, double, double), (ENLNG_FFI_7I_VALS, dbank[0], dbank[1], dbank[2]));
+      case 0x74: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, double, double, double, double), (ENLNG_FFI_7I_VALS, dbank[0], dbank[1], dbank[2], dbank[3]));
+      case 0x75: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, double, double, double, double, double), (ENLNG_FFI_7I_VALS, dbank[0], dbank[1], dbank[2], dbank[3], dbank[4]));
+      case 0x81: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, double), (ENLNG_FFI_8I_VALS, dbank[0]));
+      case 0x82: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, double, double), (ENLNG_FFI_8I_VALS, dbank[0], dbank[1]));
+      case 0x83: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, double, double, double), (ENLNG_FFI_8I_VALS, dbank[0], dbank[1], dbank[2]));
+      case 0x84: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, double, double, double, double), (ENLNG_FFI_8I_VALS, dbank[0], dbank[1], dbank[2], dbank[3]));
       }
     } else if (nf64 == 0) {
       switch ((ni << 4) | nf) {
@@ -12443,28 +12500,27 @@ static inline EnlngVal enlng_ffi_call(const char *lib, const char *sym, int argc
       case 0x64: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, float, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], fbank[0], fbank[1], fbank[2], fbank[3]));
       case 0x65: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, float, float, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], fbank[0], fbank[1], fbank[2], fbank[3], fbank[4]));
       case 0x66: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, float, float, float, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], fbank[0], fbank[1], fbank[2], fbank[3], fbank[4], fbank[5]));
+      case 0x71: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, float), (ENLNG_FFI_7I_VALS, fbank[0]));
+      case 0x72: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, float, float), (ENLNG_FFI_7I_VALS, fbank[0], fbank[1]));
+      case 0x73: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, float, float, float), (ENLNG_FFI_7I_VALS, fbank[0], fbank[1], fbank[2]));
+      case 0x74: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, float, float, float, float), (ENLNG_FFI_7I_VALS, fbank[0], fbank[1], fbank[2], fbank[3]));
+      case 0x75: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, float, float, float, float, float), (ENLNG_FFI_7I_VALS, fbank[0], fbank[1], fbank[2], fbank[3], fbank[4]));
+      case 0x81: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, float), (ENLNG_FFI_8I_VALS, fbank[0]));
+      case 0x82: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, float, float), (ENLNG_FFI_8I_VALS, fbank[0], fbank[1]));
+      case 0x83: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, float, float, float), (ENLNG_FFI_8I_VALS, fbank[0], fbank[1], fbank[2]));
+      case 0x84: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, float, float, float, float), (ENLNG_FFI_8I_VALS, fbank[0], fbank[1], fbank[2], fbank[3]));
       }
     } else {
       unsigned fpmask = 0;
       for (int i = 0; i < nf; i++)
         if (fkind[i])
           fpmask |= (1u << i);
-      switch (nf) {
-      case 2:
-        switch (fpmask) { ENLNG_FFI_X2(ENLNG_FFI_FB2) }
-        break;
-      case 3:
-        switch (fpmask) { ENLNG_FFI_X3(ENLNG_FFI_FB3) }
-        break;
-      case 4:
-        switch (fpmask) { ENLNG_FFI_X4(ENLNG_FFI_FB4) }
-        break;
-      case 5:
-        switch (fpmask) { ENLNG_FFI_X5(ENLNG_FFI_FB5) }
-        break;
-      case 6:
-        switch (fpmask) { ENLNG_FFI_X6(ENLNG_FFI_FB6) }
-        break;
+      if (ni <= 6) {
+        ENLNG_FFI_FB_SWITCH(6)
+      } else if (ni == 7) {
+        ENLNG_FFI_FB_SWITCH(7)
+      } else {
+        ENLNG_FFI_FB_SWITCH(8)
       }
     }
   } else {
