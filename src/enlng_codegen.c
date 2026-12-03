@@ -3213,7 +3213,7 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
        "}\n"
        "static inline bool enlng_u_mod(int64_t a, int64_t b, int64_t *out) {\n"
        "    if (b == 0 || (a == INT64_MIN && b == -1)) return false;\n"
-       "    *out = a % b;\n"
+       "    *out = a %% b;\n"
        "    return true;\n"
        "}\n\n");
 
