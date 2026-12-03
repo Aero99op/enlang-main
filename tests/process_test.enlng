@@ -3,6 +3,9 @@ type enlng
 # Milestone 3 Verification Suite: Safe Subprocess Execution (exec_process)
 
 function find_enlng_bin:
+    remember eb as env("ENLNG_BIN")
+    when eb is not null and len(eb) > 0:
+        give eb
     when os_name() is "windows":
         when file_exists("enlng.exe"):
             give "enlng.exe"
