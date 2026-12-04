@@ -4167,14 +4167,12 @@ static void vm_exec(VM *vm, int entry_fp) {
 
   TARGET(OP_MAP_SET_KEY) {
     VM_SAVE_IP();
-    const char *ks = consts[code[ip].u.r.b].as.s;
-    enlng_map_set_len(regs[code[ip].a], ks, enlng_str_len(ks), regs[code[ip].u.r.c]);
+    enlng_map_set_val(regs[code[ip].a], consts[code[ip].u.r.b], regs[code[ip].u.r.c]);
     DISPATCH_NEXT();
   }
 
   TARGET(OP_MAP_GET_STR) {
-    const char *ks = consts[code[ip].u.r.c].as.s;
-    regs[code[ip].a] = enlng_map_get_len(regs[code[ip].u.r.b], ks, enlng_str_len(ks));
+    regs[code[ip].a] = enlng_map_get_val(regs[code[ip].u.r.b], consts[code[ip].u.r.c]);
     DISPATCH_NEXT();
   }
 
@@ -4189,7 +4187,7 @@ static void vm_exec(VM *vm, int entry_fp) {
       DISPATCH_NEXT();
     }
     if (__builtin_expect(c.type == ENLNG_VAL_MAP && k.type == ENLNG_VAL_STRING && k.as.s, 0)) {
-      regs[code[ip].a] = enlng_map_get_len(c, k.as.s, enlng_str_len(k.as.s));
+      regs[code[ip].a] = enlng_map_get_val(c, k);
       DISPATCH_NEXT();
     }
     VM_SAVE_IP();
@@ -4213,7 +4211,7 @@ static void vm_exec(VM *vm, int entry_fp) {
     }
     if (__builtin_expect(c.type == ENLNG_VAL_MAP && k.type == ENLNG_VAL_STRING && k.as.s, 0)) {
       VM_SAVE_IP();
-      enlng_map_set_len(c, k.as.s, enlng_str_len(k.as.s), v);
+      enlng_map_set_val(c, k, v);
       DISPATCH_NEXT();
     }
     VM_SAVE_IP();

@@ -354,10 +354,14 @@ static inline EnlngStrHdr *enlng_str_hdr(const char *s) {
 }
 
 static inline size_t enlng_str_len(const char *s) {
-  if (!s)
+  return s ? strlen(s) : 0;
+}
+
+static inline size_t enlng_str_val_len(EnlngVal v) {
+  if (v.type != ENLNG_VAL_STRING || !v.as.s)
     return 0;
-  EnlngStrHdr *h = enlng_str_hdr(s);
-  return h ? (size_t)h->len : strlen(s);
+  EnlngStrHdr *h = enlng_str_hdr(v.as.s);
+  return h ? (size_t)h->len : strlen(v.as.s);
 }
 
 static inline void enlng_str_mark_shared(EnlngVal v) {
@@ -1185,18 +1189,12 @@ static inline EnlngVal enlng_map_get_hashed(EnlngVal v, const char *key,
 }
 
 static inline EnlngVal enlng_map_get_len(EnlngVal v, const char *key, size_t klen) {
-  EnlngStrHdr *kh = enlng_str_hdr(key);
-  uint32_t h = kh ? enlng_str_hash_hdr(kh, key, klen) : enlng_hash_str_len(key, klen);
-  return enlng_map_get_hashed(v, key, klen, h);
+  return enlng_map_get_hashed(v, key, klen, enlng_hash_str_len(key, klen));
 }
 
 static inline EnlngVal enlng_map_get(EnlngVal v, const char *key) {
   if (!key)
     return enlng_make_null();
-  EnlngStrHdr *kh = enlng_str_hdr(key);
-  if (kh)
-    return enlng_map_get_hashed(v, key, (size_t)kh->len,
-                                enlng_str_hash_hdr(kh, key, (size_t)kh->len));
   return enlng_map_get_len(v, key, strlen(key));
 }
 
@@ -1252,20 +1250,12 @@ static inline void enlng_map_set_hashed(EnlngVal v, const char *key, size_t klen
 }
 
 static inline void enlng_map_set_len(EnlngVal v, const char *key, size_t klen, EnlngVal item) {
-  EnlngStrHdr *kh = enlng_str_hdr(key);
-  uint32_t h = kh ? enlng_str_hash_hdr(kh, key, klen) : enlng_hash_str_len(key, klen);
-  enlng_map_set_hashed(v, key, klen, h, item);
+  enlng_map_set_hashed(v, key, klen, enlng_hash_str_len(key, klen), item);
 }
 
 static inline void enlng_map_set(EnlngVal v, const char *key, EnlngVal item) {
   if (!key)
     return;
-  EnlngStrHdr *kh = enlng_str_hdr(key);
-  if (kh) {
-    enlng_map_set_hashed(v, key, (size_t)kh->len,
-                         enlng_str_hash_hdr(kh, key, (size_t)kh->len), item);
-    return;
-  }
   enlng_map_set_len(v, key, strlen(key), item);
 }
 
@@ -1287,19 +1277,40 @@ static inline bool enlng_map_has_hashed(EnlngVal v, const char *key, size_t klen
 }
 
 static inline bool enlng_map_has_len(EnlngVal v, const char *key, size_t klen) {
-  EnlngStrHdr *kh = enlng_str_hdr(key);
-  uint32_t h = kh ? enlng_str_hash_hdr(kh, key, klen) : enlng_hash_str_len(key, klen);
-  return enlng_map_has_hashed(v, key, klen, h);
+  return enlng_map_has_hashed(v, key, klen, enlng_hash_str_len(key, klen));
 }
 
 static inline bool enlng_map_has(EnlngVal v, const char *key) {
   if (!key)
     return false;
-  EnlngStrHdr *kh = enlng_str_hdr(key);
-  if (kh)
-    return enlng_map_has_hashed(v, key, (size_t)kh->len,
-                                enlng_str_hash_hdr(kh, key, (size_t)kh->len));
   return enlng_map_has_len(v, key, strlen(key));
+}
+
+static inline EnlngVal enlng_map_get_val(EnlngVal m, EnlngVal kv) {
+  if (kv.type != ENLNG_VAL_STRING || !kv.as.s)
+    return enlng_make_null();
+  EnlngStrHdr *kh = enlng_str_hdr(kv.as.s);
+  size_t kl = kh ? (size_t)kh->len : strlen(kv.as.s);
+  uint32_t h = kh ? enlng_str_hash_hdr(kh, kv.as.s, kl) : enlng_hash_str_len(kv.as.s, kl);
+  return enlng_map_get_hashed(m, kv.as.s, kl, h);
+}
+
+static inline void enlng_map_set_val(EnlngVal m, EnlngVal kv, EnlngVal item) {
+  if (kv.type != ENLNG_VAL_STRING || !kv.as.s)
+    return;
+  EnlngStrHdr *kh = enlng_str_hdr(kv.as.s);
+  size_t kl = kh ? (size_t)kh->len : strlen(kv.as.s);
+  uint32_t h = kh ? enlng_str_hash_hdr(kh, kv.as.s, kl) : enlng_hash_str_len(kv.as.s, kl);
+  enlng_map_set_hashed(m, kv.as.s, kl, h, item);
+}
+
+static inline bool enlng_map_has_val(EnlngVal m, EnlngVal kv) {
+  if (kv.type != ENLNG_VAL_STRING || !kv.as.s)
+    return false;
+  EnlngStrHdr *kh = enlng_str_hdr(kv.as.s);
+  size_t kl = kh ? (size_t)kh->len : strlen(kv.as.s);
+  uint32_t h = kh ? enlng_str_hash_hdr(kh, kv.as.s, kl) : enlng_hash_str_len(kv.as.s, kl);
+  return enlng_map_has_hashed(m, kv.as.s, kl, h);
 }
 
 static inline EnlngVal enlng_map_keys(EnlngVal v) {
@@ -1736,7 +1747,7 @@ static inline bool enlng_list_set_i64_fast(EnlngVal v, int64_t idx, int64_t val)
 static inline EnlngVal enlng_container_get(EnlngVal c, EnlngVal key) {
   if (c.type == ENLNG_VAL_MAP) {
     if (key.type == ENLNG_VAL_STRING)
-      return key.as.s ? enlng_map_get_len(c, key.as.s, enlng_str_len(key.as.s)) : enlng_make_null();
+      return key.as.s ? enlng_map_get_val(c, key) : enlng_make_null();
     char buf[32];
     size_t kl;
     const char *ks = enlng_i64_to_str(enlng_val_to_int(key), buf, &kl);
@@ -1765,7 +1776,7 @@ static inline void enlng_container_set(EnlngVal c, EnlngVal key, EnlngVal val) {
   if (c.type == ENLNG_VAL_MAP) {
     if (key.type == ENLNG_VAL_STRING) {
       if (key.as.s)
-        enlng_map_set_len(c, key.as.s, enlng_str_len(key.as.s), val);
+        enlng_map_set_val(c, key, val);
     } else {
       char buf[32];
       size_t kl;
@@ -2366,7 +2377,7 @@ static inline EnlngVal enlng_val_add(EnlngVal a, EnlngVal b) {
     size_t la, lb;
     if (a.type == ENLNG_VAL_STRING && a.as.s) {
       sa = a.as.s;
-      la = enlng_str_len(sa);
+      la = enlng_str_val_len(a);
     } else if (a.type == ENLNG_VAL_INT) {
       sa = enlng_i64_to_str(a.as.i, buf_a, &la);
     } else {
@@ -2375,7 +2386,7 @@ static inline EnlngVal enlng_val_add(EnlngVal a, EnlngVal b) {
     }
     if (b.type == ENLNG_VAL_STRING && b.as.s) {
       sb = b.as.s;
-      lb = enlng_str_len(sb);
+      lb = enlng_str_val_len(b);
     } else if (b.type == ENLNG_VAL_INT) {
       sb = enlng_i64_to_str(b.as.i, buf_b, &lb);
     } else {
