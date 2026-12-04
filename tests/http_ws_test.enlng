@@ -1,0 +1,374 @@
+type enlng
+
+# Wave 2 Milestone 3 Verification Suite: SHA-1, HTTP/1.1 Server, Router,
+# Middleware, Static Traversal Guard, Multipart, SSE, & Full RFC 6455 WebSockets
+
+function get_temp_root:
+    remember t as env("TEMP")
+    when t is null or len(t) is 0:
+        t = env("TMPDIR")
+    when t is null or len(t) is 0:
+        t = "/tmp"
+    give t
+
+function recv_http_ka_resp with sock, expected_substr:
+    remember buf as ""
+    repeat 40 times:
+        remember chunk as net_receive(sock)
+        when len(chunk) is 0:
+            stop
+        buf = buf + chunk
+        when contains(buf, "\r\n\r\n") and contains(buf, expected_substr):
+            stop
+    give buf
+
+function mw_inject_header with req, next:
+    remember h as req["headers"]
+    remember tag as "none"
+    when has_key(h, "x-client"):
+        tag = h["x-client"]
+    req["mw_tag"] = tag
+    remember res as next(req)
+    when res is a map and has_key(res, "status"):
+        remember rh as {}
+        when has_key(res, "headers") and res["headers"] is a map:
+            rh = res["headers"]
+        rh["X-Middleware"] = "enlng-w2:" + tag
+        res["headers"] = rh
+        give res
+    give {"status": 200, "headers": {"X-Middleware": "enlng-w2:" + tag}, "body": res}
+
+function handle_ping with req:
+    give "pong:" + req["mw_tag"]
+
+function handle_user with req:
+    remember p as req["params"]
+    remember q as req["query"]
+    remember role as "guest"
+    when has_key(q, "role"):
+        role = q["role"]
+    give {"id": p["id"], "role": role, "path": req["path"], "raw": req["raw_path"]}
+
+function handle_files_wild with req:
+    give "wild:" + req["params"]["*"]
+
+function handle_echo_json with req:
+    remember parsed as from_json(req["body"])
+    give {"status": 201, "body": {"ok": true, "echo": parsed, "blen": bytes_len(req["body_bytes"])}}
+
+function handle_chunked_in with req:
+    give {"len": len(req["body"]), "body": req["body"]}
+
+function handle_sse_stream with req:
+    remember ev1 as http_sse_format("tick", "alpha", "1")
+    remember ev2 as http_sse_format("msg", "lineA\nlineB", "2")
+    give {"status": 200, "headers": {"Content-Type": "text/event-stream"}, "stream": [ev1, ev2]}
+
+function handle_ws_route with req:
+    remember ws as ws_upgrade(req["conn"], req["headers"])
+    repeat 20 times:
+        remember msg as ws_recv(ws)
+        when msg["type"] is "close":
+            ws_close(ws, msg["code"], msg["data"])
+            stop
+        when msg["type"] is "text":
+            ws_send_text(ws, "echo:" + msg["data"])
+        otherwise when msg["type"] is "bytes":
+            ws_send_bytes(ws, msg["data"])
+
+function run_raw_ws_server with raw_srv:
+    remember rdy as net_poll([raw_srv], 4000)
+    check that len(rdy) is 1
+    remember conn as net_accept(raw_srv)
+    net_set_timeout(conn, 4000)
+    remember raw_req as ""
+    repeat 20 times:
+        remember chunk as net_receive(conn)
+        when len(chunk) is 0:
+            stop
+        raw_req = raw_req + chunk
+        when contains(raw_req, "\r\n\r\n"):
+            stop
+    remember ws as ws_upgrade(conn, raw_req)
+    remember m as ws_recv(ws)
+    check that m["type"] is "text"
+    check that m["data"] is "raw-hello"
+    ws_send_text(ws, "raw-ack")
+    remember m2 as ws_recv(ws)
+    check that m2["type"] is "close"
+    ws_close(ws, 1000, "bye")
+    give true
+
+function run_raw_ws_client with port:
+    remember ws as ws_connect("ws://127.0.0.1:" + to_text(port) + "/raw", null)
+    ws_send_text(ws, "raw-hello")
+    remember reply as ws_recv(ws)
+    check that reply["type"] is "text"
+    check that reply["data"] is "raw-ack"
+    ws_close(ws, 1000, "bye")
+    give true
+
+test "sha1 RFC 3174 vectors for text and bytes":
+    check that sha1("") is "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    check that sha1(bytes_new(0)) is "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    check that sha1("abc") is "a9993e364706816aba3e25717850c26c9cd0d89d"
+    check that sha1(bytes_from_text("abc")) is "a9993e364706816aba3e25717850c26c9cd0d89d"
+    check that sha1("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") is "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+    check that len(sha1(bytes_from_hex("00010200ff"))) is 40
+
+    remember bad_type as false
+    try:
+        remember z as sha1(123)
+    on error as err:
+        bad_type = true
+    check that bad_type is true
+
+test "parse_multipart binary-safe with NUL bytes and http_sse_format":
+    remember ct as "multipart/form-data; boundary=\"Bnd_42\""
+    remember bin_part as bytes_from_hex("00ff004142007f")
+    remember head1 as bytes_from_text("--Bnd_42\r\nContent-Disposition: form-data; name=\"field1\"\r\n\r\nhello-field\r\n--Bnd_42\r\nContent-Disposition: form-data; name=\"binfile\"; filename=\"raw.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    remember tail1 as bytes_from_text("\r\n--Bnd_42--\r\n")
+    remember mp_body as bytes_concat(bytes_concat(head1, bin_part), tail1)
+
+    remember parts as parse_multipart(ct, mp_body)
+    check that len(parts) is 2
+    check that parts[0]["name"] is "field1"
+    check that parts[0]["filename"] is null
+    check that bytes_to_text(parts[0]["data"]) is "hello-field"
+
+    check that parts[1]["name"] is "binfile"
+    check that parts[1]["filename"] is "raw.bin"
+    check that parts[1]["content_type"] is "application/octet-stream"
+    check that type_of(parts[1]["data"]) is "bytes"
+    check that bytes_len(parts[1]["data"]) is 7
+    check that bytes_to_hex(parts[1]["data"]) is "00ff004142007f"
+
+    remember sse_single as http_sse_format("ping", "ok", "7")
+    check that sse_single is "event: ping\nid: 7\ndata: ok\n\n"
+    remember sse_multi as http_sse_format("msg", "line1\nline2", null)
+    check that sse_multi is "event: msg\ndata: line1\ndata: line2\n\n"
+
+test "HTTP/1.1 router, params, query, middleware, JSON, chunked, Keep-Alive, and SSE":
+    remember srv as http_server_new()
+    check that http_use(srv, mw_inject_header) is true
+    check that http_route(srv, "get", "/ping", handle_ping) is true
+    check that http_route(srv, "GET", "/users/:id", handle_user) is true
+    check that http_route(srv, "GET", "/files/*", handle_files_wild) is true
+    check that http_route(srv, "POST", "/echo-json", handle_echo_json) is true
+    check that http_route(srv, "POST", "/chunked-in", handle_chunked_in) is true
+    check that http_route(srv, "GET", "/events", handle_sse_stream) is true
+
+    remember port as http_server_start(srv, 0)
+    try:
+        check that port > 0
+        check that http_server_port(srv) is port
+
+        remember base as "http://127.0.0.1:" + to_text(port)
+
+        remember r1 as http_request("GET", base + "/ping", {"X-Client": "cli1"}, "", 4000)
+        check that r1["status"] is 200
+        check that r1["body"] is "pong:cli1"
+        check that r1["headers"]["x-middleware"] is "enlng-w2:cli1"
+
+        remember r2 as http_request("GET", base + "/users/42?role=admin&extra=1", {"X-Client": "u"}, "", 4000)
+        check that r2["status"] is 200
+        remember ujson as from_json(r2["body"])
+        check that ujson["id"] is "42"
+        check that ujson["role"] is "admin"
+        check that ujson["path"] is "/users/42"
+        check that ujson["raw"] is "/users/42?role=admin&extra=1"
+
+        remember r3 as http_request("GET", base + "/files/a/b/c.txt", {}, "", 4000)
+        check that r3["status"] is 200
+        check that r3["body"] is "wild:a/b/c.txt"
+
+        remember r4 as http_request("POST", base + "/echo-json", {}, {"k": "v", "n": 7}, 4000)
+        check that r4["status"] is 201
+        remember j4 as from_json(r4["body"])
+        check that j4["ok"] is true
+        check that j4["echo"]["k"] is "v"
+        check that j4["echo"]["n"] is 7
+        check that j4["blen"] > 0
+
+        remember r5 as http_request("GET", base + "/missing", {}, "", 4000)
+        check that r5["status"] is 404
+
+        remember r_sse as http_request("GET", base + "/events", {}, "", 4000)
+        check that r_sse["status"] is 200
+        check that contains(r_sse["body"], "event: tick\nid: 1\ndata: alpha\n\n") is true
+        check that contains(r_sse["body"], "event: msg\nid: 2\ndata: lineA\ndata: lineB\n\n") is true
+
+        # Keep-Alive reuse + Transfer-Encoding: chunked request body over single TCP socket
+        remember ka as net_connect("127.0.0.1", port)
+        try:
+            net_set_timeout(ka, 4000)
+            net_send("GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Client: ka1\r\n\r\n", ka)
+            remember resp1 as recv_http_ka_resp(ka, "pong:ka1")
+            check that contains(resp1, "200 OK") is true
+            check that contains(resp1, "pong:ka1") is true
+
+            net_send("POST /chunked-in HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", ka)
+            remember resp2 as recv_http_ka_resp(ka, "hello world")
+            check that contains(resp2, "200 OK") is true
+            check that contains(resp2, "hello world") is true
+        on error as err:
+            net_close(ka)
+            fail err
+        net_close(ka)
+    on error as err:
+        http_server_stop(srv)
+        fail err
+    check that http_server_stop(srv) is true
+
+test "static file serving, MIME types, HEAD, and path traversal rejection":
+    remember root as get_temp_root()
+    remember stamp as to_text(time_ms())
+    remember base_dir as path_join(root, "enlng_static_" + stamp)
+    remember pub_dir as path_join(base_dir, "pub")
+    make_folder(base_dir)
+    make_folder(pub_dir)
+    remember secret_file as path_join(base_dir, "secret.txt")
+    remember hello_file as path_join(pub_dir, "hello.txt")
+    remember js_file as path_join(pub_dir, "app.js")
+    remember wasm_file as path_join(pub_dir, "mod.wasm")
+    write_file(secret_file, "TOP_SECRET_OUTSIDE")
+    write_file(hello_file, "hello static!")
+    write_file(js_file, "console.log(1);")
+    bytes_write_file(bytes_from_hex("0061736d01000000"), wasm_file)
+    remember srv as http_server_new()
+    check that http_serve_static(srv, "/static", pub_dir) is true
+    remember port as http_server_start(srv, 0)
+    try:
+        remember base as "http://127.0.0.1:" + to_text(port)
+
+        remember g_txt as http_request("GET", base + "/static/hello.txt", {}, "", 4000)
+        check that g_txt["status"] is 200
+        check that g_txt["body"] is "hello static!"
+        check that contains(g_txt["headers"]["content-type"], "text/plain") is true
+
+        remember g_js as http_request("GET", base + "/static/app.js", {}, "", 4000)
+        check that g_js["status"] is 200
+        check that contains(g_js["headers"]["content-type"], "javascript") is true
+
+        remember g_wasm as http_request("GET", base + "/static/mod.wasm", {}, "", 4000)
+        check that g_wasm["status"] is 200
+        check that g_wasm["headers"]["content-type"] is "application/wasm"
+
+        remember h_txt as http_request("HEAD", base + "/static/hello.txt", {}, "", 4000)
+        check that h_txt["status"] is 200
+        check that h_txt["body"] is ""
+        check that h_txt["headers"]["content-length"] is "13"
+
+        remember g_miss as http_request("GET", base + "/static/does_not_exist.txt", {}, "", 4000)
+        check that g_miss["status"] is 404
+
+        # Traversal attacks over raw TCP so nothing normalizes "../" or "\" or "%00"
+        remember attacks as ["/static/../secret.txt", "/static/%2e%2e/secret.txt", "/static/..\\secret.txt", "/static/hello%00.txt"]
+        for each atk in attacks:
+            remember s as net_connect("127.0.0.1", port)
+            try:
+                net_set_timeout(s, 4000)
+                net_send("GET " + atk + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", s)
+                remember resp as recv_http_ka_resp(s, "HTTP/1.1")
+                remember blocked as contains(resp, "403 Forbidden") or contains(resp, "404 Not Found")
+                check that blocked is true
+                check that contains(resp, "TOP_SECRET_OUTSIDE") is false
+            on error as err:
+                net_close(s)
+                fail err
+            net_close(s)
+    on error as err:
+        http_server_stop(srv)
+        try:
+            delete_file(secret_file)
+            delete_file(hello_file)
+            delete_file(js_file)
+            delete_file(wasm_file)
+        on error as e2:
+            remember ignored2 as e2
+        fail err
+    http_server_stop(srv)
+    try:
+        delete_file(secret_file)
+        delete_file(hello_file)
+        delete_file(js_file)
+        delete_file(wasm_file)
+    on error as e:
+        remember ignored as e
+
+test "RFC 6455 WebSocket server/client text, binary, 4096B, 70000B, ping/pong, close":
+    remember srv as http_server_new()
+    check that http_route(srv, "GET", "/ws", handle_ws_route) is true
+    remember port as http_server_start(srv, 0)
+
+    remember ws as ws_connect("ws://127.0.0.1:" + to_text(port) + "/ws", {"X-WS-Test": "ok"})
+    try:
+        ws_send_text(ws, "hello-ws")
+        remember r_txt as ws_recv(ws)
+        check that r_txt["type"] is "text"
+        check that r_txt["data"] is "echo:hello-ws"
+
+        remember bin_in as bytes_from_hex("00010200fffe")
+        ws_send_bytes(ws, bin_in)
+        remember r_bin as ws_recv(ws)
+        check that r_bin["type"] is "bytes"
+        check that bytes_to_hex(r_bin["data"]) is "00010200fffe"
+
+        # 4096-byte payload (16-bit extended frame length 126)
+        remember big4k as pad_right("", 4096, "A")
+        ws_send_text(ws, big4k)
+        remember r_4k as ws_recv(ws)
+        check that r_4k["type"] is "text"
+        check that r_4k["data"] is "echo:" + big4k
+
+        # 70000-byte payload (64-bit extended frame length 127)
+        remember big70k as bytes_new(70000)
+        bytes_set(big70k, 0, 171)
+        bytes_set(big70k, 35000, 0)
+        bytes_set(big70k, 69999, 205)
+        ws_send_bytes(ws, big70k)
+        remember r_70k as ws_recv(ws)
+        check that r_70k["type"] is "bytes"
+        check that bytes_len(r_70k["data"]) is 70000
+        check that bytes_get(r_70k["data"], 0) is 171
+        check that bytes_get(r_70k["data"], 35000) is 0
+        check that bytes_get(r_70k["data"], 69999) is 205
+
+        # Ping -> auto-Pong
+        ws_ping(ws, "hb-1")
+        remember r_pong as ws_recv(ws)
+        check that r_pong["type"] is "pong"
+        check that bytes_to_text(r_pong["data"]) is "hb-1"
+
+        ws_close(ws, 1000, "client-done")
+    on error as err:
+        try:
+            ws_close(ws, 1001, "err")
+        on error as e2:
+            remember ig as e2
+        http_server_stop(srv)
+        fail err
+    http_server_stop(srv)
+
+test "RFC 6455 ws_upgrade on standalone net_listen/net_accept":
+    remember p as 19450
+    remember raw_srv as -1
+    repeat 50 times:
+        try:
+            raw_srv = net_listen(p)
+            stop
+        on error as err:
+            p increases by 1
+    check that raw_srv >= 0
+    try:
+        run together:
+            remember s_ok as run_raw_ws_server(raw_srv)
+            remember c_ok as run_raw_ws_client(p)
+        check that s_ok is true
+        check that c_ok is true
+    on error as err:
+        net_close(raw_srv)
+        fail err
+    net_close(raw_srv)
+
+show "http_ws_test.enlng complete"

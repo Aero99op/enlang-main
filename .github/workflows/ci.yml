@@ -128,7 +128,7 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="/tmp/asan-stage/bin:$PATH"
-          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng tests/ffi_v2_test.enlng tests/crypto_v2_test.enlng tests/compress_formats_test.enlng tests/os_pkg_test.enlng; do
+          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng tests/ffi_v2_test.enlng tests/crypto_v2_test.enlng tests/compress_formats_test.enlng tests/os_pkg_test.enlng tests/concurrency_test.enlng tests/async_reactor_test.enlng tests/http_ws_test.enlng tests/tls_test.enlng; do
             echo "=== ASan VM: $t ==="
             /tmp/asan-stage/bin/enlng test "$t"
             echo "=== ASan --native: $t ==="
@@ -307,7 +307,7 @@ jobs:
           export ENLNG_BIN="$PAR/bin/enlng"
           export PATH="$PAR/bin:$PATH"
           python3 tests/test_interp_parity.py "$PAR/bin/enlng"
-          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng tests/ffi_v2_test.enlng tests/crypto_v2_test.enlng tests/compress_formats_test.enlng tests/os_pkg_test.enlng; do
+          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng tests/ffi_v2_test.enlng tests/crypto_v2_test.enlng tests/compress_formats_test.enlng tests/os_pkg_test.enlng tests/concurrency_test.enlng tests/async_reactor_test.enlng tests/http_ws_test.enlng tests/tls_test.enlng; do
             echo "=== 2026.2 VM: $t ==="
             "$PAR/bin/enlng" test "$t"
             echo "=== 2026.2 --native: $t ==="
@@ -576,7 +576,7 @@ jobs:
           export ENLNG_BIN="$PAR/bin/enlng"
           export PATH="$PAR/bin:$PATH"
           python3 tests/test_interp_parity.py "$PAR/bin/enlng"
-          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng tests/ffi_v2_test.enlng tests/crypto_v2_test.enlng tests/compress_formats_test.enlng tests/os_pkg_test.enlng; do
+          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng tests/ffi_v2_test.enlng tests/crypto_v2_test.enlng tests/compress_formats_test.enlng tests/os_pkg_test.enlng tests/concurrency_test.enlng tests/async_reactor_test.enlng tests/http_ws_test.enlng tests/tls_test.enlng; do
             echo "=== 2026.2 VM: $t ==="
             "$PAR/bin/enlng" test "$t"
             echo "=== 2026.2 --native: $t ==="
@@ -733,7 +733,11 @@ jobs:
             'tests/ffi_v2_test.enlng',
             'tests/crypto_v2_test.enlng',
             'tests/compress_formats_test.enlng',
-            'tests/os_pkg_test.enlng'
+            'tests/os_pkg_test.enlng',
+            'tests/concurrency_test.enlng',
+            'tests/async_reactor_test.enlng',
+            'tests/http_ws_test.enlng',
+            'tests/tls_test.enlng'
           )
           foreach ($t in $suites) {
             Write-Host "=== Windows VM: $t ==="

@@ -96,24 +96,7 @@ static void ipush_frame(Interp *it, IFrame *f) {
 /* Free everything the program can no longer reach. Runs only at the start
    of a statement, when every live value is in a frame, on the root stack,
    or about to be returned. */
-/* Every Interp running now: the program's, and one for each thread of a
-   run together block. */
-static Interp *g_live[256];
-static int g_nlive = 0;
-
-static void ilive_add(Interp *it) {
-  if (g_nlive < (int)(sizeof(g_live) / sizeof(g_live[0])))
-    g_live[g_nlive++] = it;
-}
-
-static void ilive_remove(Interp *it) {
-  for (int i = 0; i < g_nlive; i++)
-    if (g_live[i] == it) {
-      g_live[i] = g_live[--g_nlive];
-      return;
-    }
-}
-
+/* Every Interp running now is registered with the unified STW thread registry. */
 static void igc_mark(Interp *it) {
   for (int i = 0; i < it->nframes; i++) {
     IFrame *f = it->frames[i];
@@ -125,15 +108,15 @@ static void igc_mark(Interp *it) {
   enlng_gc_mark_val(it->ret);
 }
 
+static void interp_mark_thread_roots(void *ctx) {
+  Interp *it = (Interp *)ctx;
+  if (it)
+    igc_mark(it);
+}
+
 static void igc(Interp *it) {
-  igc_mark(it);
-  for (int i = 0; i < g_nlive; i++)
-    if (g_live[i] != it)
-      igc_mark(g_live[i]);
-  for (int i = 0; i < enlng_gc_nextra; i++)
-    enlng_gc_mark_val(enlng_gc_extra[i]);
-  enlng_gc_mark_runtime_roots();
-  enlng_gc_sweep();
+  (void)it;
+  enlng_gc_collect_stw();
 }
 
 static void ifail(Interp *it, int line, const char *fmt, ...) {
@@ -687,12 +670,23 @@ static EnlngVal icall(Interp *it, IFrame *f, ASTNode *n) {
 
   if (!it->failed) {
     /* The functions of a program never change while it runs, so each call
-     * site looks its function up once. */
+     * site looks its function up once (acquire/release for thread safety). */
+#if defined(__GNUC__) || defined(__clang__)
+    ASTNode *fn = NULL;
+    if (!__atomic_load_n(&n->as.call_expr.resolved, __ATOMIC_ACQUIRE)) {
+      fn = n->as.call_expr.builtin_only ? NULL : ifind_func(it, name);
+      __atomic_store_n(&n->as.call_expr.fn, fn, __ATOMIC_RELAXED);
+      __atomic_store_n(&n->as.call_expr.resolved, true, __ATOMIC_RELEASE);
+    } else {
+      fn = __atomic_load_n(&n->as.call_expr.fn, __ATOMIC_RELAXED);
+    }
+#else
     if (!n->as.call_expr.resolved) {
       n->as.call_expr.fn = n->as.call_expr.builtin_only ? NULL : ifind_func(it, name);
       n->as.call_expr.resolved = true;
     }
     ASTNode *fn = n->as.call_expr.fn;
+#endif
     EnlngFunc *held = NULL;
     /* No function has this name: a name that holds a function can be called,
      * as in apply(inc, 1) where apply calls g(x). */
@@ -992,6 +986,7 @@ static int itry_run(Interp *it, IFrame *f, ASTNode *n, int *code, char *msg,
   int saved_tmp = it->ntmp, saved_frames = it->nframes;
   int saved_trace = enlng_trace_depth();
   int saved_defers = f->defer_n;
+  EnlngRootFrame * volatile saved_roots = enlng_native_roots;
   if (base >= ENLNG_MAX_TRY) {
     ifail(it, n->line, "Too many 'try' blocks inside each other.");
     return 0;
@@ -1016,6 +1011,7 @@ static int itry_run(Interp *it, IFrame *f, ASTNode *n, int *code, char *msg,
     return 0;
   }
   enlng_try_stack.eg_depth = base;
+  enlng_native_roots = saved_roots;
   snprintf(msg, msgsz, "%s", enlng_try_stack.eg_msg);
   for (int fi = it->nframes - 1; fi >= saved_frames; fi--) {
     IFrame *uf = it->frames[fi];
@@ -1052,6 +1048,7 @@ static int iexec(Interp *it, IFrame *f, ASTNode *n) {
   enlng_trace_set_line(n->line);
   if (g_dbg.on)
     dbg_check(it, f, n);
+  enlng_gc_safepoint();
   if (enlng_gc_due())
     igc(it);
   if (enlng_sig_pending_mask != 0)
@@ -1440,16 +1437,22 @@ static EnlngVal interp_thread_call(EnlngVal f, char *err, size_t errsz, int *fai
   t.source = m->source;
   t.globals = m->globals;
   t.line = m->line;
+  Interp *prev_hook = g_hook_interp;
   g_hook_interp = &t;
-  ilive_add(&t);
+  t.ret = f;
+  EnlngThread *th = enlng_thread_register(interp_mark_thread_roots, &t);
   EnlngVal r = enlng_make_null();
   int saved_trace = enlng_trace_depth();
+  EnlngRootFrame * volatile saved_roots = enlng_native_roots;
   enlng_trace_restore(0);
   enlng_try_stack.eg_depth = 1;
   if (setjmp(enlng_try_stack.eg_jb[0]) == 0)
     r = icall_value(&t, f.as.fn, NULL, 0, t.line);
-  else
+  else {
+    enlng_native_roots = saved_roots;
     ifail(&t, t.line, "%s", enlng_try_stack.eg_msg);
+  }
+  enlng_native_roots = saved_roots;
   enlng_try_stack.eg_depth = 0;
   enlng_trace_restore(saved_trace);
   if (t.failed) {
@@ -1457,7 +1460,10 @@ static EnlngVal interp_thread_call(EnlngVal f, char *err, size_t errsz, int *fai
     snprintf(err, errsz, "%s", t.err);
     r = enlng_make_null();
   }
-  ilive_remove(&t);
+  t.ret = r;
+  enlng_thread_publish_ret(r);
+  enlng_thread_unregister(th);
+  g_hook_interp = prev_hook;
   free(t.frames);
   free(t.tmp);
   return r;
@@ -1474,6 +1480,7 @@ static EnlngVal interp_call_hook(EnlngVal f, int argc, EnlngVal *a) {
   bool *saved_sorted = it->sorted;
   int saved_line = it->line;
   int saved_trace = enlng_trace_depth();
+  EnlngRootFrame * volatile saved_roots = enlng_native_roots;
   int base = enlng_try_stack.eg_depth;
   if (base < ENLNG_MAX_TRY) {
     enlng_try_stack.eg_depth = base + 1;
@@ -1489,6 +1496,7 @@ static EnlngVal interp_call_hook(EnlngVal f, int argc, EnlngVal *a) {
         it->depth = saved_depth;
         it->sorted = saved_sorted;
         it->line = saved_line;
+        enlng_native_roots = saved_roots;
         enlng_trace_restore(saved_trace);
         enlng_throw(msg);
       }
@@ -1501,6 +1509,7 @@ static EnlngVal interp_call_hook(EnlngVal f, int argc, EnlngVal *a) {
     it->depth = saved_depth;
     it->sorted = saved_sorted;
     it->line = saved_line;
+    enlng_native_roots = saved_roots;
     enlng_trace_restore(saved_trace);
     enlng_throw(enlng_try_stack.eg_msg);
   }
@@ -1517,7 +1526,6 @@ static int interp_main(InterpJob *job) {
   memset(&it, 0, sizeof(it));
   g_hook_interp = &it;
   g_main_interp = &it;
-  ilive_add(&it);
   enlng_call_hook = interp_call_hook;
   enlng_thread_call_hook = interp_thread_call;
   it.prog = job->prog;
@@ -1530,6 +1538,7 @@ static int interp_main(InterpJob *job) {
   IFrame top = {0};
   it.globals = &top;
   ipush_frame(&it, &top);
+  EnlngThread *th = enlng_thread_register(interp_mark_thread_roots, &it);
   ASTNode *p = job->prog;
   /* An error the runtime throws outside any `try` (such as "a" minus 1)
    * comes back here, so it is reported with its line like any other. */
@@ -1557,6 +1566,9 @@ static int interp_main(InterpJob *job) {
     if (!it.failed)
       it.failed = saved_failed;
   }
+  enlng_thread_unregister(th);
+  g_hook_interp = NULL;
+  g_main_interp = NULL;
   enlng_trace_restore(0);
   free(top.defers);
   free(top.v);
@@ -1636,7 +1648,6 @@ static int repl_main(void) {
   memset(&it, 0, sizeof(it));
   g_hook_interp = &it;
   g_main_interp = &it;
-  ilive_add(&it);
   enlng_call_hook = interp_call_hook;
   enlng_thread_call_hook = interp_thread_call;
   it.file = "input";
@@ -1644,6 +1655,7 @@ static int repl_main(void) {
   IFrame top = {0};
   it.globals = &top;
   ipush_frame(&it, &top);
+  EnlngThread *th = enlng_thread_register(interp_mark_thread_roots, &it);
 
   size_t cap = 4096, len = 0;
   char *src = (char *)malloc(cap);
@@ -1716,6 +1728,7 @@ static int repl_main(void) {
       if (prog->as.program.statements[i] &&
           prog->as.program.statements[i]->type != AST_FUNCTION)
         total++;
+    EnlngRootFrame * volatile saved_roots = enlng_native_roots;
     enlng_try_stack.eg_depth = 1;
     if (setjmp(enlng_try_stack.eg_jb[0]) == 0) {
       for (int i = 0; i < prog->as.program.count && !it.failed; i++) {
@@ -1738,8 +1751,10 @@ static int repl_main(void) {
         ran = idx;
       }
     } else {
+      enlng_native_roots = saved_roots;
       ifail(&it, it.line, "%s", enlng_try_stack.eg_msg);
     }
+    enlng_native_roots = saved_roots;
     enlng_try_stack.eg_depth = 0;
     fflush(stdout);
     if (it.failed) {
@@ -1758,6 +1773,9 @@ static int repl_main(void) {
     }
     free(input);
   }
+  enlng_thread_unregister(th);
+  g_hook_interp = NULL;
+  g_main_interp = NULL;
   printf("\n");
   return 0;
 }

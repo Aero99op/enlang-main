@@ -1,0 +1,305 @@
+type enlng
+
+# Wave 2 Milestone 1 Verification Suite:
+# True Multi-Core No-GIL + STW Safepoint GC + Channels/Mutex/Atomics/Task Pool
+
+test "cpu_count returns a positive whole number":
+    remember cpus as cpu_count()
+    check that cpus is a number
+    check that cpus >= 1
+
+test "atomic_new, load, store, cas, and 4-thread atomic_add exact total":
+    remember a as atomic_new(10)
+    check that atomic_load(a) is 10
+    atomic_store(a, 42)
+    check that atomic_load(a) is 42
+    check that atomic_cas(a, 99, 100) is false
+    check that atomic_load(a) is 42
+    check that atomic_cas(a, 42, 0) is true
+    check that atomic_load(a) is 0
+
+    remember per_thread as 250
+    remember worker as function():
+        for i from 1 to per_thread:
+            atomic_add(a, 1)
+        give true
+
+    run together:
+        remember r1 as worker()
+        remember r2 as worker()
+        remember r3 as worker()
+        remember r4 as worker()
+    check that [r1, r2, r3, r4] is [true, true, true, true]
+    check that atomic_load(a) is 1000
+
+test "mutex_new, mutex_lock, and defer mutex_unlock under 4-thread contention":
+    remember m as mutex_new()
+    remember shared as {"sum": 0, "count": 0}
+
+    remember guarded_inc as function with delta:
+        mutex_lock(m)
+        defer mutex_unlock(m)
+        shared["sum"] = shared["sum"] + delta
+        shared["count"] = shared["count"] + 1
+        when delta is 0:
+            fail "intentional guarded error"
+
+    # Verify defer mutex_unlock releases mutex even when an error is thrown
+    remember caught as ""
+    try:
+        guarded_inc(0)
+    on error as err:
+        caught = err
+    check that contains(caught, "intentional guarded error") is true
+    check that shared["count"] is 1
+
+    # Re-lock after error to confirm defer unlocked it, then unlock
+    mutex_lock(m)
+    shared["sum"] = 0
+    shared["count"] = 0
+    mutex_unlock(m)
+
+    remember worker as function():
+        for i from 1 to 100:
+            guarded_inc(i)
+        give true
+
+    remember tasks as []
+    for t from 1 to 4:
+        append(tasks, spawn_task(worker))
+    remember joined as await_all(tasks)
+    check that joined is [true, true, true, true]
+    # Sum(1..100) = 5050; 4 threads => 20200, count => 400
+    check that shared["count"] is 400
+    check that shared["sum"] is 20200
+
+test "unbounded and bounded producer/consumer channels, try_recv, and close":
+    remember ch as channel(0)
+    remember r0 as channel_try_recv(ch)
+    check that r0["ok"] is false
+    check that r0["closed"] is false
+
+    remember producer as function():
+        for i from 1 to 50:
+            channel_send(ch, {"id": i, "tag": "msg_" + to_text(i)})
+        channel_close(ch)
+        give 50
+
+    remember consumer as function():
+        remember sum as 0
+        remember cnt as 0
+        repeat while true:
+            remember item as channel_recv(ch)
+            when item is null:
+                stop
+            sum += item["id"]
+            cnt += 1
+        give {"sum": sum, "cnt": cnt}
+
+    remember t_prod as spawn_task(producer)
+    remember t_cons as spawn_task(consumer)
+    check that task_join(t_prod) is 50
+    remember cons_res as task_join(t_cons)
+    check that cons_res["cnt"] is 50
+    check that cons_res["sum"] is 1275
+
+    remember r_closed as channel_try_recv(ch)
+    check that r_closed["ok"] is false
+    check that r_closed["closed"] is true
+    check that channel_recv(ch) is null
+
+    remember send_err as false
+    try:
+        channel_send(ch, 999)
+    on error as err:
+        send_err = true
+    check that send_err is true
+
+    # Detect preemptive multi-threading vs single-threaded WASM fallback
+    remember probe_ch as channel(0)
+    remember probe_t as spawn_task(function():
+        try:
+            channel_recv(probe_ch)
+            give true
+        on error as e:
+            give false
+    )
+    channel_send(probe_ch, 1)
+    remember is_mt as task_join(probe_t)
+
+    # Bounded channel backpressure test (capacity 2)
+    remember bch as channel(2)
+    when is_mt:
+        remember bprod as function():
+            for i from 1 to 20:
+                channel_send(bch, i * 2)
+            channel_close(bch)
+            give true
+        remember bt as spawn_task(bprod)
+        remember bsum as 0
+        repeat while true:
+            remember v as channel_recv(bch)
+            when v is null:
+                stop
+            bsum += v
+        check that task_join(bt) is true
+        check that bsum is 420
+    otherwise:
+        channel_send(bch, 2)
+        channel_send(bch, 4)
+        remember full_err as false
+        try:
+            channel_send(bch, 6)
+        on error as err:
+            full_err = true
+        check that full_err is true
+        channel_close(bch)
+        check that channel_recv(bch) + channel_recv(bch) is 6
+        check that channel_recv(bch) is null
+
+test "channel_select with data, timeout, and close":
+    remember c1 as channel(4)
+    remember c2 as channel(4)
+
+    # Non-blocking poll on empty channels returns null
+    check that channel_select([c1, c2], 0) is null
+    # Short timeout on empty channels returns null
+    check that channel_select([c1, c2], 15) is null
+
+    remember delayed_sender as function():
+        remember sleeper as channel(0)
+        channel_select([sleeper], 25)
+        channel_send(c2, "from_c2")
+        give true
+
+    remember ts as spawn_task(delayed_sender)
+    remember sel1 as channel_select([c1, c2], 2000)
+    check that sel1 is a map
+    check that sel1["index"] is 1
+    check that sel1["value"] is "from_c2"
+    check that sel1["closed"] is false
+    check that task_join(ts) is true
+
+    channel_close(c1)
+    remember sel2 as channel_select([c1, c2], 100)
+    check that sel2 is a map
+    check that sel2["index"] is 0
+    check that sel2["closed"] is true
+    check that sel2["value"] is null
+
+test "spawn_task, task_done, task_join, await_all, await_any, and error propagation":
+    remember probe_ch as channel(0)
+    remember probe_t as spawn_task(function():
+        try:
+            channel_recv(probe_ch)
+            give true
+        on error as e:
+            give false
+    )
+    channel_send(probe_ch, 1)
+    remember is_mt as task_join(probe_t)
+
+    when is_mt:
+        remember gate as channel(0)
+        remember slow_ok as function():
+            channel_recv(gate)
+            give "slow_val"
+        remember fast_ok as function():
+            give "fast_val"
+
+        remember t_slow as spawn_task(slow_ok)
+        remember t_fast as spawn_task(fast_ok)
+        remember first as await_any([t_slow, t_fast])
+        check that first is a map
+        check that first["index"] is 1
+        check that first["value"] is "fast_val"
+        check that task_done(t_fast) is true
+
+        channel_send(gate, "go")
+        check that task_join(t_slow) is "slow_val"
+        check that task_done(t_slow) is true
+    otherwise:
+        remember t1 as spawn_task(function():
+            give "fast_1"
+        )
+        remember t2 as spawn_task(function():
+            give "fast_2"
+        )
+        remember first as await_any([t1, t2])
+        check that first["index"] is 0
+        check that first["value"] is "fast_1"
+        check that await_all([t1, t2]) is ["fast_1", "fast_2"]
+
+    remember bad_fn as function():
+        fail "task_boom_123"
+
+    remember t_bad as spawn_task(bad_fn)
+    remember caught as ""
+    try:
+        remember unused as task_join(t_bad)
+    on error as err:
+        caught = err
+    check that contains(caught, "task_boom_123") is true
+    check that task_done(t_bad) is true
+
+test "run_pool bounded worker execution and ordering":
+    remember jobs as []
+    for k from 1 to 12:
+        remember val as k
+        append(jobs, function():
+            remember acc as 0
+            for j from 1 to 50:
+                acc += val
+            give acc
+        )
+
+    remember results as run_pool(jobs, 3)
+    check that len(results) is 12
+    for k from 1 to 12:
+        check that results[k - 1] is k * 50
+
+test "4-thread concurrent GC allocation churn under STW safepoints":
+    remember churn_worker as function():
+        remember total as 0
+        for i from 1 to 200:
+            remember s as "item_" + to_text(i) + "_payload"
+            remember lst as [i, s, {"k": i * 2}]
+            total += len(lst[1]) + lst[2]["k"]
+        give total
+
+    run together:
+        remember c0 as churn_worker()
+        remember c1 as churn_worker()
+        remember c2 as churn_worker()
+        remember c3 as churn_worker()
+
+    check that c0 is c1
+    check that c1 is c2
+    check that c2 is c3
+    check that c0 > 40000
+
+test "run together backward compatibility and error propagation":
+    remember f11 as function():
+        give 11
+    remember f22 as function():
+        give 22
+    remember f33 as function():
+        give 33
+    run together:
+        remember o1 as f11()
+        remember o2 as f22()
+        remember o3 as f33()
+    check that [o1, o2, o3] is [11, 22, 33]
+
+    remember ok_one as function():
+        give 1
+    remember boom_two as function():
+        fail "together_err"
+    remember caught as ""
+    try:
+        run together:
+            remember x1 as ok_one()
+            remember x2 as boom_two()
+    on error as err:
+        caught = err
+    check that contains(caught, "together_err") is true
