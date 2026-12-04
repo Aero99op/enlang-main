@@ -132,6 +132,7 @@ static void igc(Interp *it) {
       igc_mark(g_live[i]);
   for (int i = 0; i < enlng_gc_nextra; i++)
     enlng_gc_mark_val(enlng_gc_extra[i]);
+  enlng_gc_mark_runtime_roots();
   enlng_gc_sweep();
 }
 
@@ -1053,6 +1054,8 @@ static int iexec(Interp *it, IFrame *f, ASTNode *n) {
     dbg_check(it, f, n);
   if (enlng_gc_due())
     igc(it);
+  if (enlng_sig_pending_mask != 0)
+    enlng_sig_dispatch_pending();
 
   switch (n->type) {
   case AST_DECLARATION: {
@@ -1461,6 +1464,46 @@ static EnlngVal interp_thread_call(EnlngVal f, char *err, size_t errsz, int *fai
 }
 static EnlngVal interp_call_hook(EnlngVal f, int argc, EnlngVal *a) {
   Interp *it = g_hook_interp;
+  if (!it) {
+    enlng_throw("Callback called outside an active interpreter.");
+    return enlng_make_null();
+  }
+  int saved_frames = it->nframes;
+  int saved_tmp = it->ntmp;
+  int saved_depth = it->depth;
+  bool *saved_sorted = it->sorted;
+  int saved_line = it->line;
+  int saved_trace = enlng_trace_depth();
+  int base = enlng_try_stack.eg_depth;
+  if (base < ENLNG_MAX_TRY) {
+    enlng_try_stack.eg_depth = base + 1;
+    if (setjmp(enlng_try_stack.eg_jb[base]) == 0) {
+      EnlngVal r = icall_value(it, f.as.fn, a, argc, it->line);
+      enlng_try_stack.eg_depth = base;
+      if (it->failed) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "%s", it->err);
+        it->failed = false;
+        it->nframes = saved_frames;
+        it->ntmp = saved_tmp;
+        it->depth = saved_depth;
+        it->sorted = saved_sorted;
+        it->line = saved_line;
+        enlng_trace_restore(saved_trace);
+        enlng_throw(msg);
+      }
+      return r;
+    }
+    enlng_try_stack.eg_depth = base;
+    it->failed = false;
+    it->nframes = saved_frames;
+    it->ntmp = saved_tmp;
+    it->depth = saved_depth;
+    it->sorted = saved_sorted;
+    it->line = saved_line;
+    enlng_trace_restore(saved_trace);
+    enlng_throw(enlng_try_stack.eg_msg);
+  }
   EnlngVal r = icall_value(it, f.as.fn, a, argc, it->line);
   if (it->failed) {
     fflush(stdout);

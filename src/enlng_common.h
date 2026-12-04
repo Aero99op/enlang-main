@@ -24,7 +24,10 @@ typedef enum {
   ENLNG_FFI_I32  = 2,
   ENLNG_FFI_F64  = 3,
   ENLNG_FFI_CSTR = 4,
-  ENLNG_FFI_PTR  = 5
+  ENLNG_FFI_PTR  = 5,
+  ENLNG_FFI_F32  = 6,
+  ENLNG_FFI_U64  = 7,
+  ENLNG_FFI_BOOL = 8
 } EnlngFfiType;
 #endif
 

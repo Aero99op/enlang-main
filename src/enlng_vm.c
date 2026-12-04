@@ -65,6 +65,7 @@ static int vm_find_builtin(const char *name) {
 #define VM_BI_ARGS3 a[0], a[1], a[2]
 #define VM_BI_ARGS4 a[0], a[1], a[2], a[3]
 #define VM_BI_ARGS5 a[0], a[1], a[2], a[3], a[4]
+#define VM_BI_ARGS6 a[0], a[1], a[2], a[3], a[4], a[5]
 #define VM_BI_CASE(nm, n) case BI_##nm: return enlng_builtin_##nm(VM_BI_ARGS##n);
 
 static inline EnlngVal vm_call_builtin_id(int id, EnlngVal *a) {
@@ -471,6 +472,7 @@ static void vm_gc(VM *vm) {
   }
   for (int i = 0; i < enlng_gc_nextra; i++)
     vm_gc_mark_val(enlng_gc_extra[i]);
+  enlng_gc_mark_runtime_roots();
   enlng_gc_sweep();
 }
 
@@ -3582,6 +3584,10 @@ static void vm_exec(VM *vm, int entry_fp) {
       VM_SAVE_IP();
       vm_gc(vm);
     }
+    if (__builtin_expect(enlng_sig_pending_mask != 0, 0)) {
+      VM_SAVE_IP();
+      enlng_sig_dispatch_pending();
+    }
     DISPATCH_NEXT();
 
   TARGET(OP_FOR_RANGE_INIT) {
@@ -4479,6 +4485,52 @@ static EnlngVal vm_thread_call_hook(EnlngVal f, char *err, size_t errsz, int *fa
 
 static EnlngVal vm_call_hook(EnlngVal f, int argc, EnlngVal *a) {
   VM *vm = g_hook_vm;
+  if (!vm) {
+    enlng_throw("Callback called outside an active VM.");
+    return enlng_make_null();
+  }
+  int saved_fp = vm->fp;
+  int saved_sp = vm->sp;
+  int saved_try_sp = vm->try_sp;
+  int saved_try_base = vm->try_base;
+  int saved_defer_sp = vm->defer_sp;
+  int saved_unwind_sp = vm->unwind_sp;
+  int saved_line = vm->cur_line;
+  int saved_trace = enlng_trace_depth();
+  int base = enlng_try_stack.eg_depth;
+  if (base < ENLNG_MAX_TRY) {
+    enlng_try_stack.eg_depth = base + 1;
+    if (setjmp(enlng_try_stack.eg_jb[base]) == 0) {
+      EnlngVal r = vm_call_value(vm, f.as.fn, a, argc, vm->cur_line);
+      enlng_try_stack.eg_depth = base;
+      if (vm->failed) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "%s", vm->err);
+        vm->failed = false;
+        vm->fp = saved_fp;
+        vm->sp = saved_sp;
+        vm->try_sp = saved_try_sp;
+        vm->try_base = saved_try_base;
+        vm->defer_sp = saved_defer_sp;
+        vm->unwind_sp = saved_unwind_sp;
+        vm->cur_line = saved_line;
+        enlng_trace_restore(saved_trace);
+        enlng_throw(msg);
+      }
+      return r;
+    }
+    enlng_try_stack.eg_depth = base;
+    vm->failed = false;
+    vm->fp = saved_fp;
+    vm->sp = saved_sp;
+    vm->try_sp = saved_try_sp;
+    vm->try_base = saved_try_base;
+    vm->defer_sp = saved_defer_sp;
+    vm->unwind_sp = saved_unwind_sp;
+    vm->cur_line = saved_line;
+    enlng_trace_restore(saved_trace);
+    enlng_throw(enlng_try_stack.eg_msg);
+  }
   EnlngVal r = vm_call_value(vm, f.as.fn, a, argc, vm->cur_line);
   if (vm->failed) {
     fflush(stdout);

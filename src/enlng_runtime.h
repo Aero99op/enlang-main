@@ -25,6 +25,11 @@
 #include <errno.h>
 #include <math.h>
 #include <setjmp.h>
+#if defined(__MINGW32__) && (defined(__x86_64__) || defined(_M_X64))
+#undef setjmp
+#define setjmp(BUF) _setjmp((BUF), NULL)
+#endif
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,7 +38,7 @@
 #include <time.h>
 
 #ifdef _WIN32
-
+#include <io.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
@@ -44,8 +49,9 @@
 #endif
 #include <poll.h>
 #include <pthread.h>
-#include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -173,7 +179,10 @@ typedef enum {
   ENLNG_FFI_I32  = 2,
   ENLNG_FFI_F64  = 3,
   ENLNG_FFI_CSTR = 4,
-  ENLNG_FFI_PTR  = 5
+  ENLNG_FFI_PTR  = 5,
+  ENLNG_FFI_F32  = 6,
+  ENLNG_FFI_U64  = 7,
+  ENLNG_FFI_BOOL = 8
 } EnlngFfiType;
 #endif
 
@@ -402,7 +411,11 @@ static inline size_t enlng_u8_off(const char *s, int64_t idx) {
   return (size_t)(p - s);
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((unused, noinline)) void enlng_throw(const char *msg);
+#else
 static inline void enlng_throw(const char *msg);
+#endif
 static inline int64_t enlng_val_to_int(EnlngVal v) {
   if (v.type == ENLNG_VAL_INT)
     return v.as.i;
@@ -540,7 +553,11 @@ static ENLNG_TLS struct {
   jmp_buf eg_jb[ENLNG_MAX_TRY];
   int eg_depth; /* how many `try` blocks are open right now */
   char eg_msg[512];
-} enlng_try_stack;
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(16)))
+#endif
+enlng_try_stack;
 
 typedef struct {
   const char *func;
@@ -611,7 +628,11 @@ static inline void enlng_trace_format(char *out, size_t sz) {
   out[off] = '\0';
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((unused, noinline)) void enlng_throw(const char *msg) {
+#else
 static inline void enlng_throw(const char *msg) {
+#endif
   if (!msg)
     msg = "error";
   bool is_rethrow = (msg >= enlng_try_stack.eg_msg &&
@@ -1308,7 +1329,13 @@ static EnlngRootFrame *enlng_native_roots = NULL;
 static EnlngVal **enlng_native_globals = NULL;
 static int enlng_native_global_count = 0;
 
+static volatile sig_atomic_t enlng_sig_pending_mask = 0;
+static inline int enlng_sig_dispatch_pending(void);
+static inline void enlng_gc_mark_runtime_roots(void);
+
 static inline void enlng_gc_collect_native(void) {
+  if (__builtin_expect(enlng_sig_pending_mask != 0, 0))
+    enlng_sig_dispatch_pending();
   if (!enlng_gc_due())
     return;
   if (enlng_native_globals) {
@@ -1325,8 +1352,7 @@ static inline void enlng_gc_collect_native(void) {
       }
     }
   }
-  for (int i = 0; i < enlng_gc_nextra; i++)
-    enlng_gc_mark_val(enlng_gc_extra[i]);
+  enlng_gc_mark_runtime_roots();
   enlng_gc_sweep();
 }
 
@@ -5833,22 +5859,1750 @@ static inline EnlngVal enlng_builtin_secure_equal(EnlngVal a_val, EnlngVal b_val
   return enlng_make_bool(diff == 0);
 }
 
+/* --- Shared CRC-32 (IEEE 802.3 / RFC 1952 / PKZIP, poly 0xEDB88320) --- */
+#ifndef ENLNG_CRC32_RAW_DEFINED
+#define ENLNG_CRC32_RAW_DEFINED
+static inline uint32_t enlng_crc32_raw(const uint8_t *p, size_t len) {
+  static const uint32_t tbl[256] = {
+    0x00000000u, 0x77073096u, 0xee0e612cu, 0x990951bau, 0x076dc419u, 0x706af48fu, 0xe963a535u, 0x9e6495a3u,
+    0x0edb8832u, 0x79dcb8a4u, 0xe0d5e91eu, 0x97d2d988u, 0x09b64c2bu, 0x7eb17cbdu, 0xe7b82d07u, 0x90bf1d91u,
+    0x1db71064u, 0x6ab020f2u, 0xf3b97148u, 0x84be41deu, 0x1adad47du, 0x6ddde4ebu, 0xf4d4b551u, 0x83d385c7u,
+    0x136c9856u, 0x646ba8c0u, 0xfd62f97au, 0x8a65c9ecu, 0x14015c4fu, 0x63066cd9u, 0xfa0f3d63u, 0x8d080df5u,
+    0x3b6e20c8u, 0x4c69105eu, 0xd56041e4u, 0xa2677172u, 0x3c03e4d1u, 0x4b04d447u, 0xd20d85fdu, 0xa50ab56bu,
+    0x35b5a8fau, 0x42b2986cu, 0xdbbbc9d6u, 0xacbcf940u, 0x32d86ce3u, 0x45df5c75u, 0xdcd60dcfu, 0xabd13d59u,
+    0x26d930acu, 0x51de003au, 0xc8d75180u, 0xbfd06116u, 0x21b4f4b5u, 0x56b3c423u, 0xcfba9599u, 0xb8bda50fu,
+    0x2802b89eu, 0x5f058808u, 0xc60cd9b2u, 0xb10be924u, 0x2f6f7c87u, 0x58684c11u, 0xc1611dabu, 0xb6662d3du,
+    0x76dc4190u, 0x01db7106u, 0x98d220bcu, 0xefd5102au, 0x71b18589u, 0x06b6b51fu, 0x9fbfe4a5u, 0xe8b8d433u,
+    0x7807c9a2u, 0x0f00f934u, 0x9609a88eu, 0xe10e9818u, 0x7f6a0dbbu, 0x086d3d2du, 0x91646c97u, 0xe6635c01u,
+    0x6b6b51f4u, 0x1c6c6162u, 0x856530d8u, 0xf262004eu, 0x6c0695edu, 0x1b01a57bu, 0x8208f4c1u, 0xf50fc457u,
+    0x65b0d9c6u, 0x12b7e950u, 0x8bbeb8eau, 0xfcb9887cu, 0x62dd1ddfu, 0x15da2d49u, 0x8cd37cf3u, 0xfbd44c65u,
+    0x4db26158u, 0x3ab551ceu, 0xa3bc0074u, 0xd4bb30e2u, 0x4adfa541u, 0x3dd895d7u, 0xa4d1c46du, 0xd3d6f4fbu,
+    0x4369e96au, 0x346ed9fcu, 0xad678846u, 0xda60b8d0u, 0x44042d73u, 0x33031de5u, 0xaa0a4c5fu, 0xdd0d7cc9u,
+    0x5005713cu, 0x270241aau, 0xbe0b1010u, 0xc90c2086u, 0x5768b525u, 0x206f85b3u, 0xb966d409u, 0xce61e49fu,
+    0x5edef90eu, 0x29d9c998u, 0xb0d09822u, 0xc7d7a8b4u, 0x59b33d17u, 0x2eb40d81u, 0xb7bd5c3bu, 0xc0ba6cadu,
+    0xedb88320u, 0x9abfb3b6u, 0x03b6e20cu, 0x74b1d29au, 0xead54739u, 0x9dd277afu, 0x04db2615u, 0x73dc1683u,
+    0xe3630b12u, 0x94643b84u, 0x0d6d6a3eu, 0x7a6a5aa8u, 0xe40ecf0bu, 0x9309ff9du, 0x0a00ae27u, 0x7d079eb1u,
+    0xf00f9344u, 0x8708a3d2u, 0x1e01f268u, 0x6906c2feu, 0xf762575du, 0x806567cbu, 0x196c3671u, 0x6e6b06e7u,
+    0xfed41b76u, 0x89d32be0u, 0x10da7a5au, 0x67dd4accu, 0xf9b9df6fu, 0x8ebeeff9u, 0x17b7be43u, 0x60b08ed5u,
+    0xd6d6a3e8u, 0xa1d1937eu, 0x38d8c2c4u, 0x4fdff252u, 0xd1bb67f1u, 0xa6bc5767u, 0x3fb506ddu, 0x48b2364bu,
+    0xd80d2bdau, 0xaf0a1b4cu, 0x36034af6u, 0x41047a60u, 0xdf60efc3u, 0xa867df55u, 0x316e8eefu, 0x4669be79u,
+    0xcb61b38cu, 0xbc66831au, 0x256fd2a0u, 0x5268e236u, 0xcc0c7795u, 0xbb0b4703u, 0x220216b9u, 0x5505262fu,
+    0xc5ba3bbeu, 0xb2bd0b28u, 0x2bb45a92u, 0x5cb36a04u, 0xc2d7ffa7u, 0xb5d0cf31u, 0x2cd99e8bu, 0x5bdeae1du,
+    0x9b64c2b0u, 0xec63f226u, 0x756aa39cu, 0x026d930au, 0x9c0906a9u, 0xeb0e363fu, 0x72076785u, 0x05005713u,
+    0x95bf4a82u, 0xe2b87a14u, 0x7bb12baeu, 0x0cb61b38u, 0x92d28e9bu, 0xe5d5be0du, 0x7cdcefb7u, 0x0bdbdf21u,
+    0x86d3d2d4u, 0xf1d4e242u, 0x68ddb3f8u, 0x1fda836eu, 0x81be16cdu, 0xf6b9265bu, 0x6fb077e1u, 0x18b74777u,
+    0x88085ae6u, 0xff0f6a70u, 0x66063bcau, 0x11010b5cu, 0x8f659effu, 0xf862ae69u, 0x616bffd3u, 0x166ccf45u,
+    0xa00ae278u, 0xd70dd2eeu, 0x4e048354u, 0x3903b3c2u, 0xa7672661u, 0xd06016f7u, 0x4969474du, 0x3e6e77dbu,
+    0xaed16a4au, 0xd9d65adcu, 0x40df0b66u, 0x37d83bf0u, 0xa9bcae53u, 0xdebb9ec5u, 0x47b2cf7fu, 0x30b5ffe9u,
+    0xbdbdf21cu, 0xcabac28au, 0x53b39330u, 0x24b4a3a6u, 0xbad03605u, 0xcdd70693u, 0x54de5729u, 0x23d967bfu,
+    0xb3667a2eu, 0xc4614ab8u, 0x5d681b02u, 0x2a6f2b94u, 0xb40bbe37u, 0xc30c8ea1u, 0x5a05df1bu, 0x2d02ef8du
+  };
+  uint32_t crc = 0xFFFFFFFFu;
+  if (p) {
+    for (size_t i = 0; i < len; i++) {
+      crc = (crc >> 8) ^ tbl[(crc ^ p[i]) & 0xFFu];
+    }
+  }
+  return crc ^ 0xFFFFFFFFu;
+}
+#endif
+
 static inline EnlngVal enlng_builtin_crc32(EnlngVal data_val) {
   const uint8_t *p = NULL;
   size_t len = 0;
   enlng_as_byte_slice("crc32", data_val, &p, &len);
-  uint32_t crc = 0xFFFFFFFFu;
-  for (size_t i = 0; i < len; i++) {
-    crc ^= (uint32_t)p[i];
-    for (int b = 0; b < 8; b++) {
-      uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
-      crc = (crc >> 1) ^ (0xEDB88320u & mask);
-    }
-  }
-  crc ^= 0xFFFFFFFFu;
-  return enlng_make_int((int64_t)crc);
+  return enlng_make_int((int64_t)enlng_crc32_raw(p, len));
 }
 
+#ifndef ENLNG_WAVE1_CRYPTO_V2_INC
+#define ENLNG_WAVE1_CRYPTO_V2_INC
+
+#define ENLNG_C2_ROTR64(x, n) (((x) >> (n)) | ((x) << (64u - (n))))
+#define ENLNG_C2_ROTL32(x, n) (((x) << (n)) | ((x) >> (32u - (n))))
+
+static inline uint32_t enlng_c2_load32_be(const uint8_t *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+         ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static inline void enlng_c2_store32_be(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v >> 24);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)v;
+}
+
+static inline uint32_t enlng_c2_load32_le(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline void enlng_c2_store32_le(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+  p[2] = (uint8_t)(v >> 16);
+  p[3] = (uint8_t)(v >> 24);
+}
+
+static inline uint64_t enlng_c2_load64_be(const uint8_t *p) {
+  return ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) |
+         ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32) |
+         ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16) |
+         ((uint64_t)p[6] << 8) | (uint64_t)p[7];
+}
+
+static inline void enlng_c2_store64_be(uint8_t *p, uint64_t v) {
+  p[0] = (uint8_t)(v >> 56);
+  p[1] = (uint8_t)(v >> 48);
+  p[2] = (uint8_t)(v >> 40);
+  p[3] = (uint8_t)(v >> 32);
+  p[4] = (uint8_t)(v >> 24);
+  p[5] = (uint8_t)(v >> 16);
+  p[6] = (uint8_t)(v >> 8);
+  p[7] = (uint8_t)v;
+}
+
+static inline uint64_t enlng_c2_load64_le(const uint8_t *p) {
+  return (uint64_t)p[0] | ((uint64_t)p[1] << 8) |
+         ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24) |
+         ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) |
+         ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+}
+
+static inline void enlng_c2_store64_le(uint8_t *p, uint64_t v) {
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+  p[2] = (uint8_t)(v >> 16);
+  p[3] = (uint8_t)(v >> 24);
+  p[4] = (uint8_t)(v >> 32);
+  p[5] = (uint8_t)(v >> 40);
+  p[6] = (uint8_t)(v >> 48);
+  p[7] = (uint8_t)(v >> 56);
+}
+
+static inline int enlng_c2_ct_equal(const uint8_t *a, const uint8_t *b, size_t len) {
+  volatile uint8_t diff = 0;
+  for (size_t i = 0; i < len; i++)
+    diff |= (uint8_t)(a[i] ^ b[i]);
+  return diff == 0;
+}
+
+/* ==================== 1. SHA-512 (FIPS 180-4) ==================== */
+typedef struct {
+  uint64_t h[8];
+  uint64_t len_lo;
+  uint64_t len_hi;
+  uint8_t buf[128];
+  size_t n;
+} EnlngSha512;
+
+static inline void enlng_sha512_block(EnlngSha512 *s, const uint8_t *p) {
+  static const uint64_t k[80] = {
+    0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+    0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+    0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+    0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+    0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+    0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+    0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+    0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+    0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+    0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+    0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+    0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+    0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+    0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+    0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+    0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+    0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+    0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+    0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+    0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
+  };
+  uint64_t w[80];
+  for (int i = 0; i < 16; i++)
+    w[i] = enlng_c2_load64_be(p + i * 8);
+  for (int i = 16; i < 80; i++) {
+    uint64_t s0 = ENLNG_C2_ROTR64(w[i - 15], 1) ^ ENLNG_C2_ROTR64(w[i - 15], 8) ^ (w[i - 15] >> 7);
+    uint64_t s1 = ENLNG_C2_ROTR64(w[i - 2], 19) ^ ENLNG_C2_ROTR64(w[i - 2], 61) ^ (w[i - 2] >> 6);
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+  }
+  uint64_t a = s->h[0], b = s->h[1], c = s->h[2], d = s->h[3];
+  uint64_t e = s->h[4], f = s->h[5], g = s->h[6], h = s->h[7];
+  for (int i = 0; i < 80; i++) {
+    uint64_t S1 = ENLNG_C2_ROTR64(e, 14) ^ ENLNG_C2_ROTR64(e, 18) ^ ENLNG_C2_ROTR64(e, 41);
+    uint64_t ch = (e & f) ^ (~e & g);
+    uint64_t t1 = h + S1 + ch + k[i] + w[i];
+    uint64_t S0 = ENLNG_C2_ROTR64(a, 28) ^ ENLNG_C2_ROTR64(a, 34) ^ ENLNG_C2_ROTR64(a, 39);
+    uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
+    uint64_t t2 = S0 + maj;
+    h = g; g = f; f = e; e = d + t1;
+    d = c; c = b; b = a; a = t1 + t2;
+  }
+  s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d;
+  s->h[4] += e; s->h[5] += f; s->h[6] += g; s->h[7] += h;
+  enlng_zeroize(w, sizeof(w));
+}
+
+static inline void enlng_sha512_init(EnlngSha512 *s) {
+  static const uint64_t init[8] = {
+    0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+    0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL
+  };
+  memcpy(s->h, init, sizeof(init));
+  s->len_lo = 0;
+  s->len_hi = 0;
+  s->n = 0;
+}
+
+static inline void enlng_sha512_update(EnlngSha512 *s, const uint8_t *data, size_t len) {
+  if (len == 0 || !data)
+    return;
+  uint64_t add = (uint64_t)len;
+  uint64_t old_lo = s->len_lo;
+  s->len_lo += add;
+  if (s->len_lo < old_lo)
+    s->len_hi++;
+  size_t off = 0;
+  if (s->n > 0) {
+    size_t take = 128u - s->n;
+    if (take > len)
+      take = len;
+    memcpy(s->buf + s->n, data, take);
+    s->n += take;
+    off += take;
+    if (s->n == 128u) {
+      enlng_sha512_block(s, s->buf);
+      s->n = 0;
+    }
+  }
+  while (off + 128u <= len) {
+    enlng_sha512_block(s, data + off);
+    off += 128u;
+  }
+  if (off < len) {
+    size_t rem = len - off;
+    memcpy(s->buf, data + off, rem);
+    s->n = rem;
+  }
+}
+
+static inline void enlng_sha512_final(EnlngSha512 *s, uint8_t out[64]) {
+  uint64_t bits_lo = s->len_lo << 3;
+  uint64_t bits_hi = (s->len_hi << 3) | (s->len_lo >> 61);
+  s->buf[s->n++] = 0x80u;
+  if (s->n > 112u) {
+    if (s->n < 128u)
+      memset(s->buf + s->n, 0, 128u - s->n);
+    enlng_sha512_block(s, s->buf);
+    s->n = 0;
+  }
+  if (s->n < 112u)
+    memset(s->buf + s->n, 0, 112u - s->n);
+  enlng_c2_store64_be(s->buf + 112, bits_hi);
+  enlng_c2_store64_be(s->buf + 120, bits_lo);
+  enlng_sha512_block(s, s->buf);
+  for (int i = 0; i < 8; i++)
+    enlng_c2_store64_be(out + i * 8, s->h[i]);
+  enlng_zeroize(s, sizeof(*s));
+}
+
+static inline void enlng_sha512_raw(const uint8_t *data, size_t len, uint8_t out[64]) {
+  EnlngSha512 s;
+  enlng_sha512_init(&s);
+  enlng_sha512_update(&s, data, len);
+  enlng_sha512_final(&s, out);
+}
+
+static inline EnlngVal enlng_builtin_sha512(EnlngVal data) {
+  const uint8_t *m = NULL;
+  size_t len = 0;
+  enlng_as_byte_slice("sha512", data, &m, &len);
+  uint8_t digest[64];
+  enlng_sha512_raw(m, len, digest);
+  EnlngVal res = enlng_hex_lower(digest, 64u);
+  enlng_zeroize(digest, sizeof(digest));
+  return res;
+}
+
+/* ==================== 2. BLAKE2b (RFC 7693) ==================== */
+typedef struct {
+  uint64_t h[8];
+  uint64_t t[2];
+  uint64_t f[2];
+  uint8_t buf[128];
+  size_t buflen;
+  size_t outlen;
+} EnlngBlake2b;
+
+static inline void enlng_blake2b_compress(EnlngBlake2b *S, const uint8_t block[128]) {
+  static const uint64_t iv[8] = {
+    0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+    0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL
+  };
+  static const uint8_t sigma[12][16] = {
+    {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15},
+    {14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3},
+    {11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4},
+    {7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8},
+    {9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13},
+    {2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9},
+    {12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11},
+    {13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10},
+    {6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5},
+    {10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0},
+    {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15},
+    {14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3}
+  };
+  uint64_t m[16], v[16];
+  for (int i = 0; i < 16; i++)
+    m[i] = enlng_c2_load64_le(block + i * 8);
+  for (int i = 0; i < 8; i++) {
+    v[i] = S->h[i];
+    v[i + 8] = iv[i];
+  }
+  v[12] ^= S->t[0];
+  v[13] ^= S->t[1];
+  v[14] ^= S->f[0];
+  v[15] ^= S->f[1];
+#define ENLNG_B2_G(r, i, a, b, c, d) do { \
+    v[a] += v[b] + m[sigma[r][2*(i)]]; \
+    v[d] = ENLNG_C2_ROTR64(v[d] ^ v[a], 32); \
+    v[c] += v[d]; \
+    v[b] = ENLNG_C2_ROTR64(v[b] ^ v[c], 24); \
+    v[a] += v[b] + m[sigma[r][2*(i)+1]]; \
+    v[d] = ENLNG_C2_ROTR64(v[d] ^ v[a], 16); \
+    v[c] += v[d]; \
+    v[b] = ENLNG_C2_ROTR64(v[b] ^ v[c], 63); \
+  } while (0)
+  for (int r = 0; r < 12; r++) {
+    ENLNG_B2_G(r, 0, 0, 4,  8, 12); ENLNG_B2_G(r, 1, 1, 5,  9, 13);
+    ENLNG_B2_G(r, 2, 2, 6, 10, 14); ENLNG_B2_G(r, 3, 3, 7, 11, 15);
+    ENLNG_B2_G(r, 4, 0, 5, 10, 15); ENLNG_B2_G(r, 5, 1, 6, 11, 12);
+    ENLNG_B2_G(r, 6, 2, 7,  8, 13); ENLNG_B2_G(r, 7, 3, 4,  9, 14);
+  }
+#undef ENLNG_B2_G
+  for (int i = 0; i < 8; i++)
+    S->h[i] ^= v[i] ^ v[i + 8];
+  enlng_zeroize(m, sizeof(m));
+  enlng_zeroize(v, sizeof(v));
+}
+
+static inline void enlng_blake2b_init(EnlngBlake2b *S, size_t outlen,
+                                      const uint8_t *key, size_t keylen) {
+  static const uint64_t iv[8] = {
+    0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+    0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL
+  };
+  memset(S, 0, sizeof(*S));
+  for (int i = 0; i < 8; i++)
+    S->h[i] = iv[i];
+  S->h[0] ^= 0x01010000ULL ^ ((uint64_t)keylen << 8) ^ (uint64_t)outlen;
+  S->outlen = outlen;
+  if (keylen > 0 && key) {
+    memcpy(S->buf, key, keylen);
+    S->buflen = 128u;
+  }
+}
+
+static inline void enlng_blake2b_inc_t(EnlngBlake2b *S, uint64_t inc) {
+  S->t[0] += inc;
+  if (S->t[0] < inc)
+    S->t[1]++;
+}
+
+static inline void enlng_blake2b_update(EnlngBlake2b *S, const uint8_t *in, size_t inlen) {
+  if (inlen == 0 || !in)
+    return;
+  size_t left = S->buflen;
+  size_t fill = 128u - left;
+  if (inlen > fill) {
+    memcpy(S->buf + left, in, fill);
+    enlng_blake2b_inc_t(S, 128u);
+    enlng_blake2b_compress(S, S->buf);
+    S->buflen = 0;
+    in += fill;
+    inlen -= fill;
+    while (inlen > 128u) {
+      enlng_blake2b_inc_t(S, 128u);
+      enlng_blake2b_compress(S, in);
+      in += 128u;
+      inlen -= 128u;
+    }
+  }
+  memcpy(S->buf + S->buflen, in, inlen);
+  S->buflen += inlen;
+}
+
+static inline void enlng_blake2b_final(EnlngBlake2b *S, uint8_t *out) {
+  uint8_t tmp[64];
+  enlng_blake2b_inc_t(S, (uint64_t)S->buflen);
+  if (S->buflen < 128u)
+    memset(S->buf + S->buflen, 0, 128u - S->buflen);
+  S->f[0] = ~0ULL;
+  enlng_blake2b_compress(S, S->buf);
+  for (int i = 0; i < 8; i++)
+    enlng_c2_store64_le(tmp + i * 8, S->h[i]);
+  memcpy(out, tmp, S->outlen);
+  enlng_zeroize(tmp, sizeof(tmp));
+  enlng_zeroize(S, sizeof(*S));
+}
+
+static inline void enlng_blake2b_raw(const uint8_t *in, size_t inlen,
+                                     const uint8_t *key, size_t keylen,
+                                     uint8_t *out, size_t outlen) {
+  EnlngBlake2b S;
+  enlng_blake2b_init(&S, outlen, key, keylen);
+  enlng_blake2b_update(&S, in, inlen);
+  enlng_blake2b_final(&S, out);
+}
+
+static inline EnlngVal enlng_builtin_blake2b(EnlngVal data, EnlngVal out_len_v, EnlngVal key_v) {
+  const uint8_t *m = NULL, *k = NULL;
+  size_t mlen = 0, klen = 0;
+  enlng_as_byte_slice("blake2b", data, &m, &mlen);
+  int64_t olen = enlng_need_whole("blake2b", out_len_v);
+  if (olen < 1 || olen > 64)
+    enlng_throw("blake2b: out_len must be between 1 and 64.");
+  if (key_v.type != ENLNG_VAL_NULL) {
+    enlng_as_byte_slice("blake2b", key_v, &k, &klen);
+    if (klen > 64u)
+      enlng_throw("blake2b: key length must be between 0 and 64 bytes.");
+  }
+  uint8_t out[64];
+  enlng_blake2b_raw(m, mlen, k, klen, out, (size_t)olen);
+  EnlngVal res = enlng_hex_lower(out, (size_t)olen);
+  enlng_zeroize(out, sizeof(out));
+  return res;
+}
+
+/* ==================== 3. AES-256-GCM (NIST SP 800-38D) ==================== */
+static inline uint8_t enlng_aes_gf_mul(uint8_t a, uint8_t b) {
+  uint8_t p = 0;
+  for (int i = 0; i < 8; i++) {
+    uint8_t mb = (uint8_t)(0u - (uint32_t)(b & 1u));
+    p ^= (uint8_t)(a & mb);
+    uint8_t hi = (uint8_t)(0u - (uint32_t)(a >> 7)) & 0x1bu;
+    a = (uint8_t)((a << 1) ^ hi);
+    b >>= 1;
+  }
+  return p;
+}
+
+static inline uint8_t enlng_aes_sbox_ct(uint8_t x) {
+  uint8_t x2 = enlng_aes_gf_mul(x, x);
+  uint8_t x3 = enlng_aes_gf_mul(x2, x);
+  uint8_t x6 = enlng_aes_gf_mul(x3, x3);
+  uint8_t x12 = enlng_aes_gf_mul(x6, x6);
+  uint8_t x14 = enlng_aes_gf_mul(x12, x2);
+  uint8_t x15 = enlng_aes_gf_mul(x14, x);
+  uint8_t x30 = enlng_aes_gf_mul(x15, x15);
+  uint8_t x60 = enlng_aes_gf_mul(x30, x30);
+  uint8_t x120 = enlng_aes_gf_mul(x60, x60);
+  uint8_t x240 = enlng_aes_gf_mul(x120, x120);
+  uint8_t inv = enlng_aes_gf_mul(x240, x14);
+  uint8_t s = inv;
+  s ^= (uint8_t)((inv << 1) | (inv >> 7));
+  s ^= (uint8_t)((inv << 2) | (inv >> 6));
+  s ^= (uint8_t)((inv << 3) | (inv >> 5));
+  s ^= (uint8_t)((inv << 4) | (inv >> 4));
+  return (uint8_t)(s ^ 0x63u);
+}
+
+static inline uint32_t enlng_aes_sub_word(uint32_t w) {
+  return ((uint32_t)enlng_aes_sbox_ct((uint8_t)(w >> 24)) << 24) |
+         ((uint32_t)enlng_aes_sbox_ct((uint8_t)(w >> 16)) << 16) |
+         ((uint32_t)enlng_aes_sbox_ct((uint8_t)(w >> 8)) << 8) |
+         (uint32_t)enlng_aes_sbox_ct((uint8_t)w);
+}
+
+static inline void enlng_aes256_init(uint32_t rk[60], const uint8_t key[32]) {
+  static const uint32_t rcon[7] = {
+    0x01000000u, 0x02000000u, 0x04000000u, 0x08000000u,
+    0x10000000u, 0x20000000u, 0x40000000u
+  };
+  for (int i = 0; i < 8; i++)
+    rk[i] = enlng_c2_load32_be(key + i * 4);
+  for (int i = 8; i < 60; i++) {
+    uint32_t tmp = rk[i - 1];
+    if (i % 8 == 0)
+      tmp = enlng_aes_sub_word((tmp << 8) | (tmp >> 24)) ^ rcon[i / 8 - 1];
+    else if (i % 8 == 4)
+      tmp = enlng_aes_sub_word(tmp);
+    rk[i] = rk[i - 8] ^ tmp;
+  }
+}
+
+static inline void enlng_aes256_encrypt_block(const uint32_t rk[60],
+                                              const uint8_t in[16], uint8_t out[16]) {
+  uint8_t s[16];
+  for (int i = 0; i < 4; i++) {
+    uint32_t w = enlng_c2_load32_be(in + i * 4) ^ rk[i];
+    s[i * 4 + 0] = (uint8_t)(w >> 24);
+    s[i * 4 + 1] = (uint8_t)(w >> 16);
+    s[i * 4 + 2] = (uint8_t)(w >> 8);
+    s[i * 4 + 3] = (uint8_t)w;
+  }
+  for (int r = 1; r <= 14; r++) {
+    for (int i = 0; i < 16; i++)
+      s[i] = enlng_aes_sbox_ct(s[i]);
+    uint8_t t;
+    t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
+    t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
+    t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
+    if (r < 14) {
+      for (int c = 0; c < 4; c++) {
+        uint8_t a0 = s[c * 4 + 0], a1 = s[c * 4 + 1], a2 = s[c * 4 + 2], a3 = s[c * 4 + 3];
+        uint8_t x0 = (uint8_t)((a0 << 1) ^ ((uint8_t)(0u - (uint32_t)(a0 >> 7)) & 0x1bu));
+        uint8_t x1 = (uint8_t)((a1 << 1) ^ ((uint8_t)(0u - (uint32_t)(a1 >> 7)) & 0x1bu));
+        uint8_t x2 = (uint8_t)((a2 << 1) ^ ((uint8_t)(0u - (uint32_t)(a2 >> 7)) & 0x1bu));
+        uint8_t x3 = (uint8_t)((a3 << 1) ^ ((uint8_t)(0u - (uint32_t)(a3 >> 7)) & 0x1bu));
+        uint8_t all = (uint8_t)(a0 ^ a1 ^ a2 ^ a3);
+        s[c * 4 + 0] = (uint8_t)(all ^ x0 ^ x1 ^ a0);
+        s[c * 4 + 1] = (uint8_t)(all ^ x1 ^ x2 ^ a1);
+        s[c * 4 + 2] = (uint8_t)(all ^ x2 ^ x3 ^ a2);
+        s[c * 4 + 3] = (uint8_t)(all ^ x3 ^ x0 ^ a3);
+      }
+    }
+    for (int i = 0; i < 4; i++) {
+      uint32_t k = rk[r * 4 + i];
+      s[i * 4 + 0] ^= (uint8_t)(k >> 24);
+      s[i * 4 + 1] ^= (uint8_t)(k >> 16);
+      s[i * 4 + 2] ^= (uint8_t)(k >> 8);
+      s[i * 4 + 3] ^= (uint8_t)k;
+    }
+  }
+  memcpy(out, s, 16u);
+  enlng_zeroize(s, sizeof(s));
+}
+
+static inline void enlng_ghash_mul(const uint8_t h[16], uint8_t x[16]) {
+  uint64_t zh = 0, zl = 0;
+  uint64_t vh = enlng_c2_load64_be(h), vl = enlng_c2_load64_be(h + 8);
+  uint64_t xh = enlng_c2_load64_be(x), xl = enlng_c2_load64_be(x + 8);
+  for (int i = 0; i < 128; i++) {
+    uint64_t bit = (i < 64) ? ((xh >> (63 - i)) & 1ULL) : ((xl >> (127 - i)) & 1ULL);
+    uint64_t m = 0ULL - bit;
+    zh ^= vh & m;
+    zl ^= vl & m;
+    uint64_t lsb = vl & 1ULL;
+    uint64_t lm = 0ULL - lsb;
+    vl = (vl >> 1) | (vh << 63);
+    vh = (vh >> 1) ^ (0xE100000000000000ULL & lm);
+  }
+  enlng_c2_store64_be(x, zh);
+  enlng_c2_store64_be(x + 8, zl);
+}
+
+static inline void enlng_ghash_update_blocks(const uint8_t h[16], uint8_t acc[16],
+                                             const uint8_t *data, size_t len) {
+  size_t off = 0;
+  while (off + 16u <= len) {
+    for (int i = 0; i < 16; i++)
+      acc[i] ^= data[off + i];
+    enlng_ghash_mul(h, acc);
+    off += 16u;
+  }
+  if (off < len) {
+    size_t rem = len - off;
+    for (size_t i = 0; i < rem; i++)
+      acc[i] ^= data[off + i];
+    enlng_ghash_mul(h, acc);
+  }
+}
+
+static inline void enlng_gcm_compute_j0(const uint8_t h[16],
+                                        const uint8_t *iv, size_t ivlen, uint8_t j0[16]) {
+  if (ivlen == 12u) {
+    memcpy(j0, iv, 12u);
+    j0[12] = 0; j0[13] = 0; j0[14] = 0; j0[15] = 1;
+    return;
+  }
+  memset(j0, 0, 16u);
+  enlng_ghash_update_blocks(h, j0, iv, ivlen);
+  uint8_t lenblk[16];
+  memset(lenblk, 0, 8u);
+  enlng_c2_store64_be(lenblk + 8, (uint64_t)ivlen * 8ULL);
+  for (int i = 0; i < 16; i++)
+    j0[i] ^= lenblk[i];
+  enlng_ghash_mul(h, j0);
+}
+
+static inline void enlng_gcm_gctr(const uint32_t rk[60], const uint8_t icb[16],
+                                  const uint8_t *in, size_t len, uint8_t *out) {
+  if (len == 0)
+    return;
+  uint8_t cb[16], ks[16];
+  memcpy(cb, icb, 16u);
+  size_t off = 0;
+  while (off < len) {
+    enlng_aes256_encrypt_block(rk, cb, ks);
+    size_t take = len - off;
+    if (take > 16u)
+      take = 16u;
+    for (size_t i = 0; i < take; i++)
+      out[off + i] = (uint8_t)(in[off + i] ^ ks[i]);
+    uint32_t c = enlng_c2_load32_be(cb + 12) + 1u;
+    enlng_c2_store32_be(cb + 12, c);
+    off += take;
+  }
+  enlng_zeroize(cb, sizeof(cb));
+  enlng_zeroize(ks, sizeof(ks));
+}
+
+static inline void enlng_gcm_compute_tag(const uint32_t rk[60], const uint8_t h[16],
+                                         const uint8_t j0[16], const uint8_t *aad, size_t aadlen,
+                                         const uint8_t *ct, size_t ctlen, uint8_t tag[16]) {
+  uint8_t s[16], lenblk[16], ekj0[16];
+  memset(s, 0, 16u);
+  if (aadlen > 0 && aad)
+    enlng_ghash_update_blocks(h, s, aad, aadlen);
+  if (ctlen > 0 && ct)
+    enlng_ghash_update_blocks(h, s, ct, ctlen);
+  enlng_c2_store64_be(lenblk, (uint64_t)aadlen * 8ULL);
+  enlng_c2_store64_be(lenblk + 8, (uint64_t)ctlen * 8ULL);
+  for (int i = 0; i < 16; i++)
+    s[i] ^= lenblk[i];
+  enlng_ghash_mul(h, s);
+  enlng_aes256_encrypt_block(rk, j0, ekj0);
+  for (int i = 0; i < 16; i++)
+    tag[i] = (uint8_t)(s[i] ^ ekj0[i]);
+  enlng_zeroize(s, sizeof(s));
+  enlng_zeroize(ekj0, sizeof(ekj0));
+}
+
+static inline EnlngVal enlng_builtin_aes256_gcm_encrypt(EnlngVal key_v, EnlngVal nonce_v,
+                                                        EnlngVal pt_v, EnlngVal aad_v) {
+  const uint8_t *key = NULL, *nonce = NULL, *pt = NULL, *aad = NULL;
+  size_t klen = 0, nlen = 0, ptlen = 0, aadlen = 0;
+  enlng_as_byte_slice("aes256_gcm_encrypt", key_v, &key, &klen);
+  enlng_as_byte_slice("aes256_gcm_encrypt", nonce_v, &nonce, &nlen);
+  enlng_as_byte_slice("aes256_gcm_encrypt", pt_v, &pt, &ptlen);
+  enlng_as_byte_slice("aes256_gcm_encrypt", aad_v, &aad, &aadlen);
+  if (klen != 32u)
+    enlng_throw("aes256_gcm_encrypt: key must be exactly 32 bytes.");
+  if (nlen == 0u)
+    enlng_throw("aes256_gcm_encrypt: nonce must not be empty.");
+  if (ptlen > ENLNG_BYTES_MAX_CAP - 16u)
+    enlng_throw("aes256_gcm_encrypt: plaintext exceeds maximum byte buffer size.");
+
+  EnlngBytes *out = enlng_bytes_create(ptlen + 16u);
+  uint32_t rk[60];
+  uint8_t h[16], j0[16], icb[16], zeros[16];
+  memset(zeros, 0, 16u);
+  enlng_aes256_init(rk, key);
+  enlng_aes256_encrypt_block(rk, zeros, h);
+  enlng_gcm_compute_j0(h, nonce, nlen, j0);
+  memcpy(icb, j0, 16u);
+  enlng_c2_store32_be(icb + 12, enlng_c2_load32_be(icb + 12) + 1u);
+  enlng_gcm_gctr(rk, icb, pt, ptlen, out->data);
+  enlng_gcm_compute_tag(rk, h, j0, aad, aadlen, out->data, ptlen, out->data + ptlen);
+  enlng_zeroize(rk, sizeof(rk));
+  enlng_zeroize(h, sizeof(h));
+  enlng_zeroize(j0, sizeof(j0));
+  enlng_zeroize(icb, sizeof(icb));
+  return enlng_make_bytes(out);
+}
+
+static inline EnlngVal enlng_builtin_aes256_gcm_decrypt(EnlngVal key_v, EnlngVal nonce_v,
+                                                        EnlngVal ct_tag_v, EnlngVal aad_v) {
+  const uint8_t *key = NULL, *nonce = NULL, *ct_tag = NULL, *aad = NULL;
+  size_t klen = 0, nlen = 0, ct_tag_len = 0, aadlen = 0;
+  enlng_as_byte_slice("aes256_gcm_decrypt", key_v, &key, &klen);
+  enlng_as_byte_slice("aes256_gcm_decrypt", nonce_v, &nonce, &nlen);
+  enlng_as_byte_slice("aes256_gcm_decrypt", ct_tag_v, &ct_tag, &ct_tag_len);
+  enlng_as_byte_slice("aes256_gcm_decrypt", aad_v, &aad, &aadlen);
+  if (klen != 32u)
+    enlng_throw("aes256_gcm_decrypt: key must be exactly 32 bytes.");
+  if (nlen == 0u)
+    enlng_throw("aes256_gcm_decrypt: nonce must not be empty.");
+  if (ct_tag_len < 16u)
+    enlng_throw("aes256_gcm_decrypt: ciphertext+tag must be at least 16 bytes.");
+
+  size_t ctlen = ct_tag_len - 16u;
+  uint32_t rk[60];
+  uint8_t h[16], j0[16], icb[16], zeros[16], expected[16];
+  memset(zeros, 0, 16u);
+  enlng_aes256_init(rk, key);
+  enlng_aes256_encrypt_block(rk, zeros, h);
+  enlng_gcm_compute_j0(h, nonce, nlen, j0);
+  enlng_gcm_compute_tag(rk, h, j0, aad, aadlen, ct_tag, ctlen, expected);
+  int ok = enlng_c2_ct_equal(expected, ct_tag + ctlen, 16u);
+  if (!ok) {
+    enlng_zeroize(rk, sizeof(rk));
+    enlng_zeroize(h, sizeof(h));
+    enlng_zeroize(j0, sizeof(j0));
+    enlng_zeroize(expected, sizeof(expected));
+    enlng_throw("aes256_gcm_decrypt: authentication failed.");
+  }
+  EnlngBytes *out = enlng_bytes_create(ctlen);
+  if (ctlen > 0) {
+    memcpy(icb, j0, 16u);
+    enlng_c2_store32_be(icb + 12, enlng_c2_load32_be(icb + 12) + 1u);
+    enlng_gcm_gctr(rk, icb, ct_tag, ctlen, out->data);
+    enlng_zeroize(icb, sizeof(icb));
+  }
+  enlng_zeroize(rk, sizeof(rk));
+  enlng_zeroize(h, sizeof(h));
+  enlng_zeroize(j0, sizeof(j0));
+  enlng_zeroize(expected, sizeof(expected));
+  return enlng_make_bytes(out);
+}
+
+/* ==================== 4. ChaCha20-Poly1305 (RFC 8439) ==================== */
+static inline void enlng_chacha20_block(const uint8_t key[32], uint32_t counter,
+                                        const uint8_t nonce[12], uint8_t out[64]) {
+  static const uint32_t c0[4] = {0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u};
+  uint32_t st[16], x[16];
+  st[0] = c0[0]; st[1] = c0[1]; st[2] = c0[2]; st[3] = c0[3];
+  for (int i = 0; i < 8; i++)
+    st[4 + i] = enlng_c2_load32_le(key + i * 4);
+  st[12] = counter;
+  for (int i = 0; i < 3; i++)
+    st[13 + i] = enlng_c2_load32_le(nonce + i * 4);
+  memcpy(x, st, sizeof(x));
+#define ENLNG_CC_QR(a, b, c, d) do { \
+    x[a] += x[b]; x[d] = ENLNG_C2_ROTL32(x[d] ^ x[a], 16); \
+    x[c] += x[d]; x[b] = ENLNG_C2_ROTL32(x[b] ^ x[c], 12); \
+    x[a] += x[b]; x[d] = ENLNG_C2_ROTL32(x[d] ^ x[a], 8);  \
+    x[c] += x[d]; x[b] = ENLNG_C2_ROTL32(x[b] ^ x[c], 7);  \
+  } while (0)
+  for (int i = 0; i < 10; i++) {
+    ENLNG_CC_QR(0, 4,  8, 12); ENLNG_CC_QR(1, 5,  9, 13);
+    ENLNG_CC_QR(2, 6, 10, 14); ENLNG_CC_QR(3, 7, 11, 15);
+    ENLNG_CC_QR(0, 5, 10, 15); ENLNG_CC_QR(1, 6, 11, 12);
+    ENLNG_CC_QR(2, 7,  8, 13); ENLNG_CC_QR(3, 4,  9, 14);
+  }
+#undef ENLNG_CC_QR
+  for (int i = 0; i < 16; i++)
+    enlng_c2_store32_le(out + i * 4, x[i] + st[i]);
+  enlng_zeroize(st, sizeof(st));
+  enlng_zeroize(x, sizeof(x));
+}
+
+static inline void enlng_chacha20_xor(const uint8_t key[32], uint32_t counter,
+                                      const uint8_t nonce[12],
+                                      const uint8_t *in, size_t len, uint8_t *out) {
+  uint8_t ks[64];
+  size_t off = 0;
+  uint32_t ctr = counter;
+  while (off < len) {
+    enlng_chacha20_block(key, ctr, nonce, ks);
+    size_t take = len - off;
+    if (take > 64u)
+      take = 64u;
+    for (size_t i = 0; i < take; i++)
+      out[off + i] = (uint8_t)(in[off + i] ^ ks[i]);
+    ctr++;
+    off += take;
+  }
+  enlng_zeroize(ks, sizeof(ks));
+}
+
+typedef struct {
+  uint32_t r[5];
+  uint32_t h[5];
+  uint32_t pad[4];
+  uint8_t buf[16];
+  size_t leftover;
+} EnlngPoly1305;
+
+static inline void enlng_poly1305_init(EnlngPoly1305 *st, const uint8_t key[32]) {
+  st->r[0] = (enlng_c2_load32_le(key + 0)) & 0x3ffffffu;
+  st->r[1] = (enlng_c2_load32_le(key + 3) >> 2) & 0x3ffff03u;
+  st->r[2] = (enlng_c2_load32_le(key + 6) >> 4) & 0x3ffc0ffu;
+  st->r[3] = (enlng_c2_load32_le(key + 9) >> 6) & 0x3f03fffu;
+  st->r[4] = (enlng_c2_load32_le(key + 12) >> 8) & 0x00fffffu;
+  for (int i = 0; i < 5; i++)
+    st->h[i] = 0;
+  for (int i = 0; i < 4; i++)
+    st->pad[i] = enlng_c2_load32_le(key + 16 + i * 4);
+  st->leftover = 0;
+}
+
+static inline void enlng_poly1305_blocks(EnlngPoly1305 *st, const uint8_t *m,
+                                         size_t bytes, int is_final) {
+  uint32_t hibit = is_final ? 0u : (1u << 24);
+  uint32_t r0 = st->r[0], r1 = st->r[1], r2 = st->r[2], r3 = st->r[3], r4 = st->r[4];
+  uint32_t s1 = r1 * 5u, s2 = r2 * 5u, s3 = r3 * 5u, s4 = r4 * 5u;
+  uint32_t h0 = st->h[0], h1 = st->h[1], h2 = st->h[2], h3 = st->h[3], h4 = st->h[4];
+  while (bytes >= 16u) {
+    h0 += enlng_c2_load32_le(m + 0) & 0x3ffffffu;
+    h1 += (enlng_c2_load32_le(m + 3) >> 2) & 0x3ffffffu;
+    h2 += (enlng_c2_load32_le(m + 6) >> 4) & 0x3ffffffu;
+    h3 += (enlng_c2_load32_le(m + 9) >> 6) & 0x3ffffffu;
+    h4 += (enlng_c2_load32_le(m + 12) >> 8) | hibit;
+
+    uint64_t d0 = (uint64_t)h0 * r0 + (uint64_t)h1 * s4 + (uint64_t)h2 * s3 + (uint64_t)h3 * s2 + (uint64_t)h4 * s1;
+    uint64_t d1 = (uint64_t)h0 * r1 + (uint64_t)h1 * r0 + (uint64_t)h2 * s4 + (uint64_t)h3 * s3 + (uint64_t)h4 * s2;
+    uint64_t d2 = (uint64_t)h0 * r2 + (uint64_t)h1 * r1 + (uint64_t)h2 * r0 + (uint64_t)h3 * s4 + (uint64_t)h4 * s3;
+    uint64_t d3 = (uint64_t)h0 * r3 + (uint64_t)h1 * r2 + (uint64_t)h2 * r1 + (uint64_t)h3 * r0 + (uint64_t)h4 * s4;
+    uint64_t d4 = (uint64_t)h0 * r4 + (uint64_t)h1 * r3 + (uint64_t)h2 * r2 + (uint64_t)h3 * r1 + (uint64_t)h4 * r0;
+
+    uint32_t c;
+    c = (uint32_t)(d0 >> 26); h0 = (uint32_t)d0 & 0x3ffffffu; d1 += c;
+    c = (uint32_t)(d1 >> 26); h1 = (uint32_t)d1 & 0x3ffffffu; d2 += c;
+    c = (uint32_t)(d2 >> 26); h2 = (uint32_t)d2 & 0x3ffffffu; d3 += c;
+    c = (uint32_t)(d3 >> 26); h3 = (uint32_t)d3 & 0x3ffffffu; d4 += c;
+    c = (uint32_t)(d4 >> 26); h4 = (uint32_t)d4 & 0x3ffffffu; h0 += c * 5u;
+    c = h0 >> 26; h0 &= 0x3ffffffu; h1 += c;
+    m += 16u;
+    bytes -= 16u;
+  }
+  st->h[0] = h0; st->h[1] = h1; st->h[2] = h2; st->h[3] = h3; st->h[4] = h4;
+}
+
+static inline void enlng_poly1305_update(EnlngPoly1305 *st, const uint8_t *m, size_t bytes) {
+  if (bytes == 0 || !m)
+    return;
+  if (st->leftover > 0) {
+    size_t want = 16u - st->leftover;
+    if (want > bytes)
+      want = bytes;
+    memcpy(st->buf + st->leftover, m, want);
+    st->leftover += want;
+    m += want;
+    bytes -= want;
+    if (st->leftover < 16u)
+      return;
+    enlng_poly1305_blocks(st, st->buf, 16u, 0);
+    st->leftover = 0;
+  }
+  if (bytes >= 16u) {
+    size_t want = bytes & ~(size_t)15u;
+    enlng_poly1305_blocks(st, m, want, 0);
+    m += want;
+    bytes -= want;
+  }
+  if (bytes > 0) {
+    memcpy(st->buf, m, bytes);
+    st->leftover = bytes;
+  }
+}
+
+static inline void enlng_poly1305_final(EnlngPoly1305 *st, uint8_t mac[16]) {
+  if (st->leftover > 0) {
+    size_t i = st->leftover;
+    st->buf[i++] = 1u;
+    while (i < 16u)
+      st->buf[i++] = 0u;
+    enlng_poly1305_blocks(st, st->buf, 16u, 1);
+  }
+  uint32_t h0 = st->h[0], h1 = st->h[1], h2 = st->h[2], h3 = st->h[3], h4 = st->h[4];
+  uint32_t c;
+  c = h1 >> 26; h1 &= 0x3ffffffu; h2 += c;
+  c = h2 >> 26; h2 &= 0x3ffffffu; h3 += c;
+  c = h3 >> 26; h3 &= 0x3ffffffu; h4 += c;
+  c = h4 >> 26; h4 &= 0x3ffffffu; h0 += c * 5u;
+  c = h0 >> 26; h0 &= 0x3ffffffu; h1 += c;
+
+  uint32_t g0 = h0 + 5u; c = g0 >> 26; g0 &= 0x3ffffffu;
+  uint32_t g1 = h1 + c;  c = g1 >> 26; g1 &= 0x3ffffffu;
+  uint32_t g2 = h2 + c;  c = g2 >> 26; g2 &= 0x3ffffffu;
+  uint32_t g3 = h3 + c;  c = g3 >> 26; g3 &= 0x3ffffffu;
+  uint32_t g4 = h4 + c - (1u << 26);
+
+  uint32_t mask = (g4 >> 31) - 1u;
+  g0 &= mask; g1 &= mask; g2 &= mask; g3 &= mask; g4 &= mask;
+  mask = ~mask;
+  h0 = (h0 & mask) | g0; h1 = (h1 & mask) | g1;
+  h2 = (h2 & mask) | g2; h3 = (h3 & mask) | g3; h4 = (h4 & mask) | g4;
+
+  uint32_t f0 = ((h0) | (h1 << 26));
+  uint32_t f1 = ((h1 >> 6) | (h2 << 20));
+  uint32_t f2 = ((h2 >> 12) | (h3 << 14));
+  uint32_t f3 = ((h3 >> 18) | (h4 << 8));
+
+  uint64_t t;
+  t = (uint64_t)f0 + st->pad[0]; f0 = (uint32_t)t;
+  t = (uint64_t)f1 + st->pad[1] + (t >> 32); f1 = (uint32_t)t;
+  t = (uint64_t)f2 + st->pad[2] + (t >> 32); f2 = (uint32_t)t;
+  t = (uint64_t)f3 + st->pad[3] + (t >> 32); f3 = (uint32_t)t;
+
+  enlng_c2_store32_le(mac + 0, f0);
+  enlng_c2_store32_le(mac + 4, f1);
+  enlng_c2_store32_le(mac + 8, f2);
+  enlng_c2_store32_le(mac + 12, f3);
+  enlng_zeroize(st, sizeof(*st));
+}
+
+static inline void enlng_cc20_poly1305_tag(const uint8_t key[32], const uint8_t nonce[12],
+                                           const uint8_t *aad, size_t aadlen,
+                                           const uint8_t *ct, size_t ctlen, uint8_t tag[16]) {
+  static const uint8_t zeros[16] = {0};
+  uint8_t otk[64], lens[16];
+  EnlngPoly1305 p;
+  enlng_chacha20_block(key, 0u, nonce, otk);
+  enlng_poly1305_init(&p, otk);
+  if (aadlen > 0 && aad) {
+    enlng_poly1305_update(&p, aad, aadlen);
+    if (aadlen % 16u != 0)
+      enlng_poly1305_update(&p, zeros, 16u - (aadlen % 16u));
+  }
+  if (ctlen > 0 && ct) {
+    enlng_poly1305_update(&p, ct, ctlen);
+    if (ctlen % 16u != 0)
+      enlng_poly1305_update(&p, zeros, 16u - (ctlen % 16u));
+  }
+  enlng_c2_store64_le(lens, (uint64_t)aadlen);
+  enlng_c2_store64_le(lens + 8, (uint64_t)ctlen);
+  enlng_poly1305_update(&p, lens, 16u);
+  enlng_poly1305_final(&p, tag);
+  enlng_zeroize(otk, sizeof(otk));
+}
+
+static inline EnlngVal enlng_builtin_chacha20_poly1305_encrypt(EnlngVal key_v, EnlngVal nonce_v,
+                                                               EnlngVal pt_v, EnlngVal aad_v) {
+  const uint8_t *key = NULL, *nonce = NULL, *pt = NULL, *aad = NULL;
+  size_t klen = 0, nlen = 0, ptlen = 0, aadlen = 0;
+  enlng_as_byte_slice("chacha20_poly1305_encrypt", key_v, &key, &klen);
+  enlng_as_byte_slice("chacha20_poly1305_encrypt", nonce_v, &nonce, &nlen);
+  enlng_as_byte_slice("chacha20_poly1305_encrypt", pt_v, &pt, &ptlen);
+  enlng_as_byte_slice("chacha20_poly1305_encrypt", aad_v, &aad, &aadlen);
+  if (klen != 32u)
+    enlng_throw("chacha20_poly1305_encrypt: key must be exactly 32 bytes.");
+  if (nlen != 12u)
+    enlng_throw("chacha20_poly1305_encrypt: nonce must be exactly 12 bytes.");
+  if (ptlen > ENLNG_BYTES_MAX_CAP - 16u)
+    enlng_throw("chacha20_poly1305_encrypt: plaintext exceeds maximum byte buffer size.");
+
+  EnlngBytes *out = enlng_bytes_create(ptlen + 16u);
+  if (ptlen > 0)
+    enlng_chacha20_xor(key, 1u, nonce, pt, ptlen, out->data);
+  enlng_cc20_poly1305_tag(key, nonce, aad, aadlen, out->data, ptlen, out->data + ptlen);
+  return enlng_make_bytes(out);
+}
+
+static inline EnlngVal enlng_builtin_chacha20_poly1305_decrypt(EnlngVal key_v, EnlngVal nonce_v,
+                                                               EnlngVal ct_tag_v, EnlngVal aad_v) {
+  const uint8_t *key = NULL, *nonce = NULL, *ct_tag = NULL, *aad = NULL;
+  size_t klen = 0, nlen = 0, ct_tag_len = 0, aadlen = 0;
+  enlng_as_byte_slice("chacha20_poly1305_decrypt", key_v, &key, &klen);
+  enlng_as_byte_slice("chacha20_poly1305_decrypt", nonce_v, &nonce, &nlen);
+  enlng_as_byte_slice("chacha20_poly1305_decrypt", ct_tag_v, &ct_tag, &ct_tag_len);
+  enlng_as_byte_slice("chacha20_poly1305_decrypt", aad_v, &aad, &aadlen);
+  if (klen != 32u)
+    enlng_throw("chacha20_poly1305_decrypt: key must be exactly 32 bytes.");
+  if (nlen != 12u)
+    enlng_throw("chacha20_poly1305_decrypt: nonce must be exactly 12 bytes.");
+  if (ct_tag_len < 16u)
+    enlng_throw("chacha20_poly1305_decrypt: ciphertext+tag must be at least 16 bytes.");
+
+  size_t ctlen = ct_tag_len - 16u;
+  uint8_t expected[16];
+  enlng_cc20_poly1305_tag(key, nonce, aad, aadlen, ct_tag, ctlen, expected);
+  int ok = enlng_c2_ct_equal(expected, ct_tag + ctlen, 16u);
+  enlng_zeroize(expected, sizeof(expected));
+  if (!ok)
+    enlng_throw("chacha20_poly1305_decrypt: authentication failed.");
+
+  EnlngBytes *out = enlng_bytes_create(ctlen);
+  if (ctlen > 0)
+    enlng_chacha20_xor(key, 1u, nonce, ct_tag, ctlen, out->data);
+  return enlng_make_bytes(out);
+}
+
+/* ==================== 5 & 6. Curve25519 (X25519 & Ed25519) ==================== */
+typedef uint64_t EnlngGf25519[16];
+
+static inline void enlng_gf_copy(EnlngGf25519 o, const EnlngGf25519 a) {
+  for (int i = 0; i < 16; i++)
+    o[i] = a[i];
+}
+
+static inline void enlng_gf_zero(EnlngGf25519 o) {
+  for (int i = 0; i < 16; i++)
+    o[i] = 0;
+}
+
+static inline void enlng_gf_one(EnlngGf25519 o) {
+  enlng_gf_zero(o);
+  o[0] = 1;
+}
+
+static inline void enlng_gf_carry(EnlngGf25519 o) {
+  for (int pass = 0; pass < 3; pass++) {
+    for (int i = 0; i < 15; i++) {
+      uint64_t c = o[i] >> 16;
+      o[i] &= 0xffffULL;
+      o[i + 1] += c;
+    }
+    uint64_t c15 = o[15] >> 16;
+    o[15] &= 0xffffULL;
+    o[0] += c15 * 38ULL;
+  }
+}
+
+static inline void enlng_gf_add(EnlngGf25519 o, const EnlngGf25519 a, const EnlngGf25519 b) {
+  for (int i = 0; i < 16; i++)
+    o[i] = a[i] + b[i];
+  enlng_gf_carry(o);
+}
+
+static inline void enlng_gf_sub(EnlngGf25519 o, const EnlngGf25519 a, const EnlngGf25519 b) {
+  for (int i = 1; i < 15; i++)
+    o[i] = a[i] + 262140ULL - b[i];
+  o[0] = a[0] + 262068ULL - b[0];
+  o[15] = a[15] + 131068ULL - b[15];
+  enlng_gf_carry(o);
+}
+
+static inline void enlng_gf_mul(EnlngGf25519 o, const EnlngGf25519 a, const EnlngGf25519 b) {
+  uint64_t t[31];
+  for (int i = 0; i < 31; i++)
+    t[i] = 0;
+  for (int i = 0; i < 16; i++) {
+    for (int j = 0; j < 16; j++)
+      t[i + j] += a[i] * b[j];
+  }
+  for (int i = 0; i < 15; i++)
+    t[i] += 38ULL * t[i + 16];
+  for (int i = 0; i < 16; i++)
+    o[i] = t[i];
+  enlng_gf_carry(o);
+}
+
+static inline void enlng_gf_sq(EnlngGf25519 o, const EnlngGf25519 a) {
+  enlng_gf_mul(o, a, a);
+}
+
+static inline void enlng_gf_sel(EnlngGf25519 p, EnlngGf25519 q, uint64_t b) {
+  uint64_t c = 0ULL - (b & 1ULL);
+  for (int i = 0; i < 16; i++) {
+    uint64_t t = c & (p[i] ^ q[i]);
+    p[i] ^= t;
+    q[i] ^= t;
+  }
+}
+
+static inline void enlng_gf_freeze(EnlngGf25519 t) {
+  enlng_gf_carry(t);
+  for (int pass = 0; pass < 2; pass++) {
+    uint64_t c = t[15] >> 15;
+    t[15] &= 0x7fffULL;
+    t[0] += c * 19ULL;
+    for (int i = 0; i < 15; i++) {
+      uint64_t k = t[i] >> 16;
+      t[i] &= 0xffffULL;
+      t[i + 1] += k;
+    }
+  }
+  EnlngGf25519 m;
+  enlng_gf_copy(m, t);
+  m[0] += 19ULL;
+  for (int i = 0; i < 15; i++) {
+    uint64_t k = m[i] >> 16;
+    m[i] &= 0xffffULL;
+    m[i + 1] += k;
+  }
+  uint64_t ge_p = (m[15] >> 15) & 1ULL;
+  m[15] &= 0x7fffULL;
+  enlng_gf_sel(t, m, ge_p);
+}
+
+static inline void enlng_gf_pack(uint8_t o[32], const EnlngGf25519 n) {
+  EnlngGf25519 t;
+  enlng_gf_copy(t, n);
+  enlng_gf_freeze(t);
+  for (int i = 0; i < 16; i++) {
+    o[2 * i] = (uint8_t)(t[i] & 0xffu);
+    o[2 * i + 1] = (uint8_t)(t[i] >> 8);
+  }
+}
+
+static inline void enlng_gf_unpack(EnlngGf25519 o, const uint8_t n[32]) {
+  for (int i = 0; i < 16; i++)
+    o[i] = (uint64_t)n[2 * i] + ((uint64_t)n[2 * i + 1] << 8);
+  o[15] &= 0x7fffULL;
+}
+
+static inline int enlng_gf_is_zero(const EnlngGf25519 a) {
+  uint8_t s[32];
+  enlng_gf_pack(s, a);
+  uint8_t r = 0;
+  for (int i = 0; i < 32; i++)
+    r |= s[i];
+  return r == 0;
+}
+
+static inline int enlng_gf_eq(const EnlngGf25519 a, const EnlngGf25519 b) {
+  uint8_t sa[32], sb[32];
+  enlng_gf_pack(sa, a);
+  enlng_gf_pack(sb, b);
+  return enlng_c2_ct_equal(sa, sb, 32u);
+}
+
+static inline void enlng_gf_inv(EnlngGf25519 o, const EnlngGf25519 i) {
+  EnlngGf25519 c;
+  enlng_gf_copy(c, i);
+  for (int a = 253; a >= 0; a--) {
+    enlng_gf_sq(c, c);
+    if (a != 2 && a != 4)
+      enlng_gf_mul(c, c, i);
+  }
+  enlng_gf_copy(o, c);
+}
+
+static inline void enlng_gf_pow2523(EnlngGf25519 o, const EnlngGf25519 i) {
+  EnlngGf25519 c;
+  enlng_gf_copy(c, i);
+  for (int a = 250; a >= 0; a--) {
+    enlng_gf_sq(c, c);
+    if (a != 1)
+      enlng_gf_mul(c, c, i);
+  }
+  enlng_gf_copy(o, c);
+}
+
+static inline void enlng_x25519_scalarmult(const uint8_t k_in[32],
+                                          const uint8_t u_in[32], uint8_t out[32]) {
+  static const EnlngGf25519 c121665 = {0xdb41u, 1u, 0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+  uint8_t k[32];
+  memcpy(k, k_in, 32u);
+  k[0] &= 248u;
+  k[31] &= 127u;
+  k[31] |= 64u;
+
+  EnlngGf25519 x1, x2, z2, x3, z3, a, aa, b, bb, e, c, d, da, cb, t0, t1;
+  enlng_gf_unpack(x1, u_in);
+  enlng_gf_one(x2);
+  enlng_gf_zero(z2);
+  enlng_gf_copy(x3, x1);
+  enlng_gf_one(z3);
+
+  uint64_t swap = 0;
+  for (int pos = 254; pos >= 0; pos--) {
+    uint64_t bit = (uint64_t)((k[pos >> 3] >> (pos & 7)) & 1u);
+    swap ^= bit;
+    enlng_gf_sel(x2, x3, swap);
+    enlng_gf_sel(z2, z3, swap);
+    swap = bit;
+
+    enlng_gf_add(a, x2, z2);
+    enlng_gf_sq(aa, a);
+    enlng_gf_sub(b, x2, z2);
+    enlng_gf_sq(bb, b);
+    enlng_gf_sub(e, aa, bb);
+    enlng_gf_add(c, x3, z3);
+    enlng_gf_sub(d, x3, z3);
+    enlng_gf_mul(da, d, a);
+    enlng_gf_mul(cb, c, b);
+    enlng_gf_add(t0, da, cb);
+    enlng_gf_sq(x3, t0);
+    enlng_gf_sub(t1, da, cb);
+    enlng_gf_sq(t1, t1);
+    enlng_gf_mul(z3, x1, t1);
+    enlng_gf_mul(x2, aa, bb);
+    enlng_gf_mul(t0, e, c121665);
+    enlng_gf_add(t0, aa, t0);
+    enlng_gf_mul(z2, e, t0);
+  }
+  enlng_gf_sel(x2, x3, swap);
+  enlng_gf_sel(z2, z3, swap);
+  enlng_gf_inv(z2, z2);
+  enlng_gf_mul(x2, x2, z2);
+  enlng_gf_pack(out, x2);
+  enlng_zeroize(k, sizeof(k));
+  enlng_zeroize(x2, sizeof(x2));
+  enlng_zeroize(z2, sizeof(z2));
+  enlng_zeroize(x3, sizeof(x3));
+  enlng_zeroize(z3, sizeof(z3));
+}
+
+static inline EnlngVal enlng_builtin_x25519_keypair(void) {
+  EnlngVal r = enlng_builtin_random_bytes(enlng_make_int(32));
+  EnlngBytes *priv_b = r.as.bytes;
+  priv_b->data[0] &= 248u;
+  priv_b->data[31] &= 127u;
+  priv_b->data[31] |= 64u;
+  EnlngBytes *pub_b = enlng_bytes_create(32u);
+  uint8_t base[32];
+  memset(base, 0, sizeof(base));
+  base[0] = 9u;
+  enlng_x25519_scalarmult(priv_b->data, base, pub_b->data);
+  EnlngVal m = enlng_make_map(enlng_map_create());
+  enlng_map_set(m, "private", r);
+  enlng_map_set(m, "public", enlng_make_bytes(pub_b));
+  return m;
+}
+
+static inline EnlngVal enlng_builtin_x25519_shared(EnlngVal priv_v, EnlngVal peer_pub_v) {
+  const uint8_t *priv = NULL, *pub = NULL;
+  size_t priv_len = 0, pub_len = 0;
+  enlng_as_byte_slice("x25519_shared", priv_v, &priv, &priv_len);
+  enlng_as_byte_slice("x25519_shared", peer_pub_v, &pub, &pub_len);
+  if (priv_len != 32u)
+    enlng_throw("x25519_shared: private key must be exactly 32 bytes.");
+  if (pub_len != 32u)
+    enlng_throw("x25519_shared: peer public key must be exactly 32 bytes.");
+  EnlngBytes *out = enlng_bytes_create(32u);
+  enlng_x25519_scalarmult(priv, pub, out->data);
+  return enlng_make_bytes(out);
+}
+
+/* Ed25519 (RFC 8032) */
+static inline void enlng_ed_add(EnlngGf25519 p[4], const EnlngGf25519 q[4]) {
+  static const EnlngGf25519 ed_d2 = {
+    0xf159u, 0x26b2u, 0x9b94u, 0xebd6u, 0xb156u, 0x8283u, 0x149au, 0x00e0u,
+    0xd130u, 0xeef3u, 0x80f2u, 0x198eu, 0xfce7u, 0x56dfu, 0xd9dcu, 0x2406u
+  };
+  EnlngGf25519 a, b, c, d, t, e, f, g, h;
+  enlng_gf_sub(a, p[1], p[0]);
+  enlng_gf_sub(t, q[1], q[0]);
+  enlng_gf_mul(a, a, t);
+  enlng_gf_add(b, p[0], p[1]);
+  enlng_gf_add(t, q[0], q[1]);
+  enlng_gf_mul(b, b, t);
+  enlng_gf_mul(c, p[3], q[3]);
+  enlng_gf_mul(c, c, ed_d2);
+  enlng_gf_mul(d, p[2], q[2]);
+  enlng_gf_add(d, d, d);
+  enlng_gf_sub(e, b, a);
+  enlng_gf_sub(f, d, c);
+  enlng_gf_add(g, d, c);
+  enlng_gf_add(h, b, a);
+  enlng_gf_mul(p[0], e, f);
+  enlng_gf_mul(p[1], h, g);
+  enlng_gf_mul(p[2], g, f);
+  enlng_gf_mul(p[3], e, h);
+}
+
+static inline void enlng_ed_cswap(EnlngGf25519 p[4], EnlngGf25519 q[4], uint64_t b) {
+  for (int i = 0; i < 4; i++)
+    enlng_gf_sel(p[i], q[i], b);
+}
+
+static inline void enlng_ed_pack(uint8_t r[32], const EnlngGf25519 p[4]) {
+  EnlngGf25519 tx, ty, zi;
+  uint8_t sx[32];
+  enlng_gf_inv(zi, p[2]);
+  enlng_gf_mul(tx, p[0], zi);
+  enlng_gf_mul(ty, p[1], zi);
+  enlng_gf_pack(r, ty);
+  enlng_gf_pack(sx, tx);
+  r[31] ^= (uint8_t)((sx[0] & 1u) << 7);
+}
+
+static inline void enlng_ed_scalarmult(EnlngGf25519 p[4], const EnlngGf25519 q[4],
+                                       const uint8_t s[32]) {
+  EnlngGf25519 qp[4];
+  for (int i = 0; i < 4; i++)
+    enlng_gf_copy(qp[i], q[i]);
+  enlng_gf_zero(p[0]);
+  enlng_gf_one(p[1]);
+  enlng_gf_one(p[2]);
+  enlng_gf_zero(p[3]);
+  for (int i = 255; i >= 0; i--) {
+    uint64_t b = (uint64_t)((s[i >> 3] >> (i & 7)) & 1u);
+    enlng_ed_cswap(p, qp, b);
+    enlng_ed_add(qp, p);
+    enlng_ed_add(p, p);
+    enlng_ed_cswap(p, qp, b);
+  }
+}
+
+static inline void enlng_ed_scalarmult_base(EnlngGf25519 p[4], const uint8_t s[32]) {
+  static const EnlngGf25519 bx = {
+    0xd51au, 0x8f25u, 0x2d60u, 0xc956u, 0xa7b2u, 0x9525u, 0xc760u, 0x692cu,
+    0xdc5cu, 0xfdd6u, 0xe231u, 0xc0a4u, 0x53feu, 0xcd6eu, 0x36d3u, 0x2169u
+  };
+  static const EnlngGf25519 by = {
+    0x6658u, 0x6666u, 0x6666u, 0x6666u, 0x6666u, 0x6666u, 0x6666u, 0x6666u,
+    0x6666u, 0x6666u, 0x6666u, 0x6666u, 0x6666u, 0x6666u, 0x6666u, 0x6666u
+  };
+  EnlngGf25519 q[4];
+  enlng_gf_copy(q[0], bx);
+  enlng_gf_copy(q[1], by);
+  enlng_gf_one(q[2]);
+  enlng_gf_mul(q[3], bx, by);
+  enlng_ed_scalarmult(p, q, s);
+}
+
+static inline int enlng_ed_unpack_strict(EnlngGf25519 r[4], const uint8_t p[32]) {
+  static const EnlngGf25519 ed_d = {
+    0x78a3u, 0x1359u, 0x4dcau, 0x75ebu, 0xd8abu, 0x4141u, 0x0a4du, 0x0070u,
+    0xe898u, 0x7779u, 0x4079u, 0x8cc7u, 0xfe73u, 0x2b6fu, 0x6ceeu, 0x5203u
+  };
+  static const EnlngGf25519 ed_i = {
+    0xa0b0u, 0x4a0eu, 0x1b27u, 0xc4eeu, 0xe478u, 0xad2fu, 0x1806u, 0x2f43u,
+    0xd7a7u, 0x3dfbu, 0x0099u, 0x2b4du, 0xdf0bu, 0x4fc1u, 0x2480u, 0x2b83u
+  };
+  EnlngGf25519 y_plus_19;
+  for (int i = 0; i < 16; i++)
+    y_plus_19[i] = (uint64_t)p[2 * i] + ((uint64_t)p[2 * i + 1] << 8);
+  y_plus_19[15] &= 0x7fffULL;
+  y_plus_19[0] += 19ULL;
+  for (int i = 0; i < 15; i++) {
+    uint64_t c = y_plus_19[i] >> 16;
+    y_plus_19[i] &= 0xffffULL;
+    y_plus_19[i + 1] += c;
+  }
+  if (y_plus_19[15] >= 0x8000ULL)
+    return 0;
+
+  EnlngGf25519 t, u, v, v3, v7, chk;
+  enlng_gf_one(r[2]);
+  enlng_gf_unpack(r[1], p);
+  enlng_gf_sq(u, r[1]);
+  enlng_gf_mul(v, u, ed_d);
+  enlng_gf_sub(u, u, r[2]);
+  enlng_gf_add(v, v, r[2]);
+
+  enlng_gf_sq(t, v);
+  enlng_gf_mul(v3, t, v);
+  enlng_gf_sq(v7, v3);
+  enlng_gf_mul(v7, v7, v);
+  enlng_gf_mul(t, u, v7);
+  enlng_gf_pow2523(t, t);
+  enlng_gf_mul(r[0], u, v3);
+  enlng_gf_mul(r[0], r[0], t);
+
+  enlng_gf_sq(chk, r[0]);
+  enlng_gf_mul(chk, chk, v);
+  if (!enlng_gf_eq(chk, u)) {
+    enlng_gf_mul(r[0], r[0], ed_i);
+    enlng_gf_sq(chk, r[0]);
+    enlng_gf_mul(chk, chk, v);
+    if (!enlng_gf_eq(chk, u))
+      return 0;
+  }
+
+  uint8_t sx[32];
+  enlng_gf_pack(sx, r[0]);
+  int sign = (p[31] >> 7) & 1;
+  if (enlng_gf_is_zero(r[0]) && sign)
+    return 0;
+  if ((sx[0] & 1) != sign) {
+    EnlngGf25519 zero;
+    enlng_gf_zero(zero);
+    enlng_gf_sub(r[0], zero, r[0]);
+  }
+  enlng_gf_mul(r[3], r[0], r[1]);
+  return 1;
+}
+
+static inline int64_t enlng_ed_floor_div256(int64_t v) {
+  return (v >= 0) ? (v >> 8) : -(((-v) + 255) >> 8);
+}
+
+static inline void enlng_ed_mod_l(uint8_t r[32], int64_t x[64]) {
+  static const uint8_t ed_l[32] = {
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+    0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x10
+  };
+  for (int i = 63; i >= 32; i--) {
+    int64_t carry = 0;
+    int j;
+    for (j = i - 32; j < i - 12; j++) {
+      x[j] += carry - 16 * x[i] * (int64_t)ed_l[j - (i - 32)];
+      carry = enlng_ed_floor_div256(x[j] + 128);
+      x[j] -= carry * 256;
+    }
+    x[j] += carry;
+    x[i] = 0;
+  }
+  int64_t carry = 0;
+  for (int j = 0; j < 32; j++) {
+    x[j] += carry - (x[31] >> 4) * (int64_t)ed_l[j];
+    carry = enlng_ed_floor_div256(x[j]);
+    x[j] -= carry * 256;
+  }
+  for (int j = 0; j < 32; j++)
+    x[j] -= carry * (int64_t)ed_l[j];
+  for (int i = 0; i < 32; i++) {
+    x[i + 1] += enlng_ed_floor_div256(x[i]);
+    r[i] = (uint8_t)(x[i] & 255);
+  }
+}
+
+static inline void enlng_ed_sc_reduce(uint8_t r[64]) {
+  int64_t x[64];
+  for (int i = 0; i < 64; i++)
+    x[i] = (int64_t)r[i];
+  enlng_ed_mod_l(r, x);
+  enlng_zeroize(x, sizeof(x));
+}
+
+static inline int enlng_ed_sc_lt_l(const uint8_t s[32]) {
+  static const uint8_t ed_l[32] = {
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+    0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x10
+  };
+  for (int i = 31; i >= 0; i--) {
+    if (s[i] < ed_l[i])
+      return 1;
+    if (s[i] > ed_l[i])
+      return 0;
+  }
+  return 0;
+}
+
+static inline void enlng_ed25519_pubkey(const uint8_t seed[32], uint8_t pub[32]) {
+  uint8_t h[64];
+  enlng_sha512_raw(seed, 32u, h);
+  h[0] &= 248u;
+  h[31] &= 63u;
+  h[31] |= 64u;
+  EnlngGf25519 p[4];
+  enlng_ed_scalarmult_base(p, h);
+  enlng_ed_pack(pub, p);
+  enlng_zeroize(h, sizeof(h));
+}
+
+static inline EnlngVal enlng_builtin_ed25519_keypair(void) {
+  EnlngVal r = enlng_builtin_random_bytes(enlng_make_int(32));
+  EnlngBytes *pub_b = enlng_bytes_create(32u);
+  enlng_ed25519_pubkey(r.as.bytes->data, pub_b->data);
+  EnlngVal m = enlng_make_map(enlng_map_create());
+  enlng_map_set(m, "private", r);
+  enlng_map_set(m, "public", enlng_make_bytes(pub_b));
+  return m;
+}
+
+static inline EnlngVal enlng_builtin_ed25519_sign(EnlngVal priv_v, EnlngVal msg_v) {
+  const uint8_t *priv = NULL, *msg = NULL;
+  size_t priv_len = 0, mlen = 0;
+  enlng_as_byte_slice("ed25519_sign", priv_v, &priv, &priv_len);
+  enlng_as_byte_slice("ed25519_sign", msg_v, &msg, &mlen);
+  if (priv_len != 32u && priv_len != 64u)
+    enlng_throw("ed25519_sign: private key must be 32 bytes (seed) or 64 bytes (seed || public).");
+
+  uint8_t h[64], pub[32], r[64], k[64];
+  enlng_sha512_raw(priv, 32u, h);
+  h[0] &= 248u;
+  h[31] &= 63u;
+  h[31] |= 64u;
+  EnlngGf25519 p[4];
+  enlng_ed_scalarmult_base(p, h);
+  enlng_ed_pack(pub, p);
+
+  if (priv_len == 64u && !enlng_c2_ct_equal(pub, priv + 32, 32u)) {
+    enlng_zeroize(h, sizeof(h));
+    enlng_throw("ed25519_sign: 64-byte private key public suffix does not match seed.");
+  }
+
+  EnlngBytes *sig = enlng_bytes_create(64u);
+  EnlngSha512 sc;
+  enlng_sha512_init(&sc);
+  enlng_sha512_update(&sc, h + 32, 32u);
+  enlng_sha512_update(&sc, msg, mlen);
+  enlng_sha512_final(&sc, r);
+  enlng_ed_sc_reduce(r);
+
+  enlng_ed_scalarmult_base(p, r);
+  enlng_ed_pack(sig->data, p);
+
+  enlng_sha512_init(&sc);
+  enlng_sha512_update(&sc, sig->data, 32u);
+  enlng_sha512_update(&sc, pub, 32u);
+  enlng_sha512_update(&sc, msg, mlen);
+  enlng_sha512_final(&sc, k);
+  enlng_ed_sc_reduce(k);
+
+  int64_t x[64];
+  for (int i = 0; i < 64; i++)
+    x[i] = 0;
+  for (int i = 0; i < 32; i++)
+    x[i] = (int64_t)r[i];
+  for (int i = 0; i < 32; i++) {
+    for (int j = 0; j < 32; j++)
+      x[i + j] += (int64_t)k[i] * (int64_t)h[j];
+  }
+  enlng_ed_mod_l(sig->data + 32, x);
+  enlng_zeroize(x, sizeof(x));
+  enlng_zeroize(h, sizeof(h));
+  enlng_zeroize(r, sizeof(r));
+  enlng_zeroize(k, sizeof(k));
+  return enlng_make_bytes(sig);
+}
+
+static inline EnlngVal enlng_builtin_ed25519_verify(EnlngVal pub_v, EnlngVal msg_v, EnlngVal sig_v) {
+  const uint8_t *pub = NULL, *msg = NULL, *sig = NULL;
+  size_t pub_len = 0, mlen = 0, sig_len = 0;
+  enlng_as_byte_slice("ed25519_verify", pub_v, &pub, &pub_len);
+  enlng_as_byte_slice("ed25519_verify", msg_v, &msg, &mlen);
+  enlng_as_byte_slice("ed25519_verify", sig_v, &sig, &sig_len);
+  if (pub_len != 32u || sig_len != 64u)
+    return enlng_make_bool(false);
+  if (!enlng_ed_sc_lt_l(sig + 32))
+    return enlng_make_bool(false);
+
+  EnlngGf25519 A[4], R_pt[4], sb[4], ka[4];
+  if (!enlng_ed_unpack_strict(A, pub))
+    return enlng_make_bool(false);
+  if (!enlng_ed_unpack_strict(R_pt, sig))
+    return enlng_make_bool(false);
+
+  EnlngGf25519 zero;
+  enlng_gf_zero(zero);
+  enlng_gf_sub(A[0], zero, A[0]);
+  enlng_gf_sub(A[3], zero, A[3]);
+
+  uint8_t k[64], rcheck[32];
+  EnlngSha512 sc;
+  enlng_sha512_init(&sc);
+  enlng_sha512_update(&sc, sig, 32u);
+  enlng_sha512_update(&sc, pub, 32u);
+  enlng_sha512_update(&sc, msg, mlen);
+  enlng_sha512_final(&sc, k);
+  enlng_ed_sc_reduce(k);
+
+  enlng_ed_scalarmult(ka, A, k);
+  enlng_ed_scalarmult_base(sb, sig + 32);
+  enlng_ed_add(sb, ka);
+  enlng_ed_pack(rcheck, sb);
+  return enlng_make_bool(enlng_c2_ct_equal(rcheck, sig, 32u) != 0);
+}
+
+/* ==================== 7. Argon2id (RFC 9106 v0x13 type=2) ==================== */
+typedef struct {
+  uint64_t v[128];
+} EnlngArgonBlock;
+
+static inline uint64_t enlng_argon_fblamka(uint64_t x, uint64_t y) {
+  uint64_t xl = (uint64_t)(uint32_t)x;
+  uint64_t yl = (uint64_t)(uint32_t)y;
+  return x + y + 2ULL * xl * yl;
+}
+
+#define ENLNG_ARGON_G(a, b, c, d) do { \
+    a = enlng_argon_fblamka(a, b); d = ENLNG_C2_ROTR64(d ^ a, 32); \
+    c = enlng_argon_fblamka(c, d); b = ENLNG_C2_ROTR64(b ^ c, 24); \
+    a = enlng_argon_fblamka(a, b); d = ENLNG_C2_ROTR64(d ^ a, 16); \
+    c = enlng_argon_fblamka(c, d); b = ENLNG_C2_ROTR64(b ^ c, 63); \
+  } while (0)
+
+static inline void enlng_argon_perm_p(uint64_t *v0, uint64_t *v1, uint64_t *v2, uint64_t *v3,
+                                      uint64_t *v4, uint64_t *v5, uint64_t *v6, uint64_t *v7,
+                                      uint64_t *v8, uint64_t *v9, uint64_t *v10, uint64_t *v11,
+                                      uint64_t *v12, uint64_t *v13, uint64_t *v14, uint64_t *v15) {
+  ENLNG_ARGON_G(*v0, *v4,  *v8, *v12);
+  ENLNG_ARGON_G(*v1, *v5,  *v9, *v13);
+  ENLNG_ARGON_G(*v2, *v6, *v10, *v14);
+  ENLNG_ARGON_G(*v3, *v7, *v11, *v15);
+  ENLNG_ARGON_G(*v0, *v5, *v10, *v15);
+  ENLNG_ARGON_G(*v1, *v6, *v11, *v12);
+  ENLNG_ARGON_G(*v2, *v7,  *v8, *v13);
+  ENLNG_ARGON_G(*v3, *v4,  *v9, *v14);
+}
+#undef ENLNG_ARGON_G
+
+static inline void enlng_argon_fill_block(const EnlngArgonBlock *prev,
+                                          const EnlngArgonBlock *ref,
+                                          EnlngArgonBlock *next, int with_xor) {
+  EnlngArgonBlock R, Z;
+  for (int i = 0; i < 128; i++)
+    R.v[i] = prev->v[i] ^ ref->v[i];
+  Z = R;
+  for (int i = 0; i < 8; i++) {
+    int b = 16 * i;
+    enlng_argon_perm_p(&Z.v[b+0], &Z.v[b+1], &Z.v[b+2],  &Z.v[b+3],
+                       &Z.v[b+4], &Z.v[b+5], &Z.v[b+6],  &Z.v[b+7],
+                       &Z.v[b+8], &Z.v[b+9], &Z.v[b+10], &Z.v[b+11],
+                       &Z.v[b+12],&Z.v[b+13],&Z.v[b+14], &Z.v[b+15]);
+  }
+  for (int i = 0; i < 8; i++) {
+    int c = 2 * i;
+    enlng_argon_perm_p(&Z.v[c+0],  &Z.v[c+1],  &Z.v[c+16], &Z.v[c+17],
+                       &Z.v[c+32], &Z.v[c+33], &Z.v[c+48], &Z.v[c+49],
+                       &Z.v[c+64], &Z.v[c+65], &Z.v[c+80], &Z.v[c+81],
+                       &Z.v[c+96], &Z.v[c+97], &Z.v[c+112],&Z.v[c+113]);
+  }
+  for (int i = 0; i < 128; i++) {
+    uint64_t val = R.v[i] ^ Z.v[i];
+    next->v[i] = with_xor ? (next->v[i] ^ val) : val;
+  }
+  enlng_zeroize(&R, sizeof(R));
+  enlng_zeroize(&Z, sizeof(Z));
+}
+
+static inline void enlng_argon_h_prime(const uint8_t *in, size_t inlen,
+                                       uint8_t *out, uint32_t tau) {
+  uint8_t le[4];
+  enlng_c2_store32_le(le, tau);
+  if (tau <= 64u) {
+    EnlngBlake2b S;
+    enlng_blake2b_init(&S, tau, NULL, 0u);
+    enlng_blake2b_update(&S, le, 4u);
+    enlng_blake2b_update(&S, in, inlen);
+    enlng_blake2b_final(&S, out);
+    return;
+  }
+  uint8_t vi[64];
+  EnlngBlake2b S;
+  enlng_blake2b_init(&S, 64u, NULL, 0u);
+  enlng_blake2b_update(&S, le, 4u);
+  enlng_blake2b_update(&S, in, inlen);
+  enlng_blake2b_final(&S, vi);
+  memcpy(out, vi, 32u);
+  uint32_t out_pos = 32u;
+  uint32_t rem = tau - 32u;
+  while (rem > 64u) {
+    enlng_blake2b_raw(vi, 64u, NULL, 0u, vi, 64u);
+    memcpy(out + out_pos, vi, 32u);
+    out_pos += 32u;
+    rem -= 32u;
+  }
+  enlng_blake2b_raw(vi, 64u, NULL, 0u, out + out_pos, rem);
+  enlng_zeroize(vi, sizeof(vi));
+}
+
+static inline int enlng_argon2id_raw(const uint8_t *pwd, size_t pwdlen,
+                                     const uint8_t *salt, size_t saltlen,
+                                     uint32_t t_cost, uint32_t m_cost, uint32_t lanes,
+                                     uint8_t *out, uint32_t outlen) {
+  uint32_t mem_blocks = 4u * lanes * (m_cost / (4u * lanes));
+  uint32_t q = mem_blocks / lanes;
+  uint32_t seg_len = q / 4u;
+  EnlngArgonBlock *mem = (EnlngArgonBlock *)calloc((size_t)mem_blocks, sizeof(EnlngArgonBlock));
+  if (!mem)
+    return 0;
+
+  uint8_t h0[64], le[4];
+  EnlngBlake2b B;
+  enlng_blake2b_init(&B, 64u, NULL, 0u);
+  enlng_c2_store32_le(le, lanes);            enlng_blake2b_update(&B, le, 4u);
+  enlng_c2_store32_le(le, outlen);           enlng_blake2b_update(&B, le, 4u);
+  enlng_c2_store32_le(le, m_cost);           enlng_blake2b_update(&B, le, 4u);
+  enlng_c2_store32_le(le, t_cost);           enlng_blake2b_update(&B, le, 4u);
+  enlng_c2_store32_le(le, 0x13u);            enlng_blake2b_update(&B, le, 4u);
+  enlng_c2_store32_le(le, 2u);               enlng_blake2b_update(&B, le, 4u);
+  enlng_c2_store32_le(le, (uint32_t)pwdlen); enlng_blake2b_update(&B, le, 4u);
+  if (pwdlen > 0 && pwd)
+    enlng_blake2b_update(&B, pwd, pwdlen);
+  enlng_c2_store32_le(le, (uint32_t)saltlen); enlng_blake2b_update(&B, le, 4u);
+  if (saltlen > 0 && salt)
+    enlng_blake2b_update(&B, salt, saltlen);
+  enlng_c2_store32_le(le, 0u); enlng_blake2b_update(&B, le, 4u);
+  enlng_c2_store32_le(le, 0u); enlng_blake2b_update(&B, le, 4u);
+  enlng_blake2b_final(&B, h0);
+
+  uint8_t seed[72], blk_bytes[1024];
+  memcpy(seed, h0, 64u);
+  for (uint32_t l = 0; l < lanes; l++) {
+    enlng_c2_store32_le(seed + 68, l);
+    enlng_c2_store32_le(seed + 64, 0u);
+    enlng_argon_h_prime(seed, 72u, blk_bytes, 1024u);
+    for (int i = 0; i < 128; i++)
+      mem[l * q + 0].v[i] = enlng_c2_load64_le(blk_bytes + i * 8);
+    enlng_c2_store32_le(seed + 64, 1u);
+    enlng_argon_h_prime(seed, 72u, blk_bytes, 1024u);
+    for (int i = 0; i < 128; i++)
+      mem[l * q + 1].v[i] = enlng_c2_load64_le(blk_bytes + i * 8);
+  }
+
+  EnlngArgonBlock zero_blk, addr_blk, inp_blk, tmp_blk;
+  memset(&zero_blk, 0, sizeof(zero_blk));
+  memset(&addr_blk, 0, sizeof(addr_blk));
+  for (uint32_t pass = 0; pass < t_cost; pass++) {
+    for (uint32_t slice = 0; slice < 4u; slice++) {
+      for (uint32_t lane = 0; lane < lanes; lane++) {
+        int data_indep = (pass == 0 && slice < 2u);
+        if (data_indep) {
+          memset(&inp_blk, 0, sizeof(inp_blk));
+          inp_blk.v[0] = pass;
+          inp_blk.v[1] = lane;
+          inp_blk.v[2] = slice;
+          inp_blk.v[3] = mem_blocks;
+          inp_blk.v[4] = t_cost;
+          inp_blk.v[5] = 2u;
+        }
+        uint32_t start_idx = (pass == 0 && slice == 0) ? 2u : 0u;
+        for (uint32_t idx = start_idx; idx < seg_len; idx++) {
+          if (data_indep && (idx == start_idx || (idx % 128u) == 0u)) {
+            inp_blk.v[6]++;
+            enlng_argon_fill_block(&zero_blk, &inp_blk, &tmp_blk, 0);
+            enlng_argon_fill_block(&zero_blk, &tmp_blk, &addr_blk, 0);
+          }
+          uint32_t curr_idx = slice * seg_len + idx;
+          uint32_t curr_off = lane * q + curr_idx;
+          uint32_t prev_off = (curr_idx == 0u) ? (lane * q + q - 1u) : (curr_off - 1u);
+          uint64_t j12 = data_indep ? addr_blk.v[idx % 128u] : mem[prev_off].v[0];
+          uint32_t j1 = (uint32_t)(j12 & 0xFFFFFFFFULL);
+          uint32_t j2 = (uint32_t)(j12 >> 32);
+          uint32_t ref_lane = (pass == 0 && slice == 0) ? lane : (j2 % lanes);
+          uint32_t w;
+          if (pass == 0) {
+            if (slice == 0)
+              w = idx - 1u;
+            else if (ref_lane == lane)
+              w = slice * seg_len + idx - 1u;
+            else
+              w = slice * seg_len - (idx == 0u ? 1u : 0u);
+          } else {
+            if (ref_lane == lane)
+              w = q - seg_len + idx - 1u;
+            else
+              w = q - seg_len - (idx == 0u ? 1u : 0u);
+          }
+          uint64_t x = ((uint64_t)j1 * (uint64_t)j1) >> 32;
+          uint64_t y = ((uint64_t)w * x) >> 32;
+          uint64_t zz = (uint64_t)w - 1ULL - y;
+          uint32_t start_pos = (pass == 0) ? 0u : ((slice == 3u) ? 0u : (slice + 1u) * seg_len);
+          uint32_t ref_idx = (uint32_t)((start_pos + zz) % (uint64_t)q);
+          uint32_t ref_off = ref_lane * q + ref_idx;
+          enlng_argon_fill_block(&mem[prev_off], &mem[ref_off], &mem[curr_off], pass > 0);
+        }
+      }
+    }
+  }
+
+  EnlngArgonBlock final_blk = mem[q - 1u];
+  for (uint32_t l = 1; l < lanes; l++) {
+    for (int i = 0; i < 128; i++)
+      final_blk.v[i] ^= mem[l * q + q - 1u].v[i];
+  }
+  for (int i = 0; i < 128; i++)
+    enlng_c2_store64_le(blk_bytes + i * 8, final_blk.v[i]);
+  enlng_argon_h_prime(blk_bytes, 1024u, out, outlen);
+
+  enlng_zeroize(mem, (size_t)mem_blocks * sizeof(EnlngArgonBlock));
+  free(mem);
+  enlng_zeroize(h0, sizeof(h0));
+  enlng_zeroize(seed, sizeof(seed));
+  enlng_zeroize(blk_bytes, sizeof(blk_bytes));
+  enlng_zeroize(&addr_blk, sizeof(addr_blk));
+  enlng_zeroize(&inp_blk, sizeof(inp_blk));
+  enlng_zeroize(&tmp_blk, sizeof(tmp_blk));
+  enlng_zeroize(&final_blk, sizeof(final_blk));
+  return 1;
+}
+
+static inline EnlngVal enlng_builtin_argon2id(EnlngVal pwd_v, EnlngVal salt_v,
+                                              EnlngVal time_v, EnlngVal mem_v,
+                                              EnlngVal para_v, EnlngVal hlen_v) {
+  const uint8_t *pwd = NULL, *salt = NULL;
+  size_t pwd_len = 0, salt_len = 0;
+  enlng_as_byte_slice("argon2id", pwd_v, &pwd, &pwd_len);
+  enlng_as_byte_slice("argon2id", salt_v, &salt, &salt_len);
+  int64_t t_cost = enlng_need_whole("argon2id", time_v);
+  int64_t mem_kib = enlng_need_whole("argon2id", mem_v);
+  int64_t para = enlng_need_whole("argon2id", para_v);
+  int64_t hlen = enlng_need_whole("argon2id", hlen_v);
+
+  if (t_cost < 1 || t_cost > 100)
+    enlng_throw("argon2id: time_cost must be between 1 and 100.");
+  if (para < 1 || para > 16)
+    enlng_throw("argon2id: parallelism must be between 1 and 16.");
+  if (mem_kib < 8 * para || mem_kib > 262144)
+    enlng_throw("argon2id: mem_kib must be between 8 * parallelism and 262144.");
+  if (hlen < 4 || hlen > 1024)
+    enlng_throw("argon2id: hash_len must be between 4 and 1024.");
+  if (pwd_len > (size_t)0xFFFFFFFFu || salt_len > (size_t)0xFFFFFFFFu)
+    enlng_throw("argon2id: password or salt exceeds 4 GiB limit.");
+
+  EnlngBytes *out = enlng_bytes_create((size_t)hlen);
+  if (!enlng_argon2id_raw(pwd, pwd_len, salt, salt_len,
+                          (uint32_t)t_cost, (uint32_t)mem_kib, (uint32_t)para,
+                          out->data, (uint32_t)hlen)) {
+    enlng_out_of_memory((size_t)mem_kib * 1024u);
+  }
+  return enlng_make_bytes(out);
+}
+
+#endif /* ENLNG_WAVE1_CRYPTO_V2_INC */
 static inline EnlngVal enlng_builtin_hex_encode(EnlngVal text) {
   const unsigned char *s = (const unsigned char *)enlng_need_text("hex_encode", text);
   size_t n = strlen((const char *)s);
@@ -6020,92 +7774,3337 @@ static inline EnlngVal enlng_builtin_file_size(EnlngVal p) {
   return enlng_make_int(n);
 }
 
-/* --- Tables: CSV text to a list of rows and back --- */
+#ifndef ENLNG_WAVE1_COMPRESS_FORMATS_INC
+#define ENLNG_WAVE1_COMPRESS_FORMATS_INC
+
+#ifndef ENLNG_DECOMPRESS_MAX_OUT
+#define ENLNG_DECOMPRESS_MAX_OUT 67108864u /* 64 MiB */
+#endif
+
+#ifndef ENLNG_FMT_MAX_DEPTH
+#define ENLNG_FMT_MAX_DEPTH 64
+#endif
+
+
+/* --- Internal Growable Byte Buffer --- */
+typedef struct {
+  uint8_t *data;
+  size_t len;
+  size_t cap;
+} W1Buf;
+
+static inline void w1_buf_free(W1Buf *b) {
+  free(b->data);
+  b->data = NULL;
+  b->len = 0;
+  b->cap = 0;
+}
+
+static inline bool w1_buf_reserve(W1Buf *b, size_t extra, size_t max_cap) {
+  if (extra > max_cap || b->len > max_cap - extra)
+    return false;
+  size_t need = b->len + extra;
+  if (need <= b->cap)
+    return true;
+  size_t ncap = b->cap ? b->cap : 256u;
+  while (ncap < need) {
+    if (ncap > max_cap / 2u) {
+      ncap = max_cap;
+      break;
+    }
+    ncap *= 2u;
+  }
+  if (ncap < need)
+    ncap = need;
+  uint8_t *nb = (uint8_t *)realloc(b->data, ncap);
+  if (!nb)
+    return false;
+  b->data = nb;
+  b->cap = ncap;
+  return true;
+}
+
+static inline bool w1_buf_push(W1Buf *b, uint8_t ch, size_t max_cap) {
+  if (!w1_buf_reserve(b, 1u, max_cap))
+    return false;
+  b->data[b->len++] = ch;
+  return true;
+}
+
+static inline bool w1_buf_append(W1Buf *b, const void *src, size_t n, size_t max_cap) {
+  if (n == 0)
+    return true;
+  if (!w1_buf_reserve(b, n, max_cap))
+    return false;
+  memcpy(b->data + b->len, src, n);
+  b->len += n;
+  return true;
+}
+
+static inline bool w1_buf_puts(W1Buf *b, const char *s, size_t max_cap) {
+  return w1_buf_append(b, s, strlen(s), max_cap);
+}
+
+static inline bool w1_buf_put_u16_le(W1Buf *b, uint16_t v, size_t max_cap) {
+  uint8_t tmp[2];
+  tmp[0] = (uint8_t)(v & 0xFFu);
+  tmp[1] = (uint8_t)((v >> 8) & 0xFFu);
+  return w1_buf_append(b, tmp, 2u, max_cap);
+}
+
+static inline bool w1_buf_put_u32_le(W1Buf *b, uint32_t v, size_t max_cap) {
+  uint8_t tmp[4];
+  tmp[0] = (uint8_t)(v & 0xFFu);
+  tmp[1] = (uint8_t)((v >> 8) & 0xFFu);
+  tmp[2] = (uint8_t)((v >> 16) & 0xFFu);
+  tmp[3] = (uint8_t)((v >> 24) & 0xFFu);
+  return w1_buf_append(b, tmp, 4u, max_cap);
+}
+
+static inline uint16_t w1_rd_u16_le(const uint8_t *p) {
+  return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline uint32_t w1_rd_u32_le(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline EnlngMap *w1_need_map(const char *fn, EnlngVal v) {
+  if (v.type == ENLNG_VAL_MAP && v.as.m)
+    return v.as.m;
+  char msg[200];
+  snprintf(msg, sizeof(msg), "'%s' needs a map, but got %s.", fn, enlng_kind(v));
+  enlng_throw(msg);
+  return NULL;
+}
+
+static inline EnlngVal w1_bytes_from_w1buf(W1Buf *b) {
+  if (b->len > ENLNG_BYTES_MAX_CAP) {
+    w1_buf_free(b);
+    enlng_throw("Byte buffer exceeds the 256 MB size limit.");
+  }
+  EnlngBytes *out = enlng_bytes_create(b->len);
+  if (b->len > 0 && b->data)
+    memcpy(out->data, b->data, b->len);
+  w1_buf_free(b);
+  return enlng_make_bytes(out);
+}
+
+/* =====================================================================
+ * 1. RFC 1951 DEFLATE (Compressor + Full Dynamic/Fixed/Stored Inflater)
+ * ===================================================================== */
+
+typedef struct {
+  const uint8_t *in;
+  size_t len;
+  size_t pos;
+  uint32_t bitbuf;
+  int bitcnt;
+} W1BitReader;
+
+static inline bool w1_br_ensure(W1BitReader *br, int nbits) {
+  while (br->bitcnt < nbits) {
+    if (br->pos >= br->len)
+      return false;
+    br->bitbuf |= ((uint32_t)br->in[br->pos++]) << br->bitcnt;
+    br->bitcnt += 8;
+  }
+  return true;
+}
+
+static inline bool w1_br_read(W1BitReader *br, int nbits, uint32_t *out) {
+  if (nbits == 0) {
+    *out = 0;
+    return true;
+  }
+  if (!w1_br_ensure(br, nbits))
+    return false;
+  *out = br->bitbuf & ((1u << nbits) - 1u);
+  br->bitbuf >>= nbits;
+  br->bitcnt -= nbits;
+  return true;
+}
+
+static inline void w1_br_align_byte(W1BitReader *br) {
+  int drop = br->bitcnt & 7;
+  br->bitbuf >>= drop;
+  br->bitcnt -= drop;
+}
+
+static inline bool w1_br_read_bytes(W1BitReader *br, uint8_t *dst, size_t n) {
+  w1_br_align_byte(br);
+  size_t got = 0;
+  while (got < n && br->bitcnt >= 8) {
+    dst[got++] = (uint8_t)(br->bitbuf & 0xFFu);
+    br->bitbuf >>= 8;
+    br->bitcnt -= 8;
+  }
+  size_t rem = n - got;
+  if (rem > br->len - br->pos)
+    return false;
+  if (rem > 0) {
+    memcpy(dst + got, br->in + br->pos, rem);
+    br->pos += rem;
+  }
+  return true;
+}
+
+static inline size_t w1_br_bytes_consumed(const W1BitReader *br) {
+  return br->pos - (size_t)(br->bitcnt / 8);
+}
+
+typedef struct {
+  int16_t counts[16];
+  int16_t symbols[288];
+  int num_syms;
+} W1Huff;
+
+static inline bool w1_huff_build(W1Huff *h, const uint8_t *lens, int nsyms,
+                                 bool allow_empty, char *err, size_t errsz) {
+  int16_t offs[16];
+  memset(h, 0, sizeof(*h));
+  for (int i = 0; i < nsyms; i++) {
+    if (lens[i] > 15u) {
+      snprintf(err, errsz, "invalid Huffman code length (%u).", (unsigned)lens[i]);
+      return false;
+    }
+    h->counts[lens[i]]++;
+  }
+  h->num_syms = nsyms - (int)h->counts[0];
+  if (h->num_syms == 0) {
+    if (allow_empty)
+      return true;
+    snprintf(err, errsz, "empty Huffman code table.");
+    return false;
+  }
+  int left = 1;
+  for (int len = 1; len <= 15; len++) {
+    left <<= 1;
+    left -= (int)h->counts[len];
+    if (left < 0) {
+      snprintf(err, errsz, "oversubscribed Huffman tree.");
+      return false;
+    }
+  }
+  if (left > 0 && !(h->num_syms == 1 && h->counts[1] == 1)) {
+    snprintf(err, errsz, "incomplete Huffman tree.");
+    return false;
+  }
+  offs[1] = 0;
+  for (int len = 1; len < 15; len++)
+    offs[len + 1] = (int16_t)(offs[len] + h->counts[len]);
+  for (int sym = 0; sym < nsyms; sym++) {
+    if (lens[sym] != 0)
+      h->symbols[offs[lens[sym]]++] = (int16_t)sym;
+  }
+  return true;
+}
+
+static inline bool w1_huff_decode(W1BitReader *br, const W1Huff *h, int *sym_out) {
+  int code = 0;
+  int first = 0;
+  int index = 0;
+  for (int len = 1; len <= 15; len++) {
+    uint32_t bit = 0;
+    if (!w1_br_read(br, 1, &bit))
+      return false;
+    code |= (int)bit;
+    int count = (int)h->counts[len];
+    if (code - count < first) {
+      *sym_out = (int)h->symbols[index + (code - first)];
+      return true;
+    }
+    index += count;
+    first += count;
+    first <<= 1;
+    code <<= 1;
+  }
+  return false;
+}
+
+static inline bool w1_deflate_decompress_raw(const uint8_t *in, size_t in_len,
+                                             W1Buf *out, size_t *consumed_out,
+                                             char *err, size_t errsz) {
+  static const uint16_t len_base[29] = {
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+  };
+  static const uint8_t len_extra[29] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+  };
+  static const uint16_t dist_base[30] = {
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+  };
+  static const uint8_t dist_extra[30] = {
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+  };
+  static const uint8_t cl_order[19] = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+  };
+
+  memset(out, 0, sizeof(*out));
+  W1BitReader br;
+  br.in = in;
+  br.len = in_len;
+  br.pos = 0;
+  br.bitbuf = 0;
+  br.bitcnt = 0;
+
+  uint32_t bfinal = 0;
+  do {
+    uint32_t btype = 0;
+    if (!w1_br_read(&br, 1, &bfinal) || !w1_br_read(&br, 2, &btype)) {
+      snprintf(err, errsz, "truncated deflate block header.");
+      goto fail;
+    }
+    if (btype == 3u) {
+      snprintf(err, errsz, "invalid deflate block type (BTYPE=11).");
+      goto fail;
+    }
+    if (btype == 0u) {
+      uint8_t hdr[4];
+      if (!w1_br_read_bytes(&br, hdr, 4u)) {
+        snprintf(err, errsz, "truncated stored deflate block.");
+        goto fail;
+      }
+      uint16_t blen = w1_rd_u16_le(hdr);
+      uint16_t bnlen = w1_rd_u16_le(hdr + 2);
+      if ((uint16_t)(blen ^ bnlen) != 0xFFFFu) {
+        snprintf(err, errsz, "corrupt stored deflate block length checksum.");
+        goto fail;
+      }
+      if (out->len > (size_t)ENLNG_DECOMPRESS_MAX_OUT - (size_t)blen) {
+        snprintf(err, errsz, "decompressed output exceeds 64 MiB limit.");
+        goto fail;
+      }
+      if (!w1_buf_reserve(out, (size_t)blen, (size_t)ENLNG_DECOMPRESS_MAX_OUT)) {
+        snprintf(err, errsz, "out of memory during deflate decompression.");
+        goto fail;
+      }
+      if (blen > 0 && !w1_br_read_bytes(&br, out->data + out->len, (size_t)blen)) {
+        snprintf(err, errsz, "truncated stored deflate block payload.");
+        goto fail;
+      }
+      out->len += (size_t)blen;
+      continue;
+    }
+
+    W1Huff lit_h, dist_h;
+    if (btype == 1u) {
+      uint8_t ll[288], dl[32];
+      for (int i = 0; i <= 143; i++) ll[i] = 8;
+      for (int i = 144; i <= 255; i++) ll[i] = 9;
+      for (int i = 256; i <= 279; i++) ll[i] = 7;
+      for (int i = 280; i <= 287; i++) ll[i] = 8;
+      for (int i = 0; i < 32; i++) dl[i] = 5;
+      if (!w1_huff_build(&lit_h, ll, 288, false, err, errsz) ||
+          !w1_huff_build(&dist_h, dl, 32, false, err, errsz))
+        goto fail;
+    } else {
+      uint32_t hlit_r = 0, hdist_r = 0, hclen_r = 0;
+      if (!w1_br_read(&br, 5, &hlit_r) ||
+          !w1_br_read(&br, 5, &hdist_r) ||
+          !w1_br_read(&br, 4, &hclen_r)) {
+        snprintf(err, errsz, "truncated dynamic Huffman header.");
+        goto fail;
+      }
+      int hlit = (int)hlit_r + 257;
+      int hdist = (int)hdist_r + 1;
+      int hclen = (int)hclen_r + 4;
+      if (hlit > 286 || hdist > 32) {
+        snprintf(err, errsz, "invalid dynamic Huffman table counts.");
+        goto fail;
+      }
+      uint8_t cl_lens[19];
+      memset(cl_lens, 0, sizeof(cl_lens));
+      for (int i = 0; i < hclen; i++) {
+        uint32_t v = 0;
+        if (!w1_br_read(&br, 3, &v)) {
+          snprintf(err, errsz, "truncated dynamic code-length table.");
+          goto fail;
+        }
+        cl_lens[cl_order[i]] = (uint8_t)v;
+      }
+      W1Huff cl_h;
+      if (!w1_huff_build(&cl_h, cl_lens, 19, false, err, errsz))
+        goto fail;
+      uint8_t all_lens[286 + 32];
+      int total = hlit + hdist;
+      int idx = 0;
+      while (idx < total) {
+        int sym = 0;
+        if (!w1_huff_decode(&br, &cl_h, &sym)) {
+          snprintf(err, errsz, "invalid dynamic code-length symbol.");
+          goto fail;
+        }
+        if (sym < 16) {
+          all_lens[idx++] = (uint8_t)sym;
+        } else {
+          uint8_t val = 0;
+          int rep = 0;
+          uint32_t ex = 0;
+          if (sym == 16) {
+            if (idx == 0 || !w1_br_read(&br, 2, &ex)) {
+              snprintf(err, errsz, "invalid repeat code 16 in dynamic Huffman header.");
+              goto fail;
+            }
+            val = all_lens[idx - 1];
+            rep = 3 + (int)ex;
+          } else if (sym == 17) {
+            if (!w1_br_read(&br, 3, &ex)) {
+              snprintf(err, errsz, "truncated repeat code 17.");
+              goto fail;
+            }
+            rep = 3 + (int)ex;
+          } else {
+            if (!w1_br_read(&br, 7, &ex)) {
+              snprintf(err, errsz, "truncated repeat code 18.");
+              goto fail;
+            }
+            rep = 11 + (int)ex;
+          }
+          if (idx + rep > total) {
+            snprintf(err, errsz, "dynamic Huffman code lengths overflow table size.");
+            goto fail;
+          }
+          for (int r = 0; r < rep; r++)
+            all_lens[idx++] = val;
+        }
+      }
+      if (all_lens[256] == 0) {
+        snprintf(err, errsz, "dynamic Huffman literal table missing end-of-block (256).");
+        goto fail;
+      }
+      if (!w1_huff_build(&lit_h, all_lens, hlit, false, err, errsz) ||
+          !w1_huff_build(&dist_h, all_lens + hlit, hdist, true, err, errsz))
+        goto fail;
+    }
+
+    for (;;) {
+      int sym = 0;
+      if (!w1_huff_decode(&br, &lit_h, &sym)) {
+        snprintf(err, errsz, "corrupt or truncated deflate literal/length symbol.");
+        goto fail;
+      }
+      if (sym < 256) {
+        if (out->len >= (size_t)ENLNG_DECOMPRESS_MAX_OUT) {
+          snprintf(err, errsz, "decompressed output exceeds 64 MiB limit.");
+          goto fail;
+        }
+        if (!w1_buf_push(out, (uint8_t)sym, (size_t)ENLNG_DECOMPRESS_MAX_OUT)) {
+          snprintf(err, errsz, "out of memory during deflate decompression.");
+          goto fail;
+        }
+      } else if (sym == 256) {
+        break;
+      } else {
+        if (sym > 285) {
+          snprintf(err, errsz, "invalid deflate length symbol (%d).", sym);
+          goto fail;
+        }
+        int lidx = sym - 257;
+        uint32_t lex = 0;
+        if (!w1_br_read(&br, (int)len_extra[lidx], &lex)) {
+          snprintf(err, errsz, "truncated deflate match length.");
+          goto fail;
+        }
+        size_t match_len = (size_t)len_base[lidx] + (size_t)lex;
+        if (dist_h.num_syms == 0) {
+          snprintf(err, errsz, "deflate match encountered with empty distance tree.");
+          goto fail;
+        }
+        int dsym = 0;
+        if (!w1_huff_decode(&br, &dist_h, &dsym) || dsym >= 30) {
+          snprintf(err, errsz, "invalid deflate distance symbol.");
+          goto fail;
+        }
+        uint32_t dex = 0;
+        if (!w1_br_read(&br, (int)dist_extra[dsym], &dex)) {
+          snprintf(err, errsz, "truncated deflate match distance.");
+          goto fail;
+        }
+        size_t dist = (size_t)dist_base[dsym] + (size_t)dex;
+        if (dist == 0 || dist > out->len) {
+          snprintf(err, errsz, "invalid deflate back-reference distance (%lu > %lu).",
+                   (unsigned long)dist, (unsigned long)out->len);
+          goto fail;
+        }
+        if (match_len > (size_t)ENLNG_DECOMPRESS_MAX_OUT - out->len) {
+          snprintf(err, errsz, "decompressed output exceeds 64 MiB limit.");
+          goto fail;
+        }
+        if (!w1_buf_reserve(out, match_len, (size_t)ENLNG_DECOMPRESS_MAX_OUT)) {
+          snprintf(err, errsz, "out of memory during deflate decompression.");
+          goto fail;
+        }
+        /* Strict byte-by-byte copy for overlapping RLE matches (zero UB). */
+        for (size_t k = 0; k < match_len; k++)
+          out->data[out->len + k] = out->data[out->len + k - dist];
+        out->len += match_len;
+      }
+    }
+  } while (!bfinal);
+
+  if (consumed_out)
+    *consumed_out = w1_br_bytes_consumed(&br);
+  return true;
+
+fail:
+  w1_buf_free(out);
+  return false;
+}
+
+typedef struct {
+  W1Buf buf;
+  uint32_t bitbuf;
+  int bitcnt;
+  size_t max_cap;
+  bool oom;
+} W1BitWriter;
+
+static inline void w1_bw_put(W1BitWriter *bw, uint32_t val, int nbits) {
+  if (bw->oom || nbits <= 0)
+    return;
+  bw->bitbuf |= (val & ((1u << nbits) - 1u)) << bw->bitcnt;
+  bw->bitcnt += nbits;
+  while (bw->bitcnt >= 8) {
+    if (!w1_buf_push(&bw->buf, (uint8_t)(bw->bitbuf & 0xFFu), bw->max_cap)) {
+      bw->oom = true;
+      return;
+    }
+    bw->bitbuf >>= 8;
+    bw->bitcnt -= 8;
+  }
+}
+
+static inline void w1_bw_put_huff(W1BitWriter *bw, uint32_t code, int nbits) {
+  uint32_t rev = 0;
+  for (int i = 0; i < nbits; i++)
+    rev = (rev << 1) | ((code >> i) & 1u);
+  w1_bw_put(bw, rev, nbits);
+}
+
+static inline void w1_bw_flush(W1BitWriter *bw) {
+  if (bw->oom)
+    return;
+  if (bw->bitcnt > 0) {
+    if (!w1_buf_push(&bw->buf, (uint8_t)(bw->bitbuf & 0xFFu), bw->max_cap)) {
+      bw->oom = true;
+      return;
+    }
+    bw->bitbuf = 0;
+    bw->bitcnt = 0;
+  }
+}
+
+static inline void w1_emit_fixed_lit(W1BitWriter *bw, uint8_t b) {
+  if (b <= 143u)
+    w1_bw_put_huff(bw, 0x30u + (uint32_t)b, 8);
+  else
+    w1_bw_put_huff(bw, 0x190u + (uint32_t)(b - 144u), 9);
+}
+
+static inline void w1_emit_fixed_match(W1BitWriter *bw, size_t len, size_t dist) {
+  static const uint16_t len_base[29] = {
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+  };
+  static const uint8_t len_extra[29] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+  };
+  static const uint16_t dist_base[30] = {
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+  };
+  static const uint8_t dist_extra[30] = {
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+  };
+  int lidx = 28;
+  while (lidx > 0 && len < (size_t)len_base[lidx])
+    lidx--;
+  int sym = 257 + lidx;
+  if (sym <= 279)
+    w1_bw_put_huff(bw, (uint32_t)(sym - 256), 7);
+  else
+    w1_bw_put_huff(bw, 0xC0u + (uint32_t)(sym - 280), 8);
+  if (len_extra[lidx] > 0)
+    w1_bw_put(bw, (uint32_t)(len - (size_t)len_base[lidx]), (int)len_extra[lidx]);
+
+  int didx = 29;
+  while (didx > 0 && dist < (size_t)dist_base[didx])
+    didx--;
+  w1_bw_put_huff(bw, (uint32_t)didx, 5);
+  if (dist_extra[didx] > 0)
+    w1_bw_put(bw, (uint32_t)(dist - (size_t)dist_base[didx]), (int)dist_extra[didx]);
+}
+
+static inline bool w1_deflate_compress_raw(const uint8_t *in, size_t in_len,
+                                           W1Buf *out, char *err, size_t errsz) {
+  memset(out, 0, sizeof(*out));
+  size_t max_cap = (size_t)ENLNG_BYTES_MAX_CAP;
+  size_t stored_blocks = (in_len == 0) ? 1u : (in_len + 65534u) / 65535u;
+  size_t stored_len = in_len + stored_blocks * 5u;
+
+  W1BitWriter bw;
+  memset(&bw, 0, sizeof(bw));
+  bw.max_cap = max_cap;
+
+  /* BFINAL=1, BTYPE=01 (fixed Huffman) */
+  w1_bw_put(&bw, 1u, 1);
+  w1_bw_put(&bw, 1u, 2);
+
+  if (in_len > 0 && in) {
+    enum { W1_WIN = 32768, W1_WMASK = 32767, W1_HSIZE = 32768, W1_HMASK = 32767, W1_MAXCHAIN = 64 };
+    int32_t *head = (int32_t *)malloc(sizeof(int32_t) * W1_HSIZE);
+    int32_t *prev = (int32_t *)malloc(sizeof(int32_t) * W1_WIN);
+    if (!head || !prev) {
+      free(head);
+      free(prev);
+      w1_buf_free(&bw.buf);
+      snprintf(err, errsz, "out of memory allocating LZ77 window.");
+      return false;
+    }
+    for (size_t i = 0; i < W1_HSIZE; i++) head[i] = -1;
+    for (size_t i = 0; i < W1_WIN; i++) prev[i] = -1;
+
+    size_t pos = 0;
+    while (pos < in_len && !bw.oom) {
+      size_t best_len = 0;
+      size_t best_dist = 0;
+      if (pos + 2u < in_len) {
+        uint32_t h = (((uint32_t)in[pos] << 10) ^ ((uint32_t)in[pos + 1] << 5) ^ (uint32_t)in[pos + 2]) & W1_HMASK;
+        int32_t cur = head[h];
+        prev[pos & W1_WMASK] = cur;
+        head[h] = (int32_t)pos;
+
+        size_t max_m = in_len - pos;
+        if (max_m > 258u) max_m = 258u;
+        int chain = 0;
+        while (cur >= 0 && chain < W1_MAXCHAIN) {
+          size_t cpos = (size_t)cur;
+          size_t dist = pos - cpos;
+          if (dist > W1_WIN)
+            break;
+          if (in[cpos] == in[pos] && in[cpos + 1] == in[pos + 1] && in[cpos + 2] == in[pos + 2]) {
+            size_t mlen = 3u;
+            while (mlen < max_m && in[cpos + mlen] == in[pos + mlen])
+              mlen++;
+            if (mlen > best_len) {
+              best_len = mlen;
+              best_dist = dist;
+              if (best_len == 258u)
+                break;
+            }
+          }
+          cur = prev[cpos & W1_WMASK];
+          chain++;
+        }
+      }
+      if (best_len >= 3u) {
+        w1_emit_fixed_match(&bw, best_len, best_dist);
+        for (size_t k = 1; k < best_len; k++) {
+          size_t p = pos + k;
+          if (p + 2u < in_len) {
+            uint32_t h2 = (((uint32_t)in[p] << 10) ^ ((uint32_t)in[p + 1] << 5) ^ (uint32_t)in[p + 2]) & W1_HMASK;
+            prev[p & W1_WMASK] = head[h2];
+            head[h2] = (int32_t)p;
+          }
+        }
+        pos += best_len;
+      } else {
+        w1_emit_fixed_lit(&bw, in[pos]);
+        pos++;
+      }
+    }
+    free(head);
+    free(prev);
+  }
+
+  /* EOB = 256 (7 bits of 0) */
+  w1_bw_put_huff(&bw, 0u, 7);
+  w1_bw_flush(&bw);
+
+  if (!bw.oom && bw.buf.len <= stored_len) {
+    *out = bw.buf;
+    return true;
+  }
+
+  /* Automatic stored-block (BTYPE=00) fallback when fixed Huffman expands past stored size */
+  w1_buf_free(&bw.buf);
+  W1Buf stored = {NULL, 0, 0};
+  if (!w1_buf_reserve(&stored, stored_len, max_cap)) {
+    snprintf(err, errsz, "out of memory building stored deflate blocks.");
+    return false;
+  }
+  if (in_len == 0) {
+    uint8_t blk[5] = {0x01u, 0x00u, 0x00u, 0xFFu, 0xFFu};
+    w1_buf_append(&stored, blk, 5u, max_cap);
+  } else {
+    size_t off = 0;
+    while (off < in_len) {
+      size_t chunk = in_len - off;
+      if (chunk > 65535u) chunk = 65535u;
+      bool last = (off + chunk == in_len);
+      uint16_t len16 = (uint16_t)chunk;
+      uint16_t nlen16 = (uint16_t)(~len16);
+      w1_buf_push(&stored, last ? 0x01u : 0x00u, max_cap);
+      w1_buf_put_u16_le(&stored, len16, max_cap);
+      w1_buf_put_u16_le(&stored, nlen16, max_cap);
+      w1_buf_append(&stored, in + off, chunk, max_cap);
+      off += chunk;
+    }
+  }
+  *out = stored;
+  return true;
+}
+
+static inline EnlngVal enlng_builtin_deflate_compress(EnlngVal data_val) {
+  const uint8_t *p = NULL;
+  size_t len = 0;
+  enlng_as_byte_slice("deflate_compress", data_val, &p, &len);
+  W1Buf out;
+  char err[256];
+  if (!w1_deflate_compress_raw(p, len, &out, err, sizeof(err))) {
+    char msg[300];
+    snprintf(msg, sizeof(msg), "deflate_compress: %s", err);
+    enlng_throw(msg);
+  }
+  return w1_bytes_from_w1buf(&out);
+}
+
+static inline EnlngVal enlng_builtin_deflate_decompress(EnlngVal data_val) {
+  const uint8_t *p = NULL;
+  size_t len = 0;
+  enlng_as_byte_slice("deflate_decompress", data_val, &p, &len);
+  W1Buf out;
+  char err[256];
+  size_t consumed = 0;
+  if (!w1_deflate_decompress_raw(p, len, &out, &consumed, err, sizeof(err))) {
+    char msg[300];
+    snprintf(msg, sizeof(msg), "deflate_decompress: %s", err);
+    enlng_throw(msg);
+  }
+  return w1_bytes_from_w1buf(&out);
+}
+
+/* =====================================================================
+ * 2. RFC 1952 GZIP
+ * ===================================================================== */
+
+static inline EnlngVal enlng_builtin_gzip_compress(EnlngVal data_val) {
+  const uint8_t *p = NULL;
+  size_t len = 0;
+  enlng_as_byte_slice("gzip_compress", data_val, &p, &len);
+  W1Buf defl;
+  char err[256];
+  if (!w1_deflate_compress_raw(p, len, &defl, err, sizeof(err))) {
+    char msg[300];
+    snprintf(msg, sizeof(msg), "gzip_compress: %s", err);
+    enlng_throw(msg);
+  }
+  W1Buf out = {NULL, 0, 0};
+  uint8_t hdr[10] = {0x1Fu, 0x8Bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xFFu};
+  uint32_t crc = enlng_crc32_raw(p, len);
+  uint32_t isize = (uint32_t)(len & 0xFFFFFFFFu);
+  if (!w1_buf_append(&out, hdr, 10u, (size_t)ENLNG_BYTES_MAX_CAP) ||
+      !w1_buf_append(&out, defl.data, defl.len, (size_t)ENLNG_BYTES_MAX_CAP) ||
+      !w1_buf_put_u32_le(&out, crc, (size_t)ENLNG_BYTES_MAX_CAP) ||
+      !w1_buf_put_u32_le(&out, isize, (size_t)ENLNG_BYTES_MAX_CAP)) {
+    w1_buf_free(&defl);
+    w1_buf_free(&out);
+    enlng_throw("gzip_compress: out of memory.");
+  }
+  w1_buf_free(&defl);
+  return w1_bytes_from_w1buf(&out);
+}
+
+static inline EnlngVal enlng_builtin_gzip_decompress(EnlngVal data_val) {
+  const uint8_t *p = NULL;
+  size_t len = 0;
+  enlng_as_byte_slice("gzip_decompress", data_val, &p, &len);
+  if (len < 18u)
+    enlng_throw("gzip_decompress: truncated gzip stream.");
+  if (p[0] != 0x1Fu || p[1] != 0x8Bu || p[2] != 0x08u)
+    enlng_throw("gzip_decompress: invalid gzip magic or compression method.");
+  uint8_t flg = p[3];
+  if ((flg & 0xE0u) != 0u)
+    enlng_throw("gzip_decompress: reserved gzip header flags set.");
+
+  size_t pos = 10u;
+  if (flg & 0x04u) { /* FEXTRA */
+    if (pos + 2u > len)
+      enlng_throw("gzip_decompress: truncated FEXTRA length.");
+    uint16_t xlen = w1_rd_u16_le(p + pos);
+    pos += 2u;
+    if ((size_t)xlen > len - pos)
+      enlng_throw("gzip_decompress: truncated FEXTRA field.");
+    pos += (size_t)xlen;
+  }
+  if (flg & 0x08u) { /* FNAME */
+    while (pos < len && p[pos] != 0u) pos++;
+    if (pos >= len)
+      enlng_throw("gzip_decompress: unterminated FNAME in gzip header.");
+    pos++;
+  }
+  if (flg & 0x10u) { /* FCOMMENT */
+    while (pos < len && p[pos] != 0u) pos++;
+    if (pos >= len)
+      enlng_throw("gzip_decompress: unterminated FCOMMENT in gzip header.");
+    pos++;
+  }
+  if (flg & 0x02u) { /* FHCRC */
+    if (pos + 2u > len)
+      enlng_throw("gzip_decompress: truncated FHCRC.");
+    uint16_t want_hcrc = (uint16_t)(enlng_crc32_raw(p, pos) & 0xFFFFu);
+    uint16_t got_hcrc = w1_rd_u16_le(p + pos);
+    if (want_hcrc != got_hcrc)
+      enlng_throw("gzip_decompress: gzip header CRC16 mismatch.");
+    pos += 2u;
+  }
+  if (len - pos < 8u)
+    enlng_throw("gzip_decompress: missing gzip trailer.");
+
+  size_t comp_len = len - pos - 8u;
+  W1Buf out;
+  char err[256];
+  size_t consumed = 0;
+  if (!w1_deflate_decompress_raw(p + pos, comp_len, &out, &consumed, err, sizeof(err))) {
+    char msg[300];
+    snprintf(msg, sizeof(msg), "gzip_decompress: %s", err);
+    enlng_throw(msg);
+  }
+  if (consumed != comp_len) {
+    w1_buf_free(&out);
+    enlng_throw("gzip_decompress: trailing bytes after compressed stream.");
+  }
+  const uint8_t *trl = p + pos + consumed;
+  uint32_t want_crc = w1_rd_u32_le(trl);
+  uint32_t want_isize = w1_rd_u32_le(trl + 4);
+  uint32_t got_crc = enlng_crc32_raw(out.data, out.len);
+  uint32_t got_isize = (uint32_t)(out.len & 0xFFFFFFFFu);
+  if (got_crc != want_crc) {
+    w1_buf_free(&out);
+    enlng_throw("gzip_decompress: CRC32 verification failed.");
+  }
+  if (got_isize != want_isize) {
+    w1_buf_free(&out);
+    enlng_throw("gzip_decompress: ISIZE verification failed.");
+  }
+  return w1_bytes_from_w1buf(&out);
+}
+
+/* =====================================================================
+ * 3. PKZIP Archive (zip_create, zip_list, zip_read)
+ * ===================================================================== */
+
+static inline bool w1_zip_valid_name(const char *name, size_t nlen) {
+  if (!name || nlen == 0 || nlen > 65535u)
+    return false;
+  if (memchr(name, '\0', nlen) != NULL)
+    return false;
+  if (name[0] == '/' || name[0] == '\\')
+    return false;
+  if (nlen >= 2u && name[1] == ':')
+    return false;
+  size_t start = 0;
+  for (size_t i = 0; i <= nlen; i++) {
+    if (i == nlen || name[i] == '/' || name[i] == '\\') {
+      size_t slen = i - start;
+      if (slen == 2u && name[start] == '.' && name[start + 1u] == '.')
+        return false;
+      start = i + 1u;
+    }
+  }
+  return true;
+}
+
+static inline bool w1_zip_read_all_file(const char *fn, const char *path,
+                                        W1Buf *out, char *err, size_t errsz) {
+  memset(out, 0, sizeof(*out));
+  FILE *f = fopen(path, "rb");
+  if (!f) {
+    snprintf(err, errsz, "%s: could not open file '%s'.", fn, path);
+    return false;
+  }
+  uint8_t chunk[8192];
+  size_t n;
+  while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+    if (!w1_buf_append(out, chunk, n, (size_t)ENLNG_BYTES_MAX_CAP)) {
+      fclose(f);
+      w1_buf_free(out);
+      snprintf(err, errsz, "%s: file exceeds 256 MB limit or out of memory.", fn);
+      return false;
+    }
+  }
+  if (ferror(f)) {
+    fclose(f);
+    w1_buf_free(out);
+    snprintf(err, errsz, "%s: error reading '%s'.", fn, path);
+    return false;
+  }
+  fclose(f);
+  return true;
+}
+
+static inline bool w1_zip_find_eocd(const uint8_t *buf, size_t len, size_t *eocd_off) {
+  if (len < 22u)
+    return false;
+  size_t min_off = (len > 22u + 65535u) ? (len - 22u - 65535u) : 0u;
+  size_t off = len - 22u;
+  for (;;) {
+    if (buf[off] == 0x50u && buf[off + 1u] == 0x4Bu &&
+        buf[off + 2u] == 0x05u && buf[off + 3u] == 0x06u) {
+      uint16_t clen = w1_rd_u16_le(buf + off + 20u);
+      if (off + 22u + (size_t)clen == len) {
+        *eocd_off = off;
+        return true;
+      }
+    }
+    if (off == min_off)
+      break;
+    off--;
+  }
+  return false;
+}
+
+static inline EnlngVal enlng_builtin_zip_create(EnlngVal path_val, EnlngVal entries_val) {
+  const char *path = enlng_need_text("zip_create", path_val);
+  EnlngMap *m = w1_need_map("zip_create", entries_val);
+  if (m->count > 65535)
+    enlng_throw("zip_create: too many entries (max 65535).");
+
+  /* Pass 1: validate ALL names & payload types BEFORE touching disk */
+  for (int i = 0; i < m->capacity; i++) {
+    EnlngMapEntry *e = &m->entries[i];
+    if (e->state != ENLNG_MAP_OCCUPIED)
+      continue;
+    const char *ename = enlng_entry_key(e);
+    if (!w1_zip_valid_name(ename, (size_t)e->key_len)) {
+      char msg[320];
+      snprintf(msg, sizeof(msg), "zip_create: unsafe or invalid archive entry name '%s'.",
+               ename ? ename : "");
+      enlng_throw(msg);
+    }
+    const uint8_t *dummy_p = NULL;
+    size_t dummy_l = 0;
+    enlng_as_byte_slice("zip_create", e->val, &dummy_p, &dummy_l);
+    if (dummy_l > 0xFFFFFFFFu)
+      enlng_throw("zip_create: entry exceeds 4 GiB ZIP32 limit.");
+  }
+
+  FILE *f = fopen(path, "wb");
+  if (!f) {
+    char msg[320];
+    snprintf(msg, sizeof(msg), "zip_create: could not create file '%s'.", path);
+    enlng_throw(msg);
+  }
+
+  W1Buf cd = {NULL, 0, 0};
+  uint64_t offset = 0;
+  uint16_t count16 = 0;
+  char err[256];
+  err[0] = '\0';
+
+  for (int i = 0; i < m->capacity; i++) {
+    EnlngMapEntry *e = &m->entries[i];
+    if (e->state != ENLNG_MAP_OCCUPIED)
+      continue;
+    const char *ename = enlng_entry_key(e);
+    uint16_t nlen = (uint16_t)e->key_len;
+    const uint8_t *raw = NULL;
+    size_t raw_len = 0;
+    enlng_as_byte_slice("zip_create", e->val, &raw, &raw_len);
+
+    uint32_t crc = enlng_crc32_raw(raw, raw_len);
+    W1Buf comp = {NULL, 0, 0};
+    uint16_t method = 0u;
+    const uint8_t *payload = raw;
+    size_t comp_len = raw_len;
+
+    if (raw_len > 0u) {
+      if (!w1_deflate_compress_raw(raw, raw_len, &comp, err, sizeof(err))) {
+        fclose(f);
+        w1_buf_free(&cd);
+        char msg[300];
+        snprintf(msg, sizeof(msg), "zip_create: %s", err);
+        enlng_throw(msg);
+      }
+      if (comp.len < raw_len) {
+        method = 8u;
+        payload = comp.data;
+        comp_len = comp.len;
+      }
+    }
+
+    if (offset > 0xFFFFFFFFu || comp_len > 0xFFFFFFFFu ||
+        offset + 30u + (uint64_t)nlen + (uint64_t)comp_len > 0xFFFFFFFFu) {
+      w1_buf_free(&comp);
+      w1_buf_free(&cd);
+      fclose(f);
+      enlng_throw("zip_create: archive exceeds 4 GiB ZIP32 offset limit.");
+    }
+
+    W1Buf lfh = {NULL, 0, 0};
+    if (!w1_buf_put_u32_le(&lfh, 0x04034B50u, 65536u + 64u) ||
+        !w1_buf_put_u16_le(&lfh, 20u, 65536u + 64u) ||
+        !w1_buf_put_u16_le(&lfh, 0u, 65536u + 64u) ||
+        !w1_buf_put_u16_le(&lfh, method, 65536u + 64u) ||
+        !w1_buf_put_u16_le(&lfh, 0u, 65536u + 64u) ||
+        !w1_buf_put_u16_le(&lfh, 0x5421u, 65536u + 64u) ||
+        !w1_buf_put_u32_le(&lfh, crc, 65536u + 64u) ||
+        !w1_buf_put_u32_le(&lfh, (uint32_t)comp_len, 65536u + 64u) ||
+        !w1_buf_put_u32_le(&lfh, (uint32_t)raw_len, 65536u + 64u) ||
+        !w1_buf_put_u16_le(&lfh, nlen, 65536u + 64u) ||
+        !w1_buf_put_u16_le(&lfh, 0u, 65536u + 64u) ||
+        !w1_buf_append(&lfh, ename, (size_t)nlen, 65536u + 64u)) {
+      w1_buf_free(&lfh);
+      w1_buf_free(&comp);
+      w1_buf_free(&cd);
+      fclose(f);
+      enlng_throw("zip_create: out of memory.");
+    }
+
+    bool wok = (fwrite(lfh.data, 1u, lfh.len, f) == lfh.len) &&
+               (comp_len == 0u || fwrite(payload, 1u, comp_len, f) == comp_len);
+    w1_buf_free(&lfh);
+    w1_buf_free(&comp);
+    if (!wok) {
+      w1_buf_free(&cd);
+      fclose(f);
+      enlng_throw("zip_create: write failed.");
+    }
+
+    if (!w1_buf_put_u32_le(&cd, 0x02014B50u, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u16_le(&cd, 20u, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u16_le(&cd, 20u, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u16_le(&cd, 0u, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u16_le(&cd, method, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u16_le(&cd, 0u, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u16_le(&cd, 0x5421u, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u32_le(&cd, crc, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u32_le(&cd, (uint32_t)comp_len, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u32_le(&cd, (uint32_t)raw_len, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u16_le(&cd, nlen, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u16_le(&cd, 0u, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u16_le(&cd, 0u, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u16_le(&cd, 0u, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u16_le(&cd, 0u, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u32_le(&cd, 0u, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_put_u32_le(&cd, (uint32_t)offset, (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_buf_append(&cd, ename, (size_t)nlen, (size_t)ENLNG_BYTES_MAX_CAP)) {
+      w1_buf_free(&cd);
+      fclose(f);
+      enlng_throw("zip_create: out of memory writing central directory.");
+    }
+
+    offset += 30u + (uint64_t)nlen + (uint64_t)comp_len;
+    count16++;
+  }
+
+  if (offset > 0xFFFFFFFFu || cd.len > 0xFFFFFFFFu) {
+    w1_buf_free(&cd);
+    fclose(f);
+    enlng_throw("zip_create: central directory exceeds ZIP32 limits.");
+  }
+
+  W1Buf eocd = {NULL, 0, 0};
+  w1_buf_put_u32_le(&eocd, 0x06054B50u, 64u);
+  w1_buf_put_u16_le(&eocd, 0u, 64u);
+  w1_buf_put_u16_le(&eocd, 0u, 64u);
+  w1_buf_put_u16_le(&eocd, count16, 64u);
+  w1_buf_put_u16_le(&eocd, count16, 64u);
+  w1_buf_put_u32_le(&eocd, (uint32_t)cd.len, 64u);
+  w1_buf_put_u32_le(&eocd, (uint32_t)offset, 64u);
+  w1_buf_put_u16_le(&eocd, 0u, 64u);
+
+  bool ok_end = (cd.len == 0u || fwrite(cd.data, 1u, cd.len, f) == cd.len) &&
+                (fwrite(eocd.data, 1u, eocd.len, f) == eocd.len);
+  w1_buf_free(&cd);
+  w1_buf_free(&eocd);
+  if (fclose(f) != 0 || !ok_end)
+    enlng_throw("zip_create: failed writing zip trailer.");
+  return enlng_make_bool(true);
+}
+
+static inline EnlngVal enlng_builtin_zip_list(EnlngVal path_val) {
+  const char *path = enlng_need_text("zip_list", path_val);
+  W1Buf zip;
+  char err[256];
+  if (!w1_zip_read_all_file("zip_list", path, &zip, err, sizeof(err)))
+    enlng_throw(err);
+
+  size_t eocd_off = 0;
+  EnlngList *names = enlng_list_create();
+  if (w1_zip_find_eocd(zip.data, zip.len, &eocd_off)) {
+    uint16_t total = w1_rd_u16_le(zip.data + eocd_off + 10u);
+    uint32_t cd_size = w1_rd_u32_le(zip.data + eocd_off + 12u);
+    uint32_t cd_off = w1_rd_u32_le(zip.data + eocd_off + 16u);
+    if ((size_t)cd_off > zip.len || (size_t)cd_size > zip.len - (size_t)cd_off) {
+      w1_buf_free(&zip);
+      enlng_throw("zip_list: corrupt central directory bounds.");
+    }
+    size_t pos = (size_t)cd_off;
+    size_t end = pos + (size_t)cd_size;
+    for (uint16_t i = 0; i < total; i++) {
+      if (pos + 46u > end || w1_rd_u32_le(zip.data + pos) != 0x02014B50u) {
+        w1_buf_free(&zip);
+        enlng_throw("zip_list: corrupt central directory header.");
+      }
+      uint16_t nlen = w1_rd_u16_le(zip.data + pos + 28u);
+      uint16_t xlen = w1_rd_u16_le(zip.data + pos + 30u);
+      uint16_t clen = w1_rd_u16_le(zip.data + pos + 32u);
+      size_t rec = 46u + (size_t)nlen + (size_t)xlen + (size_t)clen;
+      if (rec > end - pos) {
+        w1_buf_free(&zip);
+        enlng_throw("zip_list: truncated central directory entry.");
+      }
+      enlng_list_push(names, enlng_make_string_len((const char *)(zip.data + pos + 46u), (size_t)nlen));
+      pos += rec;
+    }
+    w1_buf_free(&zip);
+    return enlng_make_list(names);
+  }
+
+  /* Fallback: Local File Header scan */
+  size_t pos = 0;
+  while (pos + 30u <= zip.len && w1_rd_u32_le(zip.data + pos) == 0x04034B50u) {
+    uint16_t flags = w1_rd_u16_le(zip.data + pos + 6u);
+    uint32_t csz = w1_rd_u32_le(zip.data + pos + 18u);
+    uint16_t nlen = w1_rd_u16_le(zip.data + pos + 26u);
+    uint16_t xlen = w1_rd_u16_le(zip.data + pos + 28u);
+    size_t hdr = 30u + (size_t)nlen + (size_t)xlen;
+    if (hdr > zip.len - pos || (flags & 0x08u) != 0u || (size_t)csz > zip.len - pos - hdr) {
+      w1_buf_free(&zip);
+      enlng_throw("zip_list: invalid or unsupported local file header.");
+    }
+    enlng_list_push(names, enlng_make_string_len((const char *)(zip.data + pos + 30u), (size_t)nlen));
+    pos += hdr + (size_t)csz;
+  }
+  if (names->count == 0 && zip.len > 0) {
+    w1_buf_free(&zip);
+    enlng_throw("zip_list: invalid zip archive.");
+  }
+  w1_buf_free(&zip);
+  return enlng_make_list(names);
+}
+
+static inline EnlngVal enlng_builtin_zip_read(EnlngVal path_val, EnlngVal name_val) {
+  const char *path = enlng_need_text("zip_read", path_val);
+  const char *req_name = enlng_need_text("zip_read", name_val);
+  size_t req_len = enlng_str_len(req_name);
+  if (!w1_zip_valid_name(req_name, req_len)) {
+    char msg[320];
+    snprintf(msg, sizeof(msg), "zip_read: unsafe or invalid archive entry name '%s'.", req_name);
+    enlng_throw(msg);
+  }
+
+  W1Buf zip;
+  char err[256];
+  if (!w1_zip_read_all_file("zip_read", path, &zip, err, sizeof(err)))
+    enlng_throw(err);
+
+  bool found = false;
+  uint16_t flags = 0, method = 0;
+  uint32_t want_crc = 0, comp_sz = 0, uncomp_sz = 0;
+  size_t data_off = 0;
+
+  size_t eocd_off = 0;
+  if (w1_zip_find_eocd(zip.data, zip.len, &eocd_off)) {
+    uint16_t total = w1_rd_u16_le(zip.data + eocd_off + 10u);
+    uint32_t cd_size = w1_rd_u32_le(zip.data + eocd_off + 12u);
+    uint32_t cd_off = w1_rd_u32_le(zip.data + eocd_off + 16u);
+    if ((size_t)cd_off > zip.len || (size_t)cd_size > zip.len - (size_t)cd_off) {
+      w1_buf_free(&zip);
+      enlng_throw("zip_read: corrupt central directory bounds.");
+    }
+    size_t pos = (size_t)cd_off;
+    size_t end = pos + (size_t)cd_size;
+    for (uint16_t i = 0; i < total; i++) {
+      if (pos + 46u > end || w1_rd_u32_le(zip.data + pos) != 0x02014B50u) {
+        w1_buf_free(&zip);
+        enlng_throw("zip_read: corrupt central directory entry.");
+      }
+      uint16_t nlen = w1_rd_u16_le(zip.data + pos + 28u);
+      uint16_t xlen = w1_rd_u16_le(zip.data + pos + 30u);
+      uint16_t clen = w1_rd_u16_le(zip.data + pos + 32u);
+      size_t rec = 46u + (size_t)nlen + (size_t)xlen + (size_t)clen;
+      if (rec > end - pos) {
+        w1_buf_free(&zip);
+        enlng_throw("zip_read: truncated central directory entry.");
+      }
+      if ((size_t)nlen == req_len && memcmp(zip.data + pos + 46u, req_name, req_len) == 0) {
+        flags = w1_rd_u16_le(zip.data + pos + 8u);
+        method = w1_rd_u16_le(zip.data + pos + 10u);
+        want_crc = w1_rd_u32_le(zip.data + pos + 16u);
+        comp_sz = w1_rd_u32_le(zip.data + pos + 20u);
+        uncomp_sz = w1_rd_u32_le(zip.data + pos + 24u);
+        uint32_t lfh_off = w1_rd_u32_le(zip.data + pos + 42u);
+        if ((size_t)lfh_off + 30u > zip.len || w1_rd_u32_le(zip.data + lfh_off) != 0x04034B50u) {
+          w1_buf_free(&zip);
+          enlng_throw("zip_read: invalid local file header offset.");
+        }
+        uint16_t lfh_nlen = w1_rd_u16_le(zip.data + lfh_off + 26u);
+        uint16_t lfh_xlen = w1_rd_u16_le(zip.data + lfh_off + 28u);
+        size_t hdr = 30u + (size_t)lfh_nlen + (size_t)lfh_xlen;
+        if (hdr > zip.len - (size_t)lfh_off) {
+          w1_buf_free(&zip);
+          enlng_throw("zip_read: truncated local file header.");
+        }
+        data_off = (size_t)lfh_off + hdr;
+        found = true;
+        break;
+      }
+      pos += rec;
+    }
+  } else {
+    /* Fallback: Local File Header scan */
+    size_t pos = 0;
+    while (pos + 30u <= zip.len && w1_rd_u32_le(zip.data + pos) == 0x04034B50u) {
+      uint16_t lflags = w1_rd_u16_le(zip.data + pos + 6u);
+      uint16_t lmethod = w1_rd_u16_le(zip.data + pos + 8u);
+      uint32_t lcrc = w1_rd_u32_le(zip.data + pos + 14u);
+      uint32_t lcsz = w1_rd_u32_le(zip.data + pos + 18u);
+      uint32_t lusz = w1_rd_u32_le(zip.data + pos + 22u);
+      uint16_t nlen = w1_rd_u16_le(zip.data + pos + 26u);
+      uint16_t xlen = w1_rd_u16_le(zip.data + pos + 28u);
+      size_t hdr = 30u + (size_t)nlen + (size_t)xlen;
+      if (hdr > zip.len - pos || (lflags & 0x08u) != 0u || (size_t)lcsz > zip.len - pos - hdr) {
+        w1_buf_free(&zip);
+        enlng_throw("zip_read: corrupt local file header.");
+      }
+      if ((size_t)nlen == req_len && memcmp(zip.data + pos + 30u, req_name, req_len) == 0) {
+        flags = lflags;
+        method = lmethod;
+        want_crc = lcrc;
+        comp_sz = lcsz;
+        uncomp_sz = lusz;
+        data_off = pos + hdr;
+        found = true;
+        break;
+      }
+      pos += hdr + (size_t)lcsz;
+    }
+  }
+
+  if (!found) {
+    w1_buf_free(&zip);
+    char msg[320];
+    snprintf(msg, sizeof(msg), "zip_read: entry '%s' not found.", req_name);
+    enlng_throw(msg);
+  }
+  if (flags & 0x01u) {
+    w1_buf_free(&zip);
+    enlng_throw("zip_read: encrypted zip entries are not supported.");
+  }
+  if ((size_t)comp_sz > zip.len - data_off) {
+    w1_buf_free(&zip);
+    enlng_throw("zip_read: compressed entry extends past end of archive.");
+  }
+  if ((uint64_t)uncomp_sz > (uint64_t)ENLNG_DECOMPRESS_MAX_OUT) {
+    w1_buf_free(&zip);
+    enlng_throw("zip_read: entry uncompressed size exceeds 64 MiB limit.");
+  }
+
+  W1Buf out = {NULL, 0, 0};
+  if (method == 0u) {
+    if (comp_sz != uncomp_sz) {
+      w1_buf_free(&zip);
+      enlng_throw("zip_read: stored entry size mismatch.");
+    }
+    if (!w1_buf_append(&out, zip.data + data_off, (size_t)comp_sz, (size_t)ENLNG_DECOMPRESS_MAX_OUT)) {
+      w1_buf_free(&zip);
+      w1_buf_free(&out);
+      enlng_throw("zip_read: out of memory.");
+    }
+  } else if (method == 8u) {
+    size_t consumed = 0;
+    if (!w1_deflate_decompress_raw(zip.data + data_off, (size_t)comp_sz, &out, &consumed, err, sizeof(err))) {
+      w1_buf_free(&zip);
+      char msg[300];
+      snprintf(msg, sizeof(msg), "zip_read: %s", err);
+      enlng_throw(msg);
+    }
+    if (consumed != (size_t)comp_sz || out.len != (size_t)uncomp_sz) {
+      w1_buf_free(&zip);
+      w1_buf_free(&out);
+      enlng_throw("zip_read: uncompressed size mismatch.");
+    }
+  } else {
+    w1_buf_free(&zip);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "zip_read: unsupported compression method %u.", (unsigned)method);
+    enlng_throw(msg);
+  }
+
+  w1_buf_free(&zip);
+  uint32_t got_crc = enlng_crc32_raw(out.data, out.len);
+  if (got_crc != want_crc) {
+    w1_buf_free(&out);
+    enlng_throw("zip_read: CRC32 verification failed.");
+  }
+  return w1_bytes_from_w1buf(&out);
+}
+
+/* =====================================================================
+ * 4. RFC 4180 CSV Audit (v2 Strict Helpers)
+ *    Audit findings on legacy enlng_builtin_parse_csv / to_csv:
+ *    - Legacy parse_csv silently drops an unclosed quoted field at EOF
+ *      instead of throwing an error.
+ *    - Legacy parse_csv accepts quotes inside unquoted fields and
+ *      trailing characters after a closing quote.
+ *    - Legacy parse_csv uses NUL-terminated enlng_buf_add / strlen.
+ *    Below are strict RFC 4180 v2 helpers ready for splicing/replacement.
+ * ===================================================================== */
+
 static inline EnlngVal enlng_builtin_parse_csv(EnlngVal text) {
   const char *s = enlng_need_text("parse_csv", text);
+  size_t slen = enlng_str_len(s);
   EnlngList *rows = enlng_list_create();
   EnlngList *row = enlng_list_create();
-  EnlngBuf cell = {NULL, 0, 0};
-  enlng_buf_add(&cell, "");
-  bool quoted = false, any = false;
-  char one[2] = {0, 0};
-  for (const char *p = s;; p++) {
-    char c = *p;
+  W1Buf cell = {NULL, 0, 0};
+  bool quoted = false, after_close = false, any = false;
+
+  for (size_t i = 0; i <= slen; i++) {
+    bool eof = (i == slen);
+    char c = eof ? '\0' : s[i];
     if (quoted) {
-      if (c == '\0')
-        break;
-      if (c == '"' && p[1] == '"') {
-        enlng_buf_add(&cell, "\"");
-        p++;
-      } else if (c == '"') {
-        quoted = false;
+      if (eof) {
+        w1_buf_free(&cell);
+        enlng_throw("parse_csv: unterminated quoted CSV field.");
+      }
+      if (c == '"') {
+        if (i + 1u < slen && s[i + 1u] == '"') {
+          if (!w1_buf_push(&cell, '"', (size_t)ENLNG_BYTES_MAX_CAP)) {
+            w1_buf_free(&cell);
+            enlng_throw("parse_csv: out of memory.");
+          }
+          i++;
+        } else {
+          quoted = false;
+          after_close = true;
+        }
       } else {
-        one[0] = c;
-        enlng_buf_add(&cell, one);
+        if (!w1_buf_push(&cell, (uint8_t)c, (size_t)ENLNG_BYTES_MAX_CAP)) {
+          w1_buf_free(&cell);
+          enlng_throw("parse_csv: out of memory.");
+        }
       }
       continue;
     }
-    if (c == '"') {
-      quoted = true;
-      any = true;
-    } else if (c == ',' || c == '\n' || c == '\0' || c == '\r') {
-      if (c == '\r' && p[1] == '\n')
+
+    if (eof || c == ',' || c == '\n' || c == '\r') {
+      if (c == '\r' && i + 1u < slen && s[i + 1u] == '\n')
         continue;
-      if (c == '\0' && !any && cell.n == 0 && row->count == 0)
+      if (eof && !any && cell.len == 0 && row->count == 0)
         break;
-      enlng_list_push(row, enlng_make_string(cell.s));
-      cell.n = 0;
-      cell.s[0] = '\0';
+      enlng_list_push(row, enlng_make_string_len((const char *)(cell.data ? cell.data : (const uint8_t *)""), cell.len));
+      cell.len = 0;
       any = false;
+      after_close = false;
       if (c != ',') {
         enlng_list_push(rows, enlng_make_list(row));
-        row = enlng_list_create();
+        if (!eof)
+          row = enlng_list_create();
       }
-      if (c == '\0')
+      if (eof)
         break;
+    } else if (c == '"') {
+      if (any || cell.len > 0 || after_close) {
+        w1_buf_free(&cell);
+        enlng_throw("parse_csv: unexpected quote in unquoted CSV field.");
+      }
+      quoted = true;
+      any = true;
     } else {
-      one[0] = c;
-      enlng_buf_add(&cell, one);
+      if (after_close) {
+        w1_buf_free(&cell);
+        enlng_throw("parse_csv: unexpected character after closing quote.");
+      }
+      if (!w1_buf_push(&cell, (uint8_t)c, (size_t)ENLNG_BYTES_MAX_CAP)) {
+        w1_buf_free(&cell);
+        enlng_throw("parse_csv: out of memory.");
+      }
       any = true;
     }
   }
-  free(cell.s);
+  w1_buf_free(&cell);
   return enlng_make_list(rows);
 }
 
 static inline EnlngVal enlng_builtin_to_csv(EnlngVal rows) {
   EnlngList *l = enlng_need_list("to_csv", rows);
-  EnlngBuf b = {NULL, 0, 0};
-  enlng_buf_add(&b, "");
+  W1Buf b = {NULL, 0, 0};
   for (int i = 0; i < l->count; i++) {
     EnlngList *r = enlng_need_list("to_csv (each row)", l->items[i]);
     for (int j = 0; j < r->count; j++) {
-      if (j > 0)
-        enlng_buf_add(&b, ",");
+      if (j > 0 && !w1_buf_push(&b, ',', (size_t)ENLNG_BYTES_MAX_CAP)) {
+        w1_buf_free(&b);
+        enlng_throw("to_csv: out of memory.");
+      }
       EnlngBuf c = {NULL, 0, 0};
       enlng_buf_add(&c, "");
       enlng_buf_val(&c, r->items[j]);
       if (strpbrk(c.s, ",\"\n\r")) {
-        enlng_buf_add(&b, "\"");
-        for (const char *q = c.s; *q; q++) {
-          char one[3] = {*q, 0, 0};
-          if (*q == '"') {
-            one[1] = '"';
-          }
-          enlng_buf_add(&b, one);
+        bool ok = w1_buf_push(&b, '"', (size_t)ENLNG_BYTES_MAX_CAP);
+        for (const char *q = c.s; ok && *q; q++) {
+          if (*q == '"')
+            ok = w1_buf_append(&b, "\"\"", 2u, (size_t)ENLNG_BYTES_MAX_CAP);
+          else
+            ok = w1_buf_push(&b, (uint8_t)*q, (size_t)ENLNG_BYTES_MAX_CAP);
         }
-        enlng_buf_add(&b, "\"");
-      } else {
-        enlng_buf_add(&b, c.s);
+        ok = ok && w1_buf_push(&b, '"', (size_t)ENLNG_BYTES_MAX_CAP);
+        if (!ok) {
+          free(c.s);
+          w1_buf_free(&b);
+          enlng_throw("to_csv: out of memory.");
+        }
+      } else if (!w1_buf_puts(&b, c.s, (size_t)ENLNG_BYTES_MAX_CAP)) {
+        free(c.s);
+        w1_buf_free(&b);
+        enlng_throw("to_csv: out of memory.");
       }
       free(c.s);
     }
-    enlng_buf_add(&b, "\n");
+    if (!w1_buf_push(&b, '\n', (size_t)ENLNG_BYTES_MAX_CAP)) {
+      w1_buf_free(&b);
+      enlng_throw("to_csv: out of memory.");
+    }
   }
-  EnlngVal v = enlng_make_string(b.s);
-  free(b.s);
+  EnlngVal v = enlng_make_string_len((const char *)(b.data ? b.data : (const uint8_t *)""), b.len);
+  w1_buf_free(&b);
   return v;
 }
+
+/* =====================================================================
+ * 5. TOML 1.0 Parser & Deterministic Serializer
+ * ===================================================================== */
+
+typedef struct {
+  const char *s;
+  size_t len;
+  size_t pos;
+  int line;
+  EnlngMap **explicit_tables;
+  int n_explicit;
+  int cap_explicit;
+} W1Toml;
+
+static inline void w1_toml_free_ctx(W1Toml *t) {
+  free(t->explicit_tables);
+  t->explicit_tables = NULL;
+  t->n_explicit = 0;
+  t->cap_explicit = 0;
+}
+
+static inline void w1_toml_fail(W1Toml *t, const char *msg) {
+  int line = t->line;
+  w1_toml_free_ctx(t);
+  char buf[320];
+  snprintf(buf, sizeof(buf), "parse_toml (line %d): %s", line, msg);
+  enlng_throw(buf);
+}
+
+static inline bool w1_toml_is_explicit(const W1Toml *t, const EnlngMap *m) {
+  for (int i = 0; i < t->n_explicit; i++) {
+    if (t->explicit_tables[i] == m)
+      return true;
+  }
+  return false;
+}
+
+static inline void w1_toml_mark_explicit(W1Toml *t, EnlngMap *m) {
+  if (w1_toml_is_explicit(t, m))
+    return;
+  if (t->n_explicit >= t->cap_explicit) {
+    int ncap = t->cap_explicit ? t->cap_explicit * 2 : 32;
+    EnlngMap **p = (EnlngMap **)realloc(t->explicit_tables, sizeof(EnlngMap *) * (size_t)ncap);
+    if (!p)
+      w1_toml_fail(t, "out of memory.");
+    t->explicit_tables = p;
+    t->cap_explicit = ncap;
+  }
+  t->explicit_tables[t->n_explicit++] = m;
+}
+
+static inline void w1_toml_skip_ws(W1Toml *t) {
+  while (t->pos < t->len && (t->s[t->pos] == ' ' || t->s[t->pos] == '\t'))
+    t->pos++;
+}
+
+static inline void w1_toml_skip_ws_nl_comments(W1Toml *t) {
+  while (t->pos < t->len) {
+    char c = t->s[t->pos];
+    if (c == ' ' || c == '\t' || c == '\r') {
+      t->pos++;
+    } else if (c == '\n') {
+      t->pos++;
+      t->line++;
+    } else if (c == '#') {
+      while (t->pos < t->len && t->s[t->pos] != '\n')
+        t->pos++;
+    } else {
+      break;
+    }
+  }
+}
+
+static inline void w1_toml_skip_line_end(W1Toml *t) {
+  w1_toml_skip_ws(t);
+  if (t->pos < t->len && t->s[t->pos] == '#') {
+    while (t->pos < t->len && t->s[t->pos] != '\n')
+      t->pos++;
+  }
+  if (t->pos >= t->len)
+    return;
+  if (t->s[t->pos] == '\r')
+    t->pos++;
+  if (t->pos < t->len && t->s[t->pos] == '\n') {
+    t->pos++;
+    t->line++;
+    return;
+  }
+  if (t->pos < t->len)
+    w1_toml_fail(t, "unexpected trailing token on line.");
+}
+
+static inline bool w1_toml_is_bare(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+         (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+static inline int w1_hex_val(unsigned char c) {
+  if (c >= '0' && c <= '9') return (int)(c - '0');
+  if (c >= 'a' && c <= 'f') return 10 + (int)(c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (int)(c - 'A');
+  return -1;
+}
+
+static inline char *w1_toml_read_basic_str(W1Toml *t, bool multiline, size_t *out_len) {
+  W1Buf b = {NULL, 0, 0};
+  if (multiline) {
+    t->pos += 3u;
+    if (t->pos < t->len && t->s[t->pos] == '\r' && t->pos + 1u < t->len && t->s[t->pos + 1u] == '\n') {
+      t->pos += 2u;
+      t->line++;
+    } else if (t->pos < t->len && t->s[t->pos] == '\n') {
+      t->pos++;
+      t->line++;
+    }
+  } else {
+    t->pos++;
+  }
+
+  for (;;) {
+    if (t->pos >= t->len) {
+      w1_buf_free(&b);
+      w1_toml_fail(t, "unterminated basic string.");
+    }
+    unsigned char c = (unsigned char)t->s[t->pos];
+    if (multiline) {
+      if (t->pos + 2u < t->len && t->s[t->pos] == '"' && t->s[t->pos + 1u] == '"' && t->s[t->pos + 2u] == '"') {
+        size_t q = 0;
+        while (t->pos + q < t->len && t->s[t->pos + q] == '"' && q < 5u)
+          q++;
+        for (size_t k = 3u; k < q; k++) {
+          if (!w1_buf_push(&b, '"', (size_t)ENLNG_BYTES_MAX_CAP)) {
+            w1_buf_free(&b);
+            w1_toml_fail(t, "out of memory.");
+          }
+        }
+        t->pos += q;
+        break;
+      }
+      if (c == '\n')
+        t->line++;
+    } else {
+      if (c == '"') {
+        t->pos++;
+        break;
+      }
+      if (c == '\n' || c == '\r') {
+        w1_buf_free(&b);
+        w1_toml_fail(t, "unescaped newline in single-line string.");
+      }
+    }
+
+    if (c == '\\') {
+      t->pos++;
+      if (t->pos >= t->len) {
+        w1_buf_free(&b);
+        w1_toml_fail(t, "incomplete escape sequence.");
+      }
+      unsigned char e = (unsigned char)t->s[t->pos++];
+      if (multiline && (e == ' ' || e == '\t' || e == '\r' || e == '\n')) {
+        if (e == '\n')
+          t->line++;
+        else if (e != '\r') {
+          while (t->pos < t->len && (t->s[t->pos] == ' ' || t->s[t->pos] == '\t'))
+            t->pos++;
+          if (t->pos < t->len && t->s[t->pos] == '\r')
+            t->pos++;
+          if (t->pos >= t->len || t->s[t->pos] != '\n') {
+            w1_buf_free(&b);
+            w1_toml_fail(t, "invalid line-ending backslash in multiline string.");
+          }
+          t->pos++;
+          t->line++;
+        } else {
+          if (t->pos >= t->len || t->s[t->pos] != '\n') {
+            w1_buf_free(&b);
+            w1_toml_fail(t, "invalid line-ending backslash.");
+          }
+          t->pos++;
+          t->line++;
+        }
+        while (t->pos < t->len) {
+          char nc = t->s[t->pos];
+          if (nc == ' ' || nc == '\t' || nc == '\r')
+            t->pos++;
+          else if (nc == '\n') {
+            t->pos++;
+            t->line++;
+          } else
+            break;
+        }
+        continue;
+      }
+      uint8_t ch = 0;
+      switch (e) {
+      case '"': ch = '"'; break;
+      case '\\': ch = '\\'; break;
+      case 'b': ch = '\b'; break;
+      case 'f': ch = '\f'; break;
+      case 'n': ch = '\n'; break;
+      case 'r': ch = '\r'; break;
+      case 't': ch = '\t'; break;
+      case 'u':
+      case 'U': {
+        int nd = (e == 'u') ? 4 : 8;
+        if (t->pos + (size_t)nd > t->len) {
+          w1_buf_free(&b);
+          w1_toml_fail(t, "truncated unicode escape.");
+        }
+        int64_t cp = 0;
+        for (int k = 0; k < nd; k++) {
+          int hv = w1_hex_val((unsigned char)t->s[t->pos++]);
+          if (hv < 0) {
+            w1_buf_free(&b);
+            w1_toml_fail(t, "invalid hex digit in unicode escape.");
+          }
+          cp = (cp << 4) | hv;
+        }
+        if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+          w1_buf_free(&b);
+          w1_toml_fail(t, "invalid unicode scalar value.");
+        }
+        char u8[4];
+        int n = enlng_u8_encode(cp, u8);
+        if (!w1_buf_append(&b, u8, (size_t)n, (size_t)ENLNG_BYTES_MAX_CAP)) {
+          w1_buf_free(&b);
+          w1_toml_fail(t, "out of memory.");
+        }
+        continue;
+      }
+      default:
+        w1_buf_free(&b);
+        w1_toml_fail(t, "invalid escape sequence in string.");
+      }
+      if (!w1_buf_push(&b, ch, (size_t)ENLNG_BYTES_MAX_CAP)) {
+        w1_buf_free(&b);
+        w1_toml_fail(t, "out of memory.");
+      }
+    } else {
+      if (c < 0x20 && c != '\t' && !(multiline && (c == '\n' || c == '\r'))) {
+        w1_buf_free(&b);
+        w1_toml_fail(t, "unescaped control character in string.");
+      }
+      if (!w1_buf_push(&b, c, (size_t)ENLNG_BYTES_MAX_CAP)) {
+        w1_buf_free(&b);
+        w1_toml_fail(t, "out of memory.");
+      }
+      t->pos++;
+    }
+  }
+  if (!w1_buf_push(&b, '\0', (size_t)ENLNG_BYTES_MAX_CAP)) {
+    w1_buf_free(&b);
+    w1_toml_fail(t, "out of memory.");
+  }
+  *out_len = b.len - 1u;
+  return (char *)b.data;
+}
+
+static inline char *w1_toml_read_literal_str(W1Toml *t, bool multiline, size_t *out_len) {
+  W1Buf b = {NULL, 0, 0};
+  if (multiline) {
+    t->pos += 3u;
+    if (t->pos < t->len && t->s[t->pos] == '\r' && t->pos + 1u < t->len && t->s[t->pos + 1u] == '\n') {
+      t->pos += 2u;
+      t->line++;
+    } else if (t->pos < t->len && t->s[t->pos] == '\n') {
+      t->pos++;
+      t->line++;
+    }
+  } else {
+    t->pos++;
+  }
+  for (;;) {
+    if (t->pos >= t->len) {
+      w1_buf_free(&b);
+      w1_toml_fail(t, "unterminated literal string.");
+    }
+    unsigned char c = (unsigned char)t->s[t->pos];
+    if (multiline) {
+      if (t->pos + 2u < t->len && t->s[t->pos] == '\'' && t->s[t->pos + 1u] == '\'' && t->s[t->pos + 2u] == '\'') {
+        size_t q = 0;
+        while (t->pos + q < t->len && t->s[t->pos + q] == '\'' && q < 5u)
+          q++;
+        for (size_t k = 3u; k < q; k++) {
+          if (!w1_buf_push(&b, '\'', (size_t)ENLNG_BYTES_MAX_CAP)) {
+            w1_buf_free(&b);
+            w1_toml_fail(t, "out of memory.");
+          }
+        }
+        t->pos += q;
+        break;
+      }
+      if (c == '\n')
+        t->line++;
+    } else {
+      if (c == '\'') {
+        t->pos++;
+        break;
+      }
+      if (c == '\n' || c == '\r') {
+        w1_buf_free(&b);
+        w1_toml_fail(t, "newline in single-line literal string.");
+      }
+    }
+    if (!w1_buf_push(&b, c, (size_t)ENLNG_BYTES_MAX_CAP)) {
+      w1_buf_free(&b);
+      w1_toml_fail(t, "out of memory.");
+    }
+    t->pos++;
+  }
+  if (!w1_buf_push(&b, '\0', (size_t)ENLNG_BYTES_MAX_CAP)) {
+    w1_buf_free(&b);
+    w1_toml_fail(t, "out of memory.");
+  }
+  *out_len = b.len - 1u;
+  return (char *)b.data;
+}
+
+typedef struct {
+  char *segs[ENLNG_FMT_MAX_DEPTH];
+  size_t lens[ENLNG_FMT_MAX_DEPTH];
+  int count;
+} W1TomlKeyPath;
+
+static inline void w1_toml_free_keypath(W1TomlKeyPath *kp) {
+  for (int i = 0; i < kp->count; i++)
+    free(kp->segs[i]);
+  kp->count = 0;
+}
+
+static inline void w1_toml_parse_keypath(W1Toml *t, W1TomlKeyPath *kp) {
+  kp->count = 0;
+  for (;;) {
+    w1_toml_skip_ws(t);
+    if (kp->count >= ENLNG_FMT_MAX_DEPTH) {
+      w1_toml_free_keypath(kp);
+      w1_toml_fail(t, "key path exceeds maximum depth (64).");
+    }
+    char *seg = NULL;
+    size_t slen = 0;
+    if (t->pos < t->len && t->s[t->pos] == '"') {
+      seg = w1_toml_read_basic_str(t, false, &slen);
+    } else if (t->pos < t->len && t->s[t->pos] == '\'') {
+      seg = w1_toml_read_literal_str(t, false, &slen);
+    } else {
+      size_t start = t->pos;
+      while (t->pos < t->len && w1_toml_is_bare((unsigned char)t->s[t->pos]))
+        t->pos++;
+      slen = t->pos - start;
+      if (slen == 0) {
+        w1_toml_free_keypath(kp);
+        w1_toml_fail(t, "expected key.");
+      }
+      seg = (char *)malloc(slen + 1u);
+      if (!seg) {
+        w1_toml_free_keypath(kp);
+        w1_toml_fail(t, "out of memory.");
+      }
+      memcpy(seg, t->s + start, slen);
+      seg[slen] = '\0';
+    }
+    kp->segs[kp->count] = seg;
+    kp->lens[kp->count] = slen;
+    kp->count++;
+    w1_toml_skip_ws(t);
+    if (t->pos < t->len && t->s[t->pos] == '.') {
+      t->pos++;
+      continue;
+    }
+    break;
+  }
+}
+
+static inline bool w1_toml_is_delim(char c) {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+         c == '#' || c == ',' || c == ']' || c == '}' || c == '\0';
+}
+
+static inline bool w1_toml_is_date_prefix(const char *p, size_t n) {
+  return n >= 10u &&
+         isdigit((unsigned char)p[0]) && isdigit((unsigned char)p[1]) &&
+         isdigit((unsigned char)p[2]) && isdigit((unsigned char)p[3]) &&
+         p[4] == '-' &&
+         isdigit((unsigned char)p[5]) && isdigit((unsigned char)p[6]) &&
+         p[7] == '-' &&
+         isdigit((unsigned char)p[8]) && isdigit((unsigned char)p[9]);
+}
+
+static inline bool w1_toml_is_time_prefix(const char *p, size_t n) {
+  return n >= 8u &&
+         isdigit((unsigned char)p[0]) && isdigit((unsigned char)p[1]) && p[2] == ':' &&
+         isdigit((unsigned char)p[3]) && isdigit((unsigned char)p[4]) && p[5] == ':' &&
+         isdigit((unsigned char)p[6]) && isdigit((unsigned char)p[7]);
+}
+
+static inline bool w1_toml_parse_radix(const char *tok, size_t len, int base, int64_t *out) {
+  if (len <= 2u)
+    return false;
+  uint64_t acc = 0;
+  bool prev_us = false;
+  for (size_t i = 2u; i < len; i++) {
+    unsigned char c = (unsigned char)tok[i];
+    if (c == '_') {
+      if (i == 2u || i + 1u == len || prev_us)
+        return false;
+      prev_us = true;
+      continue;
+    }
+    prev_us = false;
+    int d = -1;
+    if (c >= '0' && c <= '9') d = (int)(c - '0');
+    else if (c >= 'a' && c <= 'f') d = 10 + (int)(c - 'a');
+    else if (c >= 'A' && c <= 'F') d = 10 + (int)(c - 'A');
+    if (d < 0 || d >= base)
+      return false;
+    if (acc > ((uint64_t)INT64_MAX - (uint64_t)d) / (uint64_t)base)
+      return false;
+    acc = acc * (uint64_t)base + (uint64_t)d;
+  }
+  *out = (int64_t)acc;
+  return true;
+}
+
+static inline EnlngVal w1_toml_parse_value(W1Toml *t, int depth);
+
+static inline EnlngVal w1_toml_parse_array(W1Toml *t, int depth) {
+  if (depth >= ENLNG_FMT_MAX_DEPTH)
+    w1_toml_fail(t, "array nesting depth exceeds 64.");
+  t->pos++; /* '[' */
+  EnlngList *l = enlng_list_create();
+  for (;;) {
+    w1_toml_skip_ws_nl_comments(t);
+    if (t->pos >= t->len)
+      w1_toml_fail(t, "unterminated array.");
+    if (t->s[t->pos] == ']') {
+      t->pos++;
+      return enlng_make_list(l);
+    }
+    EnlngVal item = w1_toml_parse_value(t, depth + 1);
+    enlng_list_push(l, item);
+    w1_toml_skip_ws_nl_comments(t);
+    if (t->pos < t->len && t->s[t->pos] == ',') {
+      t->pos++;
+      continue;
+    }
+    if (t->pos < t->len && t->s[t->pos] == ']') {
+      t->pos++;
+      return enlng_make_list(l);
+    }
+    w1_toml_fail(t, "expected ',' or ']' in array.");
+  }
+}
+
+static inline EnlngVal w1_toml_parse_inline_table(W1Toml *t, int depth) {
+  if (depth >= ENLNG_FMT_MAX_DEPTH)
+    w1_toml_fail(t, "inline table nesting depth exceeds 64.");
+  t->pos++; /* '{' */
+  EnlngVal m = enlng_make_map(enlng_map_create());
+  w1_toml_skip_ws(t);
+  if (t->pos < t->len && t->s[t->pos] == '}') {
+    t->pos++;
+    return m;
+  }
+  for (;;) {
+    w1_toml_skip_ws(t);
+    if (t->pos >= t->len || t->s[t->pos] == '\n' || t->s[t->pos] == '\r')
+      w1_toml_fail(t, "unterminated inline table.");
+    W1TomlKeyPath kp;
+    w1_toml_parse_keypath(t, &kp);
+    if (depth + kp.count > ENLNG_FMT_MAX_DEPTH) {
+      w1_toml_free_keypath(&kp);
+      w1_toml_fail(t, "nested key path exceeds maximum depth (64).");
+    }
+    w1_toml_skip_ws(t);
+    if (t->pos >= t->len || t->s[t->pos] != '=') {
+      w1_toml_free_keypath(&kp);
+      w1_toml_fail(t, "expected '=' in inline table.");
+    }
+    t->pos++;
+    w1_toml_skip_ws(t);
+    EnlngVal v = w1_toml_parse_value(t, depth + kp.count);
+    EnlngVal cur = m;
+    for (int i = 0; i + 1 < kp.count; i++) {
+      if (enlng_map_has_len(cur, kp.segs[i], kp.lens[i])) {
+        EnlngVal next = enlng_map_get_len(cur, kp.segs[i], kp.lens[i]);
+        if (next.type != ENLNG_VAL_MAP) {
+          w1_toml_free_keypath(&kp);
+          w1_toml_fail(t, "key conflict inside inline table.");
+        }
+        cur = next;
+      } else {
+        EnlngVal sub = enlng_make_map(enlng_map_create());
+        enlng_map_set_len(cur, kp.segs[i], kp.lens[i], sub);
+        cur = sub;
+      }
+    }
+    if (enlng_map_has_len(cur, kp.segs[kp.count - 1], kp.lens[kp.count - 1])) {
+      w1_toml_free_keypath(&kp);
+      w1_toml_fail(t, "duplicate key in inline table.");
+    }
+    enlng_map_set_len(cur, kp.segs[kp.count - 1], kp.lens[kp.count - 1], v);
+    w1_toml_free_keypath(&kp);
+    w1_toml_skip_ws(t);
+    if (t->pos < t->len && t->s[t->pos] == ',') {
+      t->pos++;
+      continue;
+    }
+    if (t->pos < t->len && t->s[t->pos] == '}') {
+      t->pos++;
+      return m;
+    }
+    w1_toml_fail(t, "expected ',' or '}' in inline table.");
+  }
+}
+
+static inline EnlngVal w1_toml_parse_value(W1Toml *t, int depth) {
+  if (depth > ENLNG_FMT_MAX_DEPTH)
+    w1_toml_fail(t, "maximum nesting depth (64) exceeded.");
+  w1_toml_skip_ws(t);
+  if (t->pos >= t->len)
+    w1_toml_fail(t, "expected value.");
+  char c = t->s[t->pos];
+  if (c == '"') {
+    bool ml = (t->pos + 2u < t->len && t->s[t->pos + 1u] == '"' && t->s[t->pos + 2u] == '"');
+    size_t slen = 0;
+    char *str = w1_toml_read_basic_str(t, ml, &slen);
+    EnlngVal v = enlng_make_string_len(str, slen);
+    free(str);
+    return v;
+  }
+  if (c == '\'') {
+    bool ml = (t->pos + 2u < t->len && t->s[t->pos + 1u] == '\'' && t->s[t->pos + 2u] == '\'');
+    size_t slen = 0;
+    char *str = w1_toml_read_literal_str(t, ml, &slen);
+    EnlngVal v = enlng_make_string_len(str, slen);
+    free(str);
+    return v;
+  }
+  if (c == '[')
+    return w1_toml_parse_array(t, depth);
+  if (c == '{')
+    return w1_toml_parse_inline_table(t, depth);
+
+  size_t start = t->pos;
+  while (t->pos < t->len && !w1_toml_is_delim(t->s[t->pos]))
+    t->pos++;
+  size_t tlen = t->pos - start;
+  if (tlen == 0)
+    w1_toml_fail(t, "unexpected character in value.");
+  const char *tok = t->s + start;
+
+  if (tlen == 4u && memcmp(tok, "true", 4u) == 0)
+    return enlng_make_bool(true);
+  if (tlen == 5u && memcmp(tok, "false", 5u) == 0)
+    return enlng_make_bool(false);
+
+  /* ISO-8601 date / time / datetime preserved cleanly as text */
+  if (w1_toml_is_date_prefix(tok, tlen)) {
+    size_t full_end = t->pos;
+    if (tlen == 10u && t->pos < t->len && t->s[t->pos] == ' ') {
+      size_t p2 = t->pos + 1u;
+      if (p2 < t->len && w1_toml_is_time_prefix(t->s + p2, t->len - p2)) {
+        while (p2 < t->len && !w1_toml_is_delim(t->s[p2]))
+          p2++;
+        full_end = p2;
+        t->pos = p2;
+      }
+    }
+    return enlng_make_string_len(tok, full_end - start);
+  }
+  if (w1_toml_is_time_prefix(tok, tlen))
+    return enlng_make_string_len(tok, tlen);
+
+  if ((tlen == 3u && memcmp(tok, "inf", 3u) == 0) || (tlen == 4u && memcmp(tok, "+inf", 4u) == 0))
+    return enlng_make_float((double)INFINITY);
+  if (tlen == 4u && memcmp(tok, "-inf", 4u) == 0)
+    return enlng_make_float(-(double)INFINITY);
+  if ((tlen == 3u && memcmp(tok, "nan", 3u) == 0) ||
+      (tlen == 4u && (memcmp(tok, "+nan", 4u) == 0 || memcmp(tok, "-nan", 4u) == 0)))
+    return enlng_make_float((double)NAN);
+
+  if (tlen >= 2u && tok[0] == '0') {
+    int base = 0;
+    if (tok[1] == 'x') base = 16;
+    else if (tok[1] == 'o') base = 8;
+    else if (tok[1] == 'b') base = 2;
+    if (base != 0) {
+      int64_t iv = 0;
+      if (!w1_toml_parse_radix(tok, tlen, base, &iv))
+        w1_toml_fail(t, "invalid integer literal.");
+      return enlng_make_int(iv);
+    }
+  }
+
+  /* Decimal integer or float */
+  char clean[256];
+  size_t cl = 0;
+  bool is_float = false;
+  for (size_t i = 0; i < tlen; i++) {
+    char ch = tok[i];
+    if (ch == '_') {
+      if (i == 0 || i + 1u == tlen ||
+          !isdigit((unsigned char)tok[i - 1u]) || !isdigit((unsigned char)tok[i + 1u]))
+        w1_toml_fail(t, "invalid underscore placement in number.");
+      continue;
+    }
+    if (ch == '.' || ch == 'e' || ch == 'E')
+      is_float = true;
+    if (cl + 1u >= sizeof(clean))
+      w1_toml_fail(t, "number literal too long.");
+    clean[cl++] = ch;
+  }
+  clean[cl] = '\0';
+  const char *dstart = (clean[0] == '+' || clean[0] == '-') ? clean + 1 : clean;
+  if (!isdigit((unsigned char)dstart[0]))
+    w1_toml_fail(t, "invalid number literal.");
+  if (dstart[0] == '0' && isdigit((unsigned char)dstart[1]))
+    w1_toml_fail(t, "leading zeros are not allowed in TOML numbers.");
+
+  if (is_float) {
+    for (size_t i = 0; i < cl; i++) {
+      if (clean[i] == '.' && (i == 0 || !isdigit((unsigned char)clean[i - 1u]) || !isdigit((unsigned char)clean[i + 1u])))
+        w1_toml_fail(t, "decimal point must have digits on both sides.");
+    }
+    errno = 0;
+    char *end = NULL;
+    double dv = strtod(clean, &end);
+    if (!end || *end != '\0')
+      w1_toml_fail(t, "invalid float literal.");
+    return enlng_make_float(dv);
+  }
+
+  errno = 0;
+  char *end = NULL;
+  long long iv = strtoll(clean, &end, 10);
+  if (errno != 0 || !end || *end != '\0')
+    w1_toml_fail(t, "invalid or out-of-range integer literal.");
+  return enlng_make_int((int64_t)iv);
+}
+
+static inline EnlngVal enlng_builtin_parse_toml(EnlngVal text_val) {
+  const char *s = enlng_need_text("parse_toml", text_val);
+  size_t len = enlng_str_len(s);
+  W1Toml ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.s = s;
+  ctx.len = len;
+  ctx.pos = 0;
+  ctx.line = 1;
+
+  EnlngVal root = enlng_make_map(enlng_map_create());
+  EnlngVal cur_table = root;
+  int cur_depth = 0;
+
+  for (;;) {
+    w1_toml_skip_ws_nl_comments(&ctx);
+    if (ctx.pos >= ctx.len)
+      break;
+    if (ctx.s[ctx.pos] == '[') {
+      bool is_aot = (ctx.pos + 1u < ctx.len && ctx.s[ctx.pos + 1u] == '[');
+      ctx.pos += is_aot ? 2u : 1u;
+      W1TomlKeyPath kp;
+      w1_toml_parse_keypath(&ctx, &kp);
+      if (kp.count > ENLNG_FMT_MAX_DEPTH) {
+        w1_toml_free_keypath(&kp);
+        w1_toml_fail(&ctx, "table nesting depth exceeds 64.");
+      }
+      w1_toml_skip_ws(&ctx);
+      if (is_aot) {
+        if (ctx.pos + 1u >= ctx.len || ctx.s[ctx.pos] != ']' || ctx.s[ctx.pos + 1u] != ']') {
+          w1_toml_free_keypath(&kp);
+          w1_toml_fail(&ctx, "expected ']]' after array-of-tables header.");
+        }
+        ctx.pos += 2u;
+      } else {
+        if (ctx.pos >= ctx.len || ctx.s[ctx.pos] != ']') {
+          w1_toml_free_keypath(&kp);
+          w1_toml_fail(&ctx, "expected ']' after table header.");
+        }
+        ctx.pos++;
+      }
+      w1_toml_skip_line_end(&ctx);
+
+      EnlngVal cur = root;
+      for (int i = 0; i + 1 < kp.count; i++) {
+        if (enlng_map_has_len(cur, kp.segs[i], kp.lens[i])) {
+          EnlngVal nxt = enlng_map_get_len(cur, kp.segs[i], kp.lens[i]);
+          if (nxt.type == ENLNG_VAL_MAP) {
+            cur = nxt;
+          } else if (nxt.type == ENLNG_VAL_LIST && nxt.as.l && nxt.as.l->count > 0) {
+            EnlngVal last = nxt.as.l->items[nxt.as.l->count - 1];
+            if (last.type != ENLNG_VAL_MAP) {
+              w1_toml_free_keypath(&kp);
+              w1_toml_fail(&ctx, "array item is not a table.");
+            }
+            cur = last;
+          } else {
+            w1_toml_free_keypath(&kp);
+            w1_toml_fail(&ctx, "path segment is not a table.");
+          }
+        } else {
+          EnlngVal sub = enlng_make_map(enlng_map_create());
+          enlng_map_set_len(cur, kp.segs[i], kp.lens[i], sub);
+          cur = sub;
+        }
+      }
+
+      const char *leaf = kp.segs[kp.count - 1];
+      size_t llen = kp.lens[kp.count - 1];
+      if (is_aot) {
+        EnlngList *arr = NULL;
+        if (enlng_map_has_len(cur, leaf, llen)) {
+          EnlngVal ex = enlng_map_get_len(cur, leaf, llen);
+          if (ex.type != ENLNG_VAL_LIST || !ex.as.l) {
+            w1_toml_free_keypath(&kp);
+            w1_toml_fail(&ctx, "redefining non-array key as array of tables.");
+          }
+          arr = ex.as.l;
+        } else {
+          arr = enlng_list_create();
+          enlng_map_set_len(cur, leaf, llen, enlng_make_list(arr));
+        }
+        EnlngVal elem = enlng_make_map(enlng_map_create());
+        enlng_list_push(arr, elem);
+        cur_table = elem;
+        cur_depth = kp.count;
+      } else {
+        if (enlng_map_has_len(cur, leaf, llen)) {
+          EnlngVal ex = enlng_map_get_len(cur, leaf, llen);
+          if (ex.type != ENLNG_VAL_MAP || !ex.as.m || w1_toml_is_explicit(&ctx, ex.as.m)) {
+            w1_toml_free_keypath(&kp);
+            w1_toml_fail(&ctx, "duplicate or conflicting table definition.");
+          }
+          w1_toml_mark_explicit(&ctx, ex.as.m);
+          cur_table = ex;
+        } else {
+          EnlngMap *tm = enlng_map_create();
+          EnlngVal tv = enlng_make_map(tm);
+          enlng_map_set_len(cur, leaf, llen, tv);
+          w1_toml_mark_explicit(&ctx, tm);
+          cur_table = tv;
+        }
+        cur_depth = kp.count;
+      }
+      w1_toml_free_keypath(&kp);
+      continue;
+    }
+
+    W1TomlKeyPath kp;
+    w1_toml_parse_keypath(&ctx, &kp);
+    if (cur_depth + kp.count > ENLNG_FMT_MAX_DEPTH) {
+      w1_toml_free_keypath(&kp);
+      w1_toml_fail(&ctx, "key nesting depth exceeds 64.");
+    }
+    w1_toml_skip_ws(&ctx);
+    if (ctx.pos >= ctx.len || ctx.s[ctx.pos] != '=') {
+      w1_toml_free_keypath(&kp);
+      w1_toml_fail(&ctx, "expected '=' after key.");
+    }
+    ctx.pos++;
+    w1_toml_skip_ws(&ctx);
+    EnlngVal val = w1_toml_parse_value(&ctx, cur_depth + kp.count);
+    w1_toml_skip_line_end(&ctx);
+
+    EnlngVal cur = cur_table;
+    for (int i = 0; i + 1 < kp.count; i++) {
+      if (enlng_map_has_len(cur, kp.segs[i], kp.lens[i])) {
+        EnlngVal nxt = enlng_map_get_len(cur, kp.segs[i], kp.lens[i]);
+        if (nxt.type != ENLNG_VAL_MAP) {
+          w1_toml_free_keypath(&kp);
+          w1_toml_fail(&ctx, "dotted key conflicts with existing non-table value.");
+        }
+        cur = nxt;
+      } else {
+        EnlngVal sub = enlng_make_map(enlng_map_create());
+        enlng_map_set_len(cur, kp.segs[i], kp.lens[i], sub);
+        cur = sub;
+      }
+    }
+    const char *leaf = kp.segs[kp.count - 1];
+    size_t llen = kp.lens[kp.count - 1];
+    if (enlng_map_has_len(cur, leaf, llen)) {
+      w1_toml_free_keypath(&kp);
+      w1_toml_fail(&ctx, "duplicate key assignment.");
+    }
+    enlng_map_set_len(cur, leaf, llen, val);
+    w1_toml_free_keypath(&kp);
+  }
+
+  w1_toml_free_ctx(&ctx);
+  return root;
+}
+
+typedef struct {
+  const char *key;
+  size_t klen;
+  EnlngVal val;
+} W1TomlKV;
+
+static int w1_toml_cmp_kv(const void *a, const void *b) {
+  const W1TomlKV *ka = (const W1TomlKV *)a;
+  const W1TomlKV *kb = (const W1TomlKV *)b;
+  size_t m = ka->klen < kb->klen ? ka->klen : kb->klen;
+  int r = memcmp(ka->key, kb->key, m);
+  if (r != 0) return r;
+  return (ka->klen < kb->klen) ? -1 : (ka->klen > kb->klen ? 1 : 0);
+}
+
+static inline bool w1_toml_emit_str(W1Buf *out, const char *s, size_t len) {
+  if (!w1_buf_push(out, '"', (size_t)ENLNG_BYTES_MAX_CAP)) return false;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)s[i];
+    switch (c) {
+    case '"': if (!w1_buf_append(out, "\\\"", 2u, (size_t)ENLNG_BYTES_MAX_CAP)) return false; break;
+    case '\\': if (!w1_buf_append(out, "\\\\", 2u, (size_t)ENLNG_BYTES_MAX_CAP)) return false; break;
+    case '\b': if (!w1_buf_append(out, "\\b", 2u, (size_t)ENLNG_BYTES_MAX_CAP)) return false; break;
+    case '\f': if (!w1_buf_append(out, "\\f", 2u, (size_t)ENLNG_BYTES_MAX_CAP)) return false; break;
+    case '\n': if (!w1_buf_append(out, "\\n", 2u, (size_t)ENLNG_BYTES_MAX_CAP)) return false; break;
+    case '\r': if (!w1_buf_append(out, "\\r", 2u, (size_t)ENLNG_BYTES_MAX_CAP)) return false; break;
+    case '\t': if (!w1_buf_append(out, "\\t", 2u, (size_t)ENLNG_BYTES_MAX_CAP)) return false; break;
+    default:
+      if (c < 0x20u || c == 0x7Fu) {
+        char u[8];
+        snprintf(u, sizeof(u), "\\u%04x", (unsigned)c);
+        if (!w1_buf_puts(out, u, (size_t)ENLNG_BYTES_MAX_CAP)) return false;
+      } else {
+        if (!w1_buf_push(out, c, (size_t)ENLNG_BYTES_MAX_CAP)) return false;
+      }
+    }
+  }
+  return w1_buf_push(out, '"', (size_t)ENLNG_BYTES_MAX_CAP);
+}
+
+static inline bool w1_toml_emit_key(W1Buf *out, const char *k, size_t len) {
+  bool bare = (len > 0u);
+  for (size_t i = 0; i < len; i++) {
+    if (!w1_toml_is_bare((unsigned char)k[i])) {
+      bare = false;
+      break;
+    }
+  }
+  if (bare)
+    return w1_buf_append(out, k, len, (size_t)ENLNG_BYTES_MAX_CAP);
+  return w1_toml_emit_str(out, k, len);
+}
+
+static inline bool w1_toml_is_aot(EnlngVal v) {
+  if (v.type != ENLNG_VAL_LIST || !v.as.l || v.as.l->count == 0)
+    return false;
+  for (int i = 0; i < v.as.l->count; i++) {
+    if (v.as.l->items[i].type != ENLNG_VAL_MAP || !v.as.l->items[i].as.m)
+      return false;
+  }
+  return true;
+}
+
+static inline bool w1_toml_emit_inline(W1Buf *out, EnlngVal v, int depth, char *err, size_t errsz) {
+  if (depth > ENLNG_FMT_MAX_DEPTH) {
+    snprintf(err, errsz, "value exceeds maximum TOML nesting depth (64).");
+    return false;
+  }
+  char tmp[64];
+  switch (v.type) {
+  case ENLNG_VAL_INT: {
+    size_t nlen = 0;
+    const char *ns = enlng_i64_to_str(v.as.i, tmp, &nlen);
+    return w1_buf_append(out, ns, nlen, (size_t)ENLNG_BYTES_MAX_CAP);
+  }
+  case ENLNG_VAL_BIG:
+    return w1_buf_puts(out, v.as.s ? v.as.s : "0", (size_t)ENLNG_BYTES_MAX_CAP);
+  case ENLNG_VAL_FLOAT:
+    if (v.as.f != v.as.f)
+      return w1_buf_puts(out, "nan", (size_t)ENLNG_BYTES_MAX_CAP);
+    if (v.as.f == (double)INFINITY)
+      return w1_buf_puts(out, "inf", (size_t)ENLNG_BYTES_MAX_CAP);
+    if (v.as.f == -(double)INFINITY)
+      return w1_buf_puts(out, "-inf", (size_t)ENLNG_BYTES_MAX_CAP);
+    snprintf(tmp, sizeof(tmp), "%.15g", v.as.f);
+    if (strtod(tmp, NULL) != v.as.f)
+      snprintf(tmp, sizeof(tmp), "%.17g", v.as.f);
+    if (!strpbrk(tmp, ".eEn"))
+      strcat(tmp, ".0");
+    return w1_buf_puts(out, tmp, (size_t)ENLNG_BYTES_MAX_CAP);
+  case ENLNG_VAL_BOOL:
+    return w1_buf_puts(out, v.as.b ? "true" : "false", (size_t)ENLNG_BYTES_MAX_CAP);
+  case ENLNG_VAL_STRING: {
+    const char *s = v.as.s ? v.as.s : "";
+    return w1_toml_emit_str(out, s, enlng_str_len(s));
+  }
+  case ENLNG_VAL_LIST: {
+    if (!w1_buf_push(out, '[', (size_t)ENLNG_BYTES_MAX_CAP)) return false;
+    for (int i = 0; v.as.l && i < v.as.l->count; i++) {
+      if (i > 0 && !w1_buf_puts(out, ", ", (size_t)ENLNG_BYTES_MAX_CAP)) return false;
+      if (!w1_toml_emit_inline(out, v.as.l->items[i], depth + 1, err, errsz)) return false;
+    }
+    return w1_buf_push(out, ']', (size_t)ENLNG_BYTES_MAX_CAP);
+  }
+  case ENLNG_VAL_MAP: {
+    if (!w1_buf_push(out, '{', (size_t)ENLNG_BYTES_MAX_CAP)) return false;
+    int cnt = v.as.m ? v.as.m->count : 0;
+    W1TomlKV *kvs = cnt > 0 ? (W1TomlKV *)malloc(sizeof(W1TomlKV) * (size_t)cnt) : NULL;
+    if (cnt > 0 && !kvs) {
+      snprintf(err, errsz, "out of memory.");
+      return false;
+    }
+    int n = 0;
+    for (int i = 0; v.as.m && i < v.as.m->capacity; i++) {
+      EnlngMapEntry *e = &v.as.m->entries[i];
+      if (e->state == ENLNG_MAP_OCCUPIED) {
+        kvs[n].key = enlng_entry_key(e);
+        kvs[n].klen = (size_t)e->key_len;
+        kvs[n].val = e->val;
+        n++;
+      }
+    }
+    if (n > 1)
+      qsort(kvs, (size_t)n, sizeof(W1TomlKV), w1_toml_cmp_kv);
+    for (int i = 0; i < n; i++) {
+      if (i > 0 && !w1_buf_puts(out, ", ", (size_t)ENLNG_BYTES_MAX_CAP)) {
+        free(kvs);
+        return false;
+      }
+      if (!w1_toml_emit_key(out, kvs[i].key, kvs[i].klen) ||
+          !w1_buf_puts(out, " = ", (size_t)ENLNG_BYTES_MAX_CAP) ||
+          !w1_toml_emit_inline(out, kvs[i].val, depth + 1, err, errsz)) {
+        free(kvs);
+        return false;
+      }
+    }
+    free(kvs);
+    return w1_buf_push(out, '}', (size_t)ENLNG_BYTES_MAX_CAP);
+  }
+  default:
+    snprintf(err, errsz, "TOML cannot serialize value of kind '%s'.", enlng_kind(v));
+    return false;
+  }
+}
+
+static inline bool w1_toml_emit_table(W1Buf *out, EnlngMap *m, const char *prefix,
+                                      int depth, bool *wrote_any, char *err, size_t errsz) {
+  if (depth > ENLNG_FMT_MAX_DEPTH) {
+    snprintf(err, errsz, "table nesting exceeds maximum depth (64).");
+    return false;
+  }
+  int cnt = m ? m->count : 0;
+  W1TomlKV *kvs = cnt > 0 ? (W1TomlKV *)malloc(sizeof(W1TomlKV) * (size_t)cnt) : NULL;
+  if (cnt > 0 && !kvs) {
+    snprintf(err, errsz, "out of memory.");
+    return false;
+  }
+  int n = 0;
+  for (int i = 0; m && i < m->capacity; i++) {
+    EnlngMapEntry *e = &m->entries[i];
+    if (e->state == ENLNG_MAP_OCCUPIED) {
+      kvs[n].key = enlng_entry_key(e);
+      kvs[n].klen = (size_t)e->key_len;
+      kvs[n].val = e->val;
+      n++;
+    }
+  }
+  if (n > 1)
+    qsort(kvs, (size_t)n, sizeof(W1TomlKV), w1_toml_cmp_kv);
+
+  /* Pass 1: scalar & non-AoT array key-values */
+  for (int i = 0; i < n; i++) {
+    EnlngVal val = kvs[i].val;
+    if (val.type == ENLNG_VAL_MAP || w1_toml_is_aot(val))
+      continue;
+    if (!w1_toml_emit_key(out, kvs[i].key, kvs[i].klen) ||
+        !w1_buf_puts(out, " = ", (size_t)ENLNG_BYTES_MAX_CAP) ||
+        !w1_toml_emit_inline(out, val, depth + 1, err, errsz) ||
+        !w1_buf_push(out, '\n', (size_t)ENLNG_BYTES_MAX_CAP)) {
+      free(kvs);
+      return false;
+    }
+    *wrote_any = true;
+  }
+
+  /* Pass 2: sub-tables [prefix.key] and array-of-tables [[prefix.key]] */
+  for (int i = 0; i < n; i++) {
+    EnlngVal val = kvs[i].val;
+    if (val.type != ENLNG_VAL_MAP && !w1_toml_is_aot(val))
+      continue;
+    W1Buf next_pfx = {NULL, 0, 0};
+    if (prefix && prefix[0] != '\0') {
+      if (!w1_buf_puts(&next_pfx, prefix, 65536u) ||
+          !w1_buf_push(&next_pfx, '.', 65536u)) {
+        w1_buf_free(&next_pfx);
+        free(kvs);
+        return false;
+      }
+    }
+    if (!w1_toml_emit_key(&next_pfx, kvs[i].key, kvs[i].klen) ||
+        !w1_buf_push(&next_pfx, '\0', 65536u)) {
+      w1_buf_free(&next_pfx);
+      free(kvs);
+      return false;
+    }
+    const char *np = (const char *)next_pfx.data;
+
+    if (val.type == ENLNG_VAL_MAP) {
+      if (*wrote_any && !w1_buf_push(out, '\n', (size_t)ENLNG_BYTES_MAX_CAP)) {
+        w1_buf_free(&next_pfx);
+        free(kvs);
+        return false;
+      }
+      if (!w1_buf_push(out, '[', (size_t)ENLNG_BYTES_MAX_CAP) ||
+          !w1_buf_puts(out, np, (size_t)ENLNG_BYTES_MAX_CAP) ||
+          !w1_buf_puts(out, "]\n", (size_t)ENLNG_BYTES_MAX_CAP)) {
+        w1_buf_free(&next_pfx);
+        free(kvs);
+        return false;
+      }
+      *wrote_any = true;
+      if (!w1_toml_emit_table(out, val.as.m, np, depth + 1, wrote_any, err, errsz)) {
+        w1_buf_free(&next_pfx);
+        free(kvs);
+        return false;
+      }
+    } else {
+      EnlngList *arr = val.as.l;
+      for (int k = 0; k < arr->count; k++) {
+        if (*wrote_any && !w1_buf_push(out, '\n', (size_t)ENLNG_BYTES_MAX_CAP)) {
+          w1_buf_free(&next_pfx);
+          free(kvs);
+          return false;
+        }
+        if (!w1_buf_puts(out, "[[", (size_t)ENLNG_BYTES_MAX_CAP) ||
+            !w1_buf_puts(out, np, (size_t)ENLNG_BYTES_MAX_CAP) ||
+            !w1_buf_puts(out, "]]\n", (size_t)ENLNG_BYTES_MAX_CAP)) {
+          w1_buf_free(&next_pfx);
+          free(kvs);
+          return false;
+        }
+        *wrote_any = true;
+        if (!w1_toml_emit_table(out, arr->items[k].as.m, np, depth + 1, wrote_any, err, errsz)) {
+          w1_buf_free(&next_pfx);
+          free(kvs);
+          return false;
+        }
+      }
+    }
+    w1_buf_free(&next_pfx);
+  }
+  free(kvs);
+  return true;
+}
+
+static inline EnlngVal enlng_builtin_to_toml(EnlngVal map_val) {
+  EnlngMap *m = w1_need_map("to_toml", map_val);
+  W1Buf out = {NULL, 0, 0};
+  bool wrote_any = false;
+  char err[256];
+  err[0] = '\0';
+  if (!w1_toml_emit_table(&out, m, "", 0, &wrote_any, err, sizeof(err))) {
+    w1_buf_free(&out);
+    char msg[300];
+    snprintf(msg, sizeof(msg), "to_toml: %s", err[0] ? err : "serialization failed.");
+    enlng_throw(msg);
+  }
+  EnlngVal res = enlng_make_string_len((const char *)(out.data ? out.data : (const uint8_t *)""), out.len);
+  w1_buf_free(&out);
+  return res;
+}
+
+/* =====================================================================
+ * 6. Practical YAML Subset Parser (parse_yaml)
+ * ===================================================================== */
+
+typedef struct {
+  size_t off;    /* byte offset of line start in s */
+  size_t len;    /* byte length excluding \r and \n */
+  int indent;    /* leading spaces */
+  int line_no;
+  bool blank;    /* only whitespace or comment */
+} W1YLine;
+
+typedef struct {
+  const char *s;
+  size_t len;
+  W1YLine *lines;
+  int nlines;
+  int cur;
+} W1Yaml;
+
+static inline void w1_yaml_free(W1Yaml *y) {
+  free(y->lines);
+  y->lines = NULL;
+  y->nlines = 0;
+}
+
+static inline void w1_yaml_fail(W1Yaml *y, int line_no, const char *msg) {
+  w1_yaml_free(y);
+  char buf[320];
+  snprintf(buf, sizeof(buf), "parse_yaml (line %d): %s", line_no, msg);
+  enlng_throw(buf);
+}
+
+static inline void w1_yaml_build_lines(W1Yaml *y) {
+  int cap = 32;
+  y->lines = (W1YLine *)malloc(sizeof(W1YLine) * (size_t)cap);
+  if (!y->lines)
+    w1_yaml_fail(y, 1, "out of memory.");
+  size_t pos = 0;
+  int line_no = 1;
+  while (pos <= y->len) {
+    if (pos == y->len && y->nlines > 0)
+      break;
+    size_t start = pos;
+    while (pos < y->len && y->s[pos] != '\n')
+      pos++;
+    size_t llen = pos - start;
+    if (llen > 0 && y->s[start + llen - 1u] == '\r')
+      llen--;
+    int indent = 0;
+    size_t k = 0;
+    while (k < llen && y->s[start + k] == ' ') {
+      indent++;
+      k++;
+    }
+    if (k < llen && y->s[start + k] == '\t')
+      w1_yaml_fail(y, line_no, "tabs are not allowed in YAML indentation.");
+    bool blank = (k >= llen || y->s[start + k] == '#');
+    if (y->nlines >= cap) {
+      cap *= 2;
+      W1YLine *nl = (W1YLine *)realloc(y->lines, sizeof(W1YLine) * (size_t)cap);
+      if (!nl)
+        w1_yaml_fail(y, line_no, "out of memory.");
+      y->lines = nl;
+    }
+    W1YLine *yl = &y->lines[y->nlines++];
+    yl->off = start;
+    yl->len = llen;
+    yl->indent = indent;
+    yl->line_no = line_no;
+    yl->blank = blank;
+    if (pos < y->len && y->s[pos] == '\n') {
+      pos++;
+      line_no++;
+    } else {
+      break;
+    }
+  }
+}
+
+static inline void w1_yaml_skip_blank(W1Yaml *y) {
+  while (y->cur < y->nlines) {
+    W1YLine *yl = &y->lines[y->cur];
+    if (yl->blank) {
+      y->cur++;
+      continue;
+    }
+    if (yl->indent == 0 && yl->len >= 3u) {
+      const char *p = y->s + yl->off;
+      if ((memcmp(p, "---", 3u) == 0 || memcmp(p, "...", 3u) == 0) &&
+          (yl->len == 3u || p[3] == ' ' || p[3] == '\t' || p[3] == '#')) {
+        y->cur++;
+        continue;
+      }
+    }
+    break;
+  }
+}
+
+static inline const char *w1_yaml_strip_comment(const char *p, size_t len, size_t *out_len) {
+  while (len > 0 && (p[0] == ' ' || p[0] == '\t')) {
+    p++;
+    len--;
+  }
+  for (size_t i = 0; i < len; i++) {
+    if (p[i] == '#' && (i == 0 || p[i - 1u] == ' ' || p[i - 1u] == '\t')) {
+      len = i;
+      break;
+    }
+  }
+  while (len > 0 && (p[len - 1u] == ' ' || p[len - 1u] == '\t'))
+    len--;
+  *out_len = len;
+  return p;
+}
+
+static inline EnlngVal w1_yaml_eval_plain_scalar(const char *p, size_t len) {
+  if (len == 0)
+    return enlng_make_null();
+  if ((len == 4u && (memcmp(p, "null", 4u) == 0 || memcmp(p, "Null", 4u) == 0 || memcmp(p, "NULL", 4u) == 0)) ||
+      (len == 1u && p[0] == '~'))
+    return enlng_make_null();
+  if (len == 4u && (memcmp(p, "true", 4u) == 0 || memcmp(p, "True", 4u) == 0 || memcmp(p, "TRUE", 4u) == 0))
+    return enlng_make_bool(true);
+  if (len == 5u && (memcmp(p, "false", 5u) == 0 || memcmp(p, "False", 5u) == 0 || memcmp(p, "FALSE", 5u) == 0))
+    return enlng_make_bool(false);
+  if ((len == 4u && (memcmp(p, ".inf", 4u) == 0 || memcmp(p, ".Inf", 4u) == 0 || memcmp(p, ".INF", 4u) == 0)) ||
+      (len == 5u && (memcmp(p, "+.inf", 5u) == 0 || memcmp(p, "+.Inf", 5u) == 0 || memcmp(p, "+.INF", 5u) == 0)))
+    return enlng_make_float((double)INFINITY);
+  if (len == 5u && (memcmp(p, "-.inf", 5u) == 0 || memcmp(p, "-.Inf", 5u) == 0 || memcmp(p, "-.INF", 5u) == 0))
+    return enlng_make_float(-(double)INFINITY);
+  if (len == 4u && (memcmp(p, ".nan", 4u) == 0 || memcmp(p, ".NaN", 4u) == 0 || memcmp(p, ".NAN", 4u) == 0))
+    return enlng_make_float((double)NAN);
+
+  /* Try integer / float */
+  if (len < 64u) {
+    char buf[64];
+    memcpy(buf, p, len);
+    buf[len] = '\0';
+    if (len >= 3u && buf[0] == '0' && (buf[1] == 'x' || buf[1] == 'X')) {
+      errno = 0;
+      char *end = NULL;
+      long long iv = strtoll(buf, &end, 16);
+      if (errno == 0 && end == buf + len)
+        return enlng_make_int((int64_t)iv);
+    } else if (len >= 3u && buf[0] == '0' && (buf[1] == 'o' || buf[1] == 'O')) {
+      errno = 0;
+      char *end = NULL;
+      long long iv = strtoll(buf + 2, &end, 8);
+      if (errno == 0 && end == buf + len)
+        return enlng_make_int((int64_t)iv);
+    } else if (isdigit((unsigned char)buf[0]) ||
+               ((buf[0] == '+' || buf[0] == '-') && len >= 2u && isdigit((unsigned char)buf[1]))) {
+      bool has_float = false;
+      bool valid = true;
+      for (size_t i = (buf[0] == '+' || buf[0] == '-') ? 1u : 0u; i < len; i++) {
+        if (buf[i] == '.' || buf[i] == 'e' || buf[i] == 'E')
+          has_float = true;
+        else if (!isdigit((unsigned char)buf[i]) && buf[i] != '+' && buf[i] != '-')
+          valid = false;
+      }
+      if (valid) {
+        if (has_float) {
+          char *end = NULL;
+          double dv = strtod(buf, &end);
+          if (end == buf + len)
+            return enlng_make_float(dv);
+        } else {
+          errno = 0;
+          char *end = NULL;
+          long long iv = strtoll(buf, &end, 10);
+          if (errno == 0 && end == buf + len)
+            return enlng_make_int((int64_t)iv);
+        }
+      }
+    }
+  }
+  return enlng_make_string_len(p, len);
+}
+
+static inline char *w1_yaml_parse_dquoted(W1Yaml *y, size_t *pos, int line_no, size_t *out_len) {
+  W1Buf b = {NULL, 0, 0};
+  (*pos)++; /* opening '"' */
+  while (*pos < y->len) {
+    unsigned char c = (unsigned char)y->s[*pos];
+    if (c == '"') {
+      (*pos)++;
+      if (!w1_buf_push(&b, '\0', (size_t)ENLNG_BYTES_MAX_CAP)) {
+        w1_buf_free(&b);
+        w1_yaml_fail(y, line_no, "out of memory.");
+      }
+      *out_len = b.len - 1u;
+      return (char *)b.data;
+    }
+    if (c == '\\') {
+      (*pos)++;
+      if (*pos >= y->len) {
+        w1_buf_free(&b);
+        w1_yaml_fail(y, line_no, "unterminated double-quoted escape.");
+      }
+      unsigned char e = (unsigned char)y->s[(*pos)++];
+      uint8_t ch = 0;
+      switch (e) {
+      case '"': ch = '"'; break;
+      case '\\': ch = '\\'; break;
+      case '/': ch = '/'; break;
+      case 'n': ch = '\n'; break;
+      case 'r': ch = '\r'; break;
+      case 't': ch = '\t'; break;
+      case 'b': ch = '\b'; break;
+      case 'f': ch = '\f'; break;
+      case '0': ch = '\0'; break;
+      case ' ': ch = ' '; break;
+      case 'x':
+      case 'u':
+      case 'U': {
+        int nd = (e == 'x') ? 2 : (e == 'u' ? 4 : 8);
+        if (*pos + (size_t)nd > y->len) {
+          w1_buf_free(&b);
+          w1_yaml_fail(y, line_no, "truncated hex/unicode escape.");
+        }
+        int64_t cp = 0;
+        for (int k = 0; k < nd; k++) {
+          int hv = w1_hex_val((unsigned char)y->s[(*pos)++]);
+          if (hv < 0) {
+            w1_buf_free(&b);
+            w1_yaml_fail(y, line_no, "invalid hex escape.");
+          }
+          cp = (cp << 4) | hv;
+        }
+        char u8[4];
+        int n = enlng_u8_encode(cp, u8);
+        if (!w1_buf_append(&b, u8, (size_t)n, (size_t)ENLNG_BYTES_MAX_CAP)) {
+          w1_buf_free(&b);
+          w1_yaml_fail(y, line_no, "out of memory.");
+        }
+        continue;
+      }
+      case '\r':
+        if (*pos < y->len && y->s[*pos] == '\n') (*pos)++;
+        /* fallthrough */
+      case '\n':
+        while (*pos < y->len && (y->s[*pos] == ' ' || y->s[*pos] == '\t')) (*pos)++;
+        continue;
+      default:
+        ch = e;
+        break;
+      }
+      if (!w1_buf_push(&b, ch, (size_t)ENLNG_BYTES_MAX_CAP)) {
+        w1_buf_free(&b);
+        w1_yaml_fail(y, line_no, "out of memory.");
+      }
+    } else {
+      if (!w1_buf_push(&b, c, (size_t)ENLNG_BYTES_MAX_CAP)) {
+        w1_buf_free(&b);
+        w1_yaml_fail(y, line_no, "out of memory.");
+      }
+      (*pos)++;
+    }
+  }
+  w1_buf_free(&b);
+  w1_yaml_fail(y, line_no, "unterminated double-quoted string.");
+  return NULL;
+}
+
+static inline char *w1_yaml_parse_squoted(W1Yaml *y, size_t *pos, int line_no, size_t *out_len) {
+  W1Buf b = {NULL, 0, 0};
+  (*pos)++; /* opening '\'' */
+  while (*pos < y->len) {
+    unsigned char c = (unsigned char)y->s[*pos];
+    if (c == '\'') {
+      if (*pos + 1u < y->len && y->s[*pos + 1u] == '\'') {
+        if (!w1_buf_push(&b, '\'', (size_t)ENLNG_BYTES_MAX_CAP)) {
+          w1_buf_free(&b);
+          w1_yaml_fail(y, line_no, "out of memory.");
+        }
+        *pos += 2u;
+        continue;
+      }
+      (*pos)++;
+      if (!w1_buf_push(&b, '\0', (size_t)ENLNG_BYTES_MAX_CAP)) {
+        w1_buf_free(&b);
+        w1_yaml_fail(y, line_no, "out of memory.");
+      }
+      *out_len = b.len - 1u;
+      return (char *)b.data;
+    }
+    if (!w1_buf_push(&b, c, (size_t)ENLNG_BYTES_MAX_CAP)) {
+      w1_buf_free(&b);
+      w1_yaml_fail(y, line_no, "out of memory.");
+    }
+    (*pos)++;
+  }
+  w1_buf_free(&b);
+  w1_yaml_fail(y, line_no, "unterminated single-quoted string.");
+  return NULL;
+}
+
+static inline void w1_yaml_flow_ws(W1Yaml *y, size_t *pos, int *line_no) {
+  while (*pos < y->len) {
+    char c = y->s[*pos];
+    if (c == ' ' || c == '\t' || c == '\r') {
+      (*pos)++;
+    } else if (c == '\n') {
+      (*pos)++;
+      (*line_no)++;
+    } else if (c == '#') {
+      while (*pos < y->len && y->s[*pos] != '\n')
+        (*pos)++;
+    } else {
+      break;
+    }
+  }
+}
+
+static inline EnlngVal w1_yaml_parse_flow(W1Yaml *y, size_t *pos, int *line_no, int depth) {
+  if (depth > ENLNG_FMT_MAX_DEPTH)
+    w1_yaml_fail(y, *line_no, "flow nesting depth exceeds 64.");
+  w1_yaml_flow_ws(y, pos, line_no);
+  if (*pos >= y->len)
+    w1_yaml_fail(y, *line_no, "unexpected end of input in flow collection.");
+  char c = y->s[*pos];
+  if (c == '[') {
+    (*pos)++;
+    EnlngList *l = enlng_list_create();
+    w1_yaml_flow_ws(y, pos, line_no);
+    if (*pos < y->len && y->s[*pos] == ']') {
+      (*pos)++;
+      return enlng_make_list(l);
+    }
+    for (;;) {
+      enlng_list_push(l, w1_yaml_parse_flow(y, pos, line_no, depth + 1));
+      w1_yaml_flow_ws(y, pos, line_no);
+      if (*pos < y->len && y->s[*pos] == ',') {
+        (*pos)++;
+        w1_yaml_flow_ws(y, pos, line_no);
+        if (*pos < y->len && y->s[*pos] == ']') {
+          (*pos)++;
+          return enlng_make_list(l);
+        }
+        continue;
+      }
+      if (*pos < y->len && y->s[*pos] == ']') {
+        (*pos)++;
+        return enlng_make_list(l);
+      }
+      w1_yaml_fail(y, *line_no, "expected ',' or ']' in flow sequence.");
+    }
+  }
+  if (c == '{') {
+    (*pos)++;
+    EnlngVal m = enlng_make_map(enlng_map_create());
+    w1_yaml_flow_ws(y, pos, line_no);
+    if (*pos < y->len && y->s[*pos] == '}') {
+      (*pos)++;
+      return m;
+    }
+    for (;;) {
+      w1_yaml_flow_ws(y, pos, line_no);
+      char *key = NULL;
+      size_t klen = 0;
+      if (*pos < y->len && y->s[*pos] == '"') {
+        key = w1_yaml_parse_dquoted(y, pos, *line_no, &klen);
+      } else if (*pos < y->len && y->s[*pos] == '\'') {
+        key = w1_yaml_parse_squoted(y, pos, *line_no, &klen);
+      } else {
+        size_t ks = *pos;
+        while (*pos < y->len) {
+          char kc = y->s[*pos];
+          if (kc == ':' && (*pos + 1u >= y->len || y->s[*pos + 1u] == ' ' || y->s[*pos + 1u] == '\t' ||
+                            y->s[*pos + 1u] == ',' || y->s[*pos + 1u] == '}' || y->s[*pos + 1u] == '\n' ||
+                            y->s[*pos + 1u] == '\r'))
+            break;
+          if (kc == ',' || kc == '}' || kc == '\n' || kc == '\r')
+            break;
+          (*pos)++;
+        }
+        size_t kl = *pos - ks;
+        while (kl > 0 && (y->s[ks + kl - 1u] == ' ' || y->s[ks + kl - 1u] == '\t'))
+          kl--;
+        if (kl == 0)
+          w1_yaml_fail(y, *line_no, "expected key in flow mapping.");
+        key = (char *)malloc(kl + 1u);
+        if (!key) w1_yaml_fail(y, *line_no, "out of memory.");
+        memcpy(key, y->s + ks, kl);
+        key[kl] = '\0';
+        klen = kl;
+      }
+      w1_yaml_flow_ws(y, pos, line_no);
+      if (*pos >= y->len || y->s[*pos] != ':') {
+        free(key);
+        w1_yaml_fail(y, *line_no, "expected ':' after key in flow mapping.");
+      }
+      (*pos)++;
+      EnlngVal val = w1_yaml_parse_flow(y, pos, line_no, depth + 1);
+      enlng_map_set_len(m, key, klen, val);
+      free(key);
+      w1_yaml_flow_ws(y, pos, line_no);
+      if (*pos < y->len && y->s[*pos] == ',') {
+        (*pos)++;
+        w1_yaml_flow_ws(y, pos, line_no);
+        if (*pos < y->len && y->s[*pos] == '}') {
+          (*pos)++;
+          return m;
+        }
+        continue;
+      }
+      if (*pos < y->len && y->s[*pos] == '}') {
+        (*pos)++;
+        return m;
+      }
+      w1_yaml_fail(y, *line_no, "expected ',' or '}' in flow mapping.");
+    }
+  }
+  if (c == '"') {
+    size_t slen = 0;
+    char *str = w1_yaml_parse_dquoted(y, pos, *line_no, &slen);
+    EnlngVal v = enlng_make_string_len(str, slen);
+    free(str);
+    return v;
+  }
+  if (c == '\'') {
+    size_t slen = 0;
+    char *str = w1_yaml_parse_squoted(y, pos, *line_no, &slen);
+    EnlngVal v = enlng_make_string_len(str, slen);
+    free(str);
+    return v;
+  }
+  size_t start = *pos;
+  while (*pos < y->len) {
+    char ch = y->s[*pos];
+    if (ch == ',' || ch == ']' || ch == '}' || ch == '\n' || ch == '\r')
+      break;
+    if (ch == '#' && *pos > start && (y->s[*pos - 1u] == ' ' || y->s[*pos - 1u] == '\t'))
+      break;
+    (*pos)++;
+  }
+  size_t plen = *pos - start;
+  while (plen > 0 && (y->s[start + plen - 1u] == ' ' || y->s[start + plen - 1u] == '\t'))
+    plen--;
+  return w1_yaml_eval_plain_scalar(y->s + start, plen);
+}
+
+static inline void w1_yaml_sync_cur(W1Yaml *y, size_t pos) {
+  while (y->cur < y->nlines && pos >= y->lines[y->cur].off + y->lines[y->cur].len) {
+    if (pos == y->lines[y->cur].off + y->lines[y->cur].len && y->cur + 1 < y->nlines) {
+      y->cur++;
+      break;
+    }
+    y->cur++;
+  }
+}
+
+static inline EnlngVal w1_yaml_parse_block_scalar(W1Yaml *y, int parent_indent, char mode,
+                                                  const char *hdr, size_t hdr_len, int line_no) {
+  bool folded = (mode == '>');
+  int chomp = 0; /* 0: clip, -1: strip, +1: keep */
+  int explicit_indent = 0;
+  for (size_t i = 1u; i < hdr_len; i++) {
+    char c = hdr[i];
+    if (c == '-') chomp = -1;
+    else if (c == '+') chomp = 1;
+    else if (c >= '1' && c <= '9') explicit_indent = c - '0';
+    else if (c == ' ' || c == '\t' || c == '#') break;
+    else w1_yaml_fail(y, line_no, "invalid block scalar header indicator.");
+  }
+
+  y->cur++;
+  int content_indent = explicit_indent > 0 ? parent_indent + explicit_indent : -1;
+  int start_idx = y->cur;
+  if (content_indent < 0) {
+    for (int i = start_idx; i < y->nlines; i++) {
+      if (!y->lines[i].blank) {
+        if (y->lines[i].indent > parent_indent)
+          content_indent = y->lines[i].indent;
+        break;
+      }
+    }
+  }
+  if (content_indent <= parent_indent) {
+    /* Empty block scalar */
+    while (y->cur < y->nlines && y->lines[y->cur].blank)
+      y->cur++;
+    return enlng_make_string("");
+  }
+
+  W1Buf out = {NULL, 0, 0};
+  int trailing_blanks = 0;
+  bool have_nonblank = false;
+  bool prev_was_plain = false;
+
+  while (y->cur < y->nlines) {
+    W1YLine *yl = &y->lines[y->cur];
+    if (yl->blank) {
+      /* Check if this blank line contains spaces beyond content_indent */
+      if ((int)yl->len > content_indent && y->s[yl->off + (size_t)content_indent] != '#') {
+        /* falls through as content */
+      } else {
+        trailing_blanks++;
+        y->cur++;
+        continue;
+      }
+    }
+    if (yl->indent < content_indent)
+      break;
+
+    if (have_nonblank) {
+      if (folded) {
+        bool cur_indented = (yl->indent > content_indent);
+        if (trailing_blanks > 0) {
+          for (int b = 0; b < trailing_blanks; b++) {
+            if (!w1_buf_push(&out, '\n', (size_t)ENLNG_BYTES_MAX_CAP)) {
+              w1_buf_free(&out);
+              w1_yaml_fail(y, yl->line_no, "out of memory.");
+            }
+          }
+          if (cur_indented && !w1_buf_push(&out, '\n', (size_t)ENLNG_BYTES_MAX_CAP)) {
+            w1_buf_free(&out);
+            w1_yaml_fail(y, yl->line_no, "out of memory.");
+          }
+        } else if (prev_was_plain && !cur_indented) {
+          if (!w1_buf_push(&out, ' ', (size_t)ENLNG_BYTES_MAX_CAP)) {
+            w1_buf_free(&out);
+            w1_yaml_fail(y, yl->line_no, "out of memory.");
+          }
+        } else {
+          if (!w1_buf_push(&out, '\n', (size_t)ENLNG_BYTES_MAX_CAP)) {
+            w1_buf_free(&out);
+            w1_yaml_fail(y, yl->line_no, "out of memory.");
+          }
+        }
+      } else {
+        for (int b = 0; b < trailing_blanks + 1; b++) {
+          if (!w1_buf_push(&out, '\n', (size_t)ENLNG_BYTES_MAX_CAP)) {
+            w1_buf_free(&out);
+            w1_yaml_fail(y, yl->line_no, "out of memory.");
+          }
+        }
+      }
+    } else {
+      for (int b = 0; b < trailing_blanks; b++) {
+        if (!w1_buf_push(&out, '\n', (size_t)ENLNG_BYTES_MAX_CAP)) {
+          w1_buf_free(&out);
+          w1_yaml_fail(y, yl->line_no, "out of memory.");
+        }
+      }
+    }
+
+    trailing_blanks = 0;
+    have_nonblank = true;
+    prev_was_plain = (yl->indent == content_indent);
+    size_t slice_off = yl->off + (size_t)content_indent;
+    size_t slice_len = yl->len - (size_t)content_indent;
+    if (!w1_buf_append(&out, y->s + slice_off, slice_len, (size_t)ENLNG_BYTES_MAX_CAP)) {
+      w1_buf_free(&out);
+      w1_yaml_fail(y, yl->line_no, "out of memory.");
+    }
+    y->cur++;
+  }
+
+  if (have_nonblank) {
+    if (chomp == 0) {
+      if (!w1_buf_push(&out, '\n', (size_t)ENLNG_BYTES_MAX_CAP)) {
+        w1_buf_free(&out);
+        w1_yaml_fail(y, line_no, "out of memory.");
+      }
+    } else if (chomp > 0) {
+      for (int b = 0; b < trailing_blanks + 1; b++) {
+        if (!w1_buf_push(&out, '\n', (size_t)ENLNG_BYTES_MAX_CAP)) {
+          w1_buf_free(&out);
+          w1_yaml_fail(y, line_no, "out of memory.");
+        }
+      }
+    }
+  }
+  EnlngVal v = enlng_make_string_len((const char *)(out.data ? out.data : (const uint8_t *)""), out.len);
+  w1_buf_free(&out);
+  return v;
+}
+
+static inline bool w1_yaml_find_colon(const char *p, size_t len, size_t *colon_pos, size_t *k_end) {
+  if (len == 0)
+    return false;
+  if (p[0] == '"' || p[0] == '\'') {
+    char q = p[0];
+    size_t i = 1u;
+    while (i < len) {
+      if (q == '"' && p[i] == '\\' && i + 1u < len) {
+        i += 2u;
+        continue;
+      }
+      if (q == '\'' && p[i] == '\'' && i + 1u < len && p[i + 1u] == '\'') {
+        i += 2u;
+        continue;
+      }
+      if (p[i] == q) {
+        i++;
+        break;
+      }
+      i++;
+    }
+    while (i < len && (p[i] == ' ' || p[i] == '\t')) i++;
+    if (i < len && p[i] == ':' && (i + 1u == len || p[i + 1u] == ' ' || p[i + 1u] == '\t')) {
+      *colon_pos = i;
+      *k_end = i;
+      return true;
+    }
+    return false;
+  }
+  for (size_t i = 0; i < len; i++) {
+    if (p[i] == '#' && (i == 0 || p[i - 1u] == ' ' || p[i - 1u] == '\t'))
+      return false;
+    if (p[i] == ':' && (i + 1u == len || p[i + 1u] == ' ' || p[i + 1u] == '\t')) {
+      *colon_pos = i;
+      *k_end = i;
+      return true;
+    }
+  }
+  return false;
+}
+
+static inline bool w1_yaml_is_seq_line(const W1Yaml *y, const W1YLine *yl) {
+  if (yl->blank) return false;
+  size_t k = yl->off + (size_t)yl->indent;
+  if (k >= yl->off + yl->len || y->s[k] != '-')
+    return false;
+  return (k + 1u == yl->off + yl->len || y->s[k + 1u] == ' ' || y->s[k + 1u] == '\t');
+}
+
+static inline EnlngVal w1_yaml_parse_node(W1Yaml *y, int depth);
+
+static inline EnlngVal w1_yaml_parse_inline_val(W1Yaml *y, size_t abs_off, size_t len,
+                                                int parent_indent, int line_no, int depth) {
+  size_t trim_len = 0;
+  const char *val_p = w1_yaml_strip_comment(y->s + abs_off, len, &trim_len);
+  if (trim_len == 0) {
+    y->cur++;
+    w1_yaml_skip_blank(y);
+    if (y->cur < y->nlines) {
+      W1YLine *nxt = &y->lines[y->cur];
+      if (nxt->indent > parent_indent || (nxt->indent == parent_indent && w1_yaml_is_seq_line(y, nxt)))
+        return w1_yaml_parse_node(y, depth + 1);
+    }
+    return enlng_make_null();
+  }
+  if ((val_p[0] == '|' || val_p[0] == '>') && (trim_len == 1u || val_p[1] == '-' || val_p[1] == '+' ||
+      (val_p[1] >= '1' && val_p[1] <= '9') || val_p[1] == ' ' || val_p[1] == '\t')) {
+    return w1_yaml_parse_block_scalar(y, parent_indent, val_p[0], val_p, trim_len, line_no);
+  }
+  if (val_p[0] == '[' || val_p[0] == '{') {
+    size_t fpos = (size_t)(val_p - y->s);
+    int fline = line_no;
+    EnlngVal fv = w1_yaml_parse_flow(y, &fpos, &fline, depth + 1);
+    while (fpos < y->len && (y->s[fpos] == ' ' || y->s[fpos] == '\t')) fpos++;
+    if (fpos < y->len && y->s[fpos] == '#') {
+      while (fpos < y->len && y->s[fpos] != '\n') fpos++;
+    }
+    if (fpos < y->len && y->s[fpos] != '\n' && y->s[fpos] != '\r')
+      w1_yaml_fail(y, fline, "unexpected trailing token after flow collection.");
+    w1_yaml_sync_cur(y, fpos);
+    if (y->cur < y->nlines && fpos >= y->lines[y->cur].off)
+      y->cur++;
+    return fv;
+  }
+  if (val_p[0] == '"' || val_p[0] == '\'') {
+    size_t qpos = (size_t)(val_p - y->s);
+    size_t slen = 0;
+    char *str = (val_p[0] == '"') ? w1_yaml_parse_dquoted(y, &qpos, line_no, &slen)
+                                  : w1_yaml_parse_squoted(y, &qpos, line_no, &slen);
+    while (qpos < y->len && (y->s[qpos] == ' ' || y->s[qpos] == '\t')) qpos++;
+    if (qpos < y->len && y->s[qpos] == '#') {
+      while (qpos < y->len && y->s[qpos] != '\n') qpos++;
+    }
+    if (qpos < y->len && y->s[qpos] != '\n' && y->s[qpos] != '\r') {
+      free(str);
+      w1_yaml_fail(y, line_no, "unexpected trailing token after quoted string.");
+    }
+    EnlngVal sv = enlng_make_string_len(str, slen);
+    free(str);
+    w1_yaml_sync_cur(y, qpos);
+    if (y->cur < y->nlines && qpos >= y->lines[y->cur].off)
+      y->cur++;
+    return sv;
+  }
+  y->cur++;
+  return w1_yaml_eval_plain_scalar(val_p, trim_len);
+}
+
+static inline char *w1_yaml_extract_key(W1Yaml *y, size_t abs_off, size_t k_end, int line_no, size_t *out_len) {
+  const char *p = y->s + abs_off;
+  if (p[0] == '"' || p[0] == '\'') {
+    size_t qpos = abs_off;
+    return (p[0] == '"') ? w1_yaml_parse_dquoted(y, &qpos, line_no, out_len)
+                         : w1_yaml_parse_squoted(y, &qpos, line_no, out_len);
+  }
+  while (k_end > 0 && (p[k_end - 1u] == ' ' || p[k_end - 1u] == '\t'))
+    k_end--;
+  if (k_end == 0)
+    w1_yaml_fail(y, line_no, "empty mapping key.");
+  char *key = (char *)malloc(k_end + 1u);
+  if (!key) w1_yaml_fail(y, line_no, "out of memory.");
+  memcpy(key, p, k_end);
+  key[k_end] = '\0';
+  *out_len = k_end;
+  return key;
+}
+
+static inline EnlngVal w1_yaml_parse_map_at(W1Yaml *y, int map_indent, int depth) {
+  if (depth > ENLNG_FMT_MAX_DEPTH)
+    w1_yaml_fail(y, y->lines[y->cur].line_no, "YAML mapping nesting depth exceeds 64.");
+  EnlngVal m = enlng_make_map(enlng_map_create());
+  for (;;) {
+    w1_yaml_skip_blank(y);
+    if (y->cur >= y->nlines)
+      break;
+    W1YLine *yl = &y->lines[y->cur];
+    if (yl->indent < map_indent)
+      break;
+    if (yl->indent > map_indent)
+      w1_yaml_fail(y, yl->line_no, "unexpected indentation in mapping.");
+    if (w1_yaml_is_seq_line(y, yl))
+      break;
+    size_t content_off = yl->off + (size_t)yl->indent;
+    size_t content_len = yl->len - (size_t)yl->indent;
+    size_t colon = 0, k_end = 0;
+    if (!w1_yaml_find_colon(y->s + content_off, content_len, &colon, &k_end))
+      w1_yaml_fail(y, yl->line_no, "expected 'key: value' in mapping.");
+    size_t klen = 0;
+    char *key = w1_yaml_extract_key(y, content_off, k_end, yl->line_no, &klen);
+    EnlngVal val = w1_yaml_parse_inline_val(y, content_off + colon + 1u,
+                                            content_len - (colon + 1u),
+                                            map_indent, yl->line_no, depth);
+    enlng_map_set_len(m, key, klen, val);
+    free(key);
+  }
+  return m;
+}
+
+static inline EnlngVal w1_yaml_parse_seq_at(W1Yaml *y, int seq_indent, int depth) {
+  if (depth > ENLNG_FMT_MAX_DEPTH)
+    w1_yaml_fail(y, y->lines[y->cur].line_no, "YAML sequence nesting depth exceeds 64.");
+  EnlngList *l = enlng_list_create();
+  for (;;) {
+    w1_yaml_skip_blank(y);
+    if (y->cur >= y->nlines)
+      break;
+    W1YLine *yl = &y->lines[y->cur];
+    if (yl->indent < seq_indent)
+      break;
+    if (yl->indent > seq_indent)
+      w1_yaml_fail(y, yl->line_no, "unexpected indentation in sequence.");
+    if (!w1_yaml_is_seq_line(y, yl))
+      break;
+
+    size_t after_dash_off = yl->off + (size_t)yl->indent + 1u;
+    size_t after_dash_len = yl->len - (size_t)yl->indent - 1u;
+    size_t skip = 0;
+    while (skip < after_dash_len && (y->s[after_dash_off + skip] == ' ' || y->s[after_dash_off + skip] == '\t'))
+      skip++;
+    size_t item_off = after_dash_off + skip;
+    size_t item_len = after_dash_len - skip;
+    int item_col = yl->indent + 1 + (int)skip;
+
+    size_t trim_len = 0;
+    const char *stripped = w1_yaml_strip_comment(y->s + item_off, item_len, &trim_len);
+    if (trim_len == 0) {
+      y->cur++;
+      w1_yaml_skip_blank(y);
+      if (y->cur < y->nlines && y->lines[y->cur].indent > seq_indent) {
+        enlng_list_push(l, w1_yaml_parse_node(y, depth + 1));
+      } else {
+        enlng_list_push(l, enlng_make_null());
+      }
+      continue;
+    }
+
+    size_t colon = 0, k_end = 0;
+    if (w1_yaml_find_colon(y->s + item_off, item_len, &colon, &k_end)) {
+      if (depth + 1 > ENLNG_FMT_MAX_DEPTH)
+        w1_yaml_fail(y, yl->line_no, "YAML map-in-sequence nesting depth exceeds 64.");
+      EnlngVal m = enlng_make_map(enlng_map_create());
+      size_t klen = 0;
+      char *key = w1_yaml_extract_key(y, item_off, k_end, yl->line_no, &klen);
+      EnlngVal val = w1_yaml_parse_inline_val(y, item_off + colon + 1u,
+                                              item_len - (colon + 1u),
+                                              item_col, yl->line_no, depth + 1);
+      enlng_map_set_len(m, key, klen, val);
+      free(key);
+
+      /* Merge subsequent sibling keys at item_col into the same map */
+      for (;;) {
+        w1_yaml_skip_blank(y);
+        if (y->cur >= y->nlines)
+          break;
+        W1YLine *ny = &y->lines[y->cur];
+        if (ny->indent != item_col || w1_yaml_is_seq_line(y, ny))
+          break;
+        size_t noff = ny->off + (size_t)ny->indent;
+        size_t nlen = ny->len - (size_t)ny->indent;
+        size_t nc = 0, nk = 0;
+        if (!w1_yaml_find_colon(y->s + noff, nlen, &nc, &nk))
+          w1_yaml_fail(y, ny->line_no, "expected 'key: value' inside sequence map item.");
+        size_t nklen = 0;
+        char *nkey = w1_yaml_extract_key(y, noff, nk, ny->line_no, &nklen);
+        EnlngVal nval = w1_yaml_parse_inline_val(y, noff + nc + 1u, nlen - (nc + 1u),
+                                                 item_col, ny->line_no, depth + 1);
+        enlng_map_set_len(m, nkey, nklen, nval);
+        free(nkey);
+      }
+      enlng_list_push(l, m);
+    } else if (stripped[0] == '-' && (trim_len == 1u || stripped[1] == ' ' || stripped[1] == '\t')) {
+      w1_yaml_fail(y, yl->line_no, "compact nested '- -' sequences are not supported; indent on next line.");
+    } else {
+      EnlngVal iv = w1_yaml_parse_inline_val(y, item_off, item_len, seq_indent, yl->line_no, depth);
+      enlng_list_push(l, iv);
+    }
+  }
+  return enlng_make_list(l);
+}
+
+static inline EnlngVal w1_yaml_parse_node(W1Yaml *y, int depth) {
+  w1_yaml_skip_blank(y);
+  if (y->cur >= y->nlines)
+    return enlng_make_null();
+  W1YLine *yl = &y->lines[y->cur];
+  if (w1_yaml_is_seq_line(y, yl))
+    return w1_yaml_parse_seq_at(y, yl->indent, depth);
+  size_t off = yl->off + (size_t)yl->indent;
+  size_t len = yl->len - (size_t)yl->indent;
+  size_t colon = 0, k_end = 0;
+  if (w1_yaml_find_colon(y->s + off, len, &colon, &k_end))
+    return w1_yaml_parse_map_at(y, yl->indent, depth);
+  return w1_yaml_parse_inline_val(y, off, len, yl->indent, yl->line_no, depth);
+}
+
+static inline EnlngVal enlng_builtin_parse_yaml(EnlngVal text_val) {
+  const char *s = enlng_need_text("parse_yaml", text_val);
+  size_t len = enlng_str_len(s);
+  W1Yaml y;
+  memset(&y, 0, sizeof(y));
+  y.s = s;
+  y.len = len;
+  w1_yaml_build_lines(&y);
+  w1_yaml_skip_blank(&y);
+  if (y.cur >= y.nlines) {
+    w1_yaml_free(&y);
+    return enlng_make_null();
+  }
+  EnlngVal res = w1_yaml_parse_node(&y, 0);
+  w1_yaml_skip_blank(&y);
+  if (y.cur < y.nlines) {
+    int bad_ln = y.lines[y.cur].line_no;
+    w1_yaml_fail(&y, bad_ln, "unexpected trailing content after YAML document.");
+  }
+  w1_yaml_free(&y);
+  return res;
+}
+
+#endif /* ENLNG_WAVE1_COMPRESS_FORMATS_INC */
 
 /* --- Input: read_line() is null at the end of the input --- */
 static inline EnlngVal enlng_builtin_read_line(void) {
@@ -6245,30 +11244,107 @@ static inline EnlngVal enlng_builtin_pairs_of(EnlngVal v) {
   return enlng_make_list(out);
 }
 
+/* --- Builtin Table Fragment for ENLNG_MORE_BUILTINS3 ------------------- */
+#define ENLNG_FFI_V2_BUILTINS(X)                                              \
+  X(bytes_ptr, 1) X(mem_alloc, 1) X(mem_free, 1) X(mem_read_bytes, 2)         \
+  X(mem_write_bytes, 2)                                                       \
+  X(ptr_read_i8, 2) X(ptr_read_u8, 2) X(ptr_read_i16, 2) X(ptr_read_i32, 2)   \
+  X(ptr_read_i64, 2) X(ptr_read_f32, 2) X(ptr_read_f64, 2) X(ptr_read_ptr, 2) \
+  X(ptr_write_i8, 3) X(ptr_write_u8, 3) X(ptr_write_i16, 3)                   \
+  X(ptr_write_i32, 3) X(ptr_write_i64, 3) X(ptr_write_f32, 3)                 \
+  X(ptr_write_f64, 3) X(ptr_write_ptr, 3)                                     \
+  X(struct_pack, 2) X(struct_unpack, 2)                                       \
+  X(ffi_callback, 2) X(ffi_callback_free, 1)
+
+/* --- Callback Exception Bridge & Re-entrant GIL Guard ------------------ */
+static ENLNG_TLS int enlng_cb_failed = 0;
+static ENLNG_TLS char enlng_cb_err[512];
+static ENLNG_TLS int enlng_ffi_gil_held = 0;
+
+/* --- U64 & Bytes Helpers ----------------------------------------------- */
+static inline bool enlng_val_to_u64(EnlngVal v, uint64_t *out) {
+  if (v.type == ENLNG_VAL_INT) {
+    if (v.as.i < 0)
+      return false;
+    *out = (uint64_t)v.as.i;
+    return true;
+  }
+  if (v.type == ENLNG_VAL_BIG && v.as.s) {
+    const char *p = v.as.s;
+    if (*p == '-')
+      return false;
+    if (*p == '+')
+      p++;
+    if (!*p)
+      return false;
+    uint64_t acc = 0;
+    for (; *p; p++) {
+      if (*p < '0' || *p > '9')
+        return false;
+      uint64_t d = (uint64_t)(*p - '0');
+      if (acc > (UINT64_MAX - d) / 10u)
+        return false;
+      acc = acc * 10u + d;
+    }
+    *out = acc;
+    return true;
+  }
+  return false;
+}
+
+static inline EnlngVal enlng_make_u64(uint64_t u) {
+  if (u <= (uint64_t)INT64_MAX)
+    return enlng_make_int((int64_t)u);
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%llu", (unsigned long long)u);
+  EnlngVal r = enlng_make_string(buf);
+  r.type = ENLNG_VAL_BIG;
+  return r;
+}
+
+static inline EnlngBytes *enlng_ffi_need_bytes(const char *fn, EnlngVal v) {
+  if (v.type == ENLNG_VAL_BYTES && v.as.bytes)
+    return v.as.bytes;
+  char msg[200];
+  snprintf(msg, sizeof(msg), "'%s' needs bytes, but got %s.", fn, enlng_kind(v));
+  enlng_throw(msg);
+  return NULL;
+}
+
 /* x is a number / x is a whole number / x is a text / ... */
 static inline EnlngVal enlng_builtin_is_kind(EnlngVal v, EnlngVal kind) {
   const char *k = kind.type == ENLNG_VAL_STRING && kind.as.s ? kind.as.s : "";
   bool r = false;
-  if (strcmp(k, "number") == 0)
+  if (strcmp(k, "number") == 0) {
     r = enlng_is_num(v);
-  else if (strcmp(k, "whole number") == 0)
+  } else if (strcmp(k, "whole number") == 0) {
     r = enlng_is_whole(v);
-  else if (strcmp(k, "small number") == 0)
-    r = v.type == ENLNG_VAL_INT && v.as.i >= -2147483648LL && v.as.i <= 2147483647LL;
-  else if (strcmp(k, "pointer") == 0)
-    r = v.type == ENLNG_VAL_NULL || v.type == ENLNG_VAL_INT;
-  else if (strcmp(k, "decimal") == 0)
+  } else if (strcmp(k, "small number") == 0) {
+    r = v.type == ENLNG_VAL_INT && v.as.i >= -2147483648LL &&
+        v.as.i <= 2147483647LL;
+  } else if (strcmp(k, "unsigned whole number") == 0) {
+    uint64_t u = 0;
+    r = enlng_val_to_u64(v, &u);
+  } else if (strcmp(k, "small float") == 0) {
+    r = v.type == ENLNG_VAL_FLOAT || v.type == ENLNG_VAL_INT;
+  } else if (strcmp(k, "boolean") == 0) {
+    r = v.type == ENLNG_VAL_BOOL;
+  } else if (strcmp(k, "pointer") == 0) {
+    r = v.type == ENLNG_VAL_NULL || v.type == ENLNG_VAL_INT ||
+        v.type == ENLNG_VAL_BYTES;
+  } else if (strcmp(k, "decimal") == 0) {
     r = v.type == ENLNG_VAL_FLOAT;
-  else if (strcmp(k, "text") == 0)
+  } else if (strcmp(k, "text") == 0) {
     r = v.type == ENLNG_VAL_STRING;
-  else if (strcmp(k, "list") == 0)
+  } else if (strcmp(k, "list") == 0) {
     r = v.type == ENLNG_VAL_LIST;
-  else if (strcmp(k, "map") == 0)
+  } else if (strcmp(k, "map") == 0) {
     r = v.type == ENLNG_VAL_MAP;
-  else if (strcmp(k, "function") == 0)
+  } else if (strcmp(k, "function") == 0) {
     r = v.type == ENLNG_VAL_FUNC;
-  else if (strcmp(k, "bytes") == 0)
+  } else if (strcmp(k, "bytes") == 0) {
     r = v.type == ENLNG_VAL_BYTES;
+  }
   return enlng_make_bool(r);
 }
 
@@ -6375,6 +11451,57 @@ static inline void *enlng_ffi_posix_open(const char *path) {
     enlng_ffi_cache_add_lib(path, h);
   return h;
 }
+
+#ifdef __linux__
+static inline void *enlng_ffi_linux_std_sym(const char *sym) {
+  typedef void (*EnlngFfiVoidFn)(void);
+  struct EnlngStdSym {
+    const char *name;
+    EnlngFfiVoidFn fn;
+  };
+  static const struct EnlngStdSym tbl[] = {
+      {"qsort", (EnlngFfiVoidFn)qsort},
+      {"abs", (EnlngFfiVoidFn)(abs)},
+      {"llabs", (EnlngFfiVoidFn)(llabs)},
+      {"strcmp", (EnlngFfiVoidFn)(strcmp)},
+      {"strncmp", (EnlngFfiVoidFn)(strncmp)},
+      {"memcmp", (EnlngFfiVoidFn)(memcmp)},
+      {"strlen", (EnlngFfiVoidFn)(strlen)},
+      {"strtoll", (EnlngFfiVoidFn)(strtoll)},
+      {"strtoull", (EnlngFfiVoidFn)(strtoull)},
+      {"isdigit", (EnlngFfiVoidFn)(isdigit)},
+      {"isspace", (EnlngFfiVoidFn)(isspace)},
+      {"isalpha", (EnlngFfiVoidFn)(isalpha)},
+      {"raise", (EnlngFfiVoidFn)(raise)},
+      {"sin", (EnlngFfiVoidFn)(sin)},
+      {"cos", (EnlngFfiVoidFn)(cos)},
+      {"tan", (EnlngFfiVoidFn)(tan)},
+      {"sqrt", (EnlngFfiVoidFn)(sqrt)},
+      {"pow", (EnlngFfiVoidFn)(pow)},
+      {"fabs", (EnlngFfiVoidFn)(fabs)},
+      {"floor", (EnlngFfiVoidFn)(floor)},
+      {"ceil", (EnlngFfiVoidFn)(ceil)},
+      {"atan2", (EnlngFfiVoidFn)(atan2)},
+      {"sinf", (EnlngFfiVoidFn)(sinf)},
+      {"cosf", (EnlngFfiVoidFn)(cosf)},
+      {"sqrtf", (EnlngFfiVoidFn)(sqrtf)},
+      {"fabsf", (EnlngFfiVoidFn)(fabsf)},
+      {"powf", (EnlngFfiVoidFn)(powf)},
+  };
+  for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
+    if (strcmp(tbl[i].name, sym) == 0) {
+      union {
+        EnlngFfiVoidFn fp;
+        void *p;
+      } u;
+      u.p = NULL;
+      u.fp = tbl[i].fn;
+      return u.p;
+    }
+  }
+  return NULL;
+}
+#endif
 #endif
 #endif /* !__EMSCRIPTEN__ && !ENLNG_NO_DLOPEN */
 
@@ -6412,13 +11539,15 @@ static inline void *enlng_ffi_sym(const char *lib, const char *sym) {
     }
     if (!h_ucrt && !h_msvc) {
       snprintf(msg, sizeof(msg),
-               "Could not open C library '%.160s' (ucrtbase.dll / msvcrt.dll).", lib);
+               "Could not open C library '%.160s' (ucrtbase.dll / msvcrt.dll).",
+               lib);
       enlng_throw(msg);
       return NULL;
     }
     if (!fn) {
       snprintf(msg, sizeof(msg),
-               "Could not find C function '%.120s' in library '%.120s'.", sym, lib);
+               "Could not find C function '%.120s' in library '%.120s'.", sym,
+               lib);
       enlng_throw(msg);
       return NULL;
     }
@@ -6442,14 +11571,17 @@ static inline void *enlng_ffi_sym(const char *lib, const char *sym) {
     fn = enlng_ffi_win_proc(h, sym);
     if (!fn) {
       snprintf(msg, sizeof(msg),
-               "Could not find C function '%.120s' in library '%.120s'.", sym, lib);
+               "Could not find C function '%.120s' in library '%.120s'.", sym,
+               lib);
       enlng_throw(msg);
       return NULL;
     }
   }
 #else
   void *h = NULL;
-  if (strcmp(lib, "libm") == 0 || strcmp(lib, "m") == 0) {
+  bool is_std_libm = strcmp(lib, "libm") == 0 || strcmp(lib, "m") == 0;
+  bool is_std_libc = strcmp(lib, "libc") == 0 || strcmp(lib, "c") == 0;
+  if (is_std_libm) {
 #ifdef __APPLE__
     h = enlng_ffi_posix_open("libSystem.B.dylib");
 #else
@@ -6457,7 +11589,7 @@ static inline void *enlng_ffi_sym(const char *lib, const char *sym) {
     if (!h)
       h = enlng_ffi_posix_open("libm.so");
 #endif
-  } else if (strcmp(lib, "libc") == 0 || strcmp(lib, "c") == 0) {
+  } else if (is_std_libc) {
 #ifdef __APPLE__
     h = enlng_ffi_posix_open("libSystem.B.dylib");
 #else
@@ -6467,17 +11599,41 @@ static inline void *enlng_ffi_sym(const char *lib, const char *sym) {
 #endif
   } else {
     h = enlng_ffi_posix_open(lib);
+    if (!h) {
+      size_t n = strlen(lib);
+#ifdef __APPLE__
+      const char *sfx = ".dylib";
+      size_t sfx_len = 7;
+#else
+      const char *sfx = ".so";
+      size_t sfx_len = 4;
+#endif
+      char *alt = (char *)malloc(n + sfx_len);
+      if (!alt)
+        enlng_out_of_memory(n + sfx_len);
+      memcpy(alt, lib, n);
+      memcpy(alt + n, sfx, sfx_len);
+      h = enlng_ffi_posix_open(alt);
+      free(alt);
+    }
   }
-  if (!h) {
+  if (h) {
+    (void)dlerror();
+    fn = dlsym(h, sym);
+  }
+#ifdef __linux__
+  if (!fn && (is_std_libm || is_std_libc))
+    fn = enlng_ffi_linux_std_sym(sym);
+#endif
+  if (!h && !fn) {
     snprintf(msg, sizeof(msg), "Could not open C library '%.200s'.", lib);
     enlng_throw(msg);
     return NULL;
   }
-  (void)dlerror();
-  fn = dlsym(h, sym);
   if (!fn) {
     snprintf(msg, sizeof(msg),
-             "Could not find C function '%.120s' in library '%.120s'.", sym, lib);
+             "Could not find C function '%.120s' in library '%.120s'.", sym,
+             lib);
     enlng_throw(msg);
     return NULL;
   }
@@ -6487,6 +11643,15 @@ static inline void *enlng_ffi_sym(const char *lib, const char *sym) {
 #endif
 }
 
+#define ENLNG_FFI_CHECK_CB_ERR()                                               \
+  do {                                                                         \
+    enlng_ffi_gil_held--;                                                      \
+    if (enlng_cb_failed) {                                                     \
+      enlng_cb_failed = 0;                                                     \
+      enlng_throw(enlng_cb_err);                                               \
+    }                                                                          \
+  } while (0)
+
 #define ENLNG_FFI_CALL_CASE(ret_t, fn_ptr, TYPES, VALS)                        \
   do {                                                                         \
     switch (ret_t) {                                                           \
@@ -6494,39 +11659,81 @@ static inline void *enlng_ffi_sym(const char *lib, const char *sym) {
       typedef void (*enlng_fn_t) TYPES;                                        \
       enlng_fn_t enlng_f_;                                                     \
       memcpy(&enlng_f_, &(fn_ptr), sizeof(enlng_f_));                          \
+      enlng_ffi_gil_held++;                                                    \
       enlng_f_ VALS;                                                           \
+      ENLNG_FFI_CHECK_CB_ERR();                                                \
       return enlng_make_null();                                                \
     }                                                                          \
     case ENLNG_FFI_I64: {                                                      \
       typedef int64_t (*enlng_fn_t) TYPES;                                     \
       enlng_fn_t enlng_f_;                                                     \
       memcpy(&enlng_f_, &(fn_ptr), sizeof(enlng_f_));                          \
-      return enlng_make_int(enlng_f_ VALS);                                    \
+      enlng_ffi_gil_held++;                                                    \
+      int64_t enlng_r_ = enlng_f_ VALS;                                        \
+      ENLNG_FFI_CHECK_CB_ERR();                                                \
+      return enlng_make_int(enlng_r_);                                         \
     }                                                                          \
     case ENLNG_FFI_I32: {                                                      \
       typedef int32_t (*enlng_fn_t) TYPES;                                     \
       enlng_fn_t enlng_f_;                                                     \
       memcpy(&enlng_f_, &(fn_ptr), sizeof(enlng_f_));                          \
-      return enlng_make_int((int64_t)(int32_t)enlng_f_ VALS);                  \
+      enlng_ffi_gil_held++;                                                    \
+      int32_t enlng_r_ = enlng_f_ VALS;                                        \
+      ENLNG_FFI_CHECK_CB_ERR();                                                \
+      return enlng_make_int((int64_t)enlng_r_);                                \
+    }                                                                          \
+    case ENLNG_FFI_U64: {                                                      \
+      typedef uint64_t (*enlng_fn_t) TYPES;                                    \
+      enlng_fn_t enlng_f_;                                                     \
+      memcpy(&enlng_f_, &(fn_ptr), sizeof(enlng_f_));                          \
+      enlng_ffi_gil_held++;                                                    \
+      uint64_t enlng_r_ = enlng_f_ VALS;                                       \
+      ENLNG_FFI_CHECK_CB_ERR();                                                \
+      return enlng_make_u64(enlng_r_);                                         \
     }                                                                          \
     case ENLNG_FFI_F64: {                                                      \
       typedef double (*enlng_fn_t) TYPES;                                      \
       enlng_fn_t enlng_f_;                                                     \
       memcpy(&enlng_f_, &(fn_ptr), sizeof(enlng_f_));                          \
-      return enlng_make_float(enlng_f_ VALS);                                  \
+      enlng_ffi_gil_held++;                                                    \
+      double enlng_r_ = enlng_f_ VALS;                                         \
+      ENLNG_FFI_CHECK_CB_ERR();                                                \
+      return enlng_make_float(enlng_r_);                                       \
+    }                                                                          \
+    case ENLNG_FFI_F32: {                                                      \
+      typedef float (*enlng_fn_t) TYPES;                                       \
+      enlng_fn_t enlng_f_;                                                     \
+      memcpy(&enlng_f_, &(fn_ptr), sizeof(enlng_f_));                          \
+      enlng_ffi_gil_held++;                                                    \
+      float enlng_r_ = enlng_f_ VALS;                                          \
+      ENLNG_FFI_CHECK_CB_ERR();                                                \
+      return enlng_make_float((double)enlng_r_);                               \
+    }                                                                          \
+    case ENLNG_FFI_BOOL: {                                                     \
+      typedef bool (*enlng_fn_t) TYPES;                                        \
+      enlng_fn_t enlng_f_;                                                     \
+      memcpy(&enlng_f_, &(fn_ptr), sizeof(enlng_f_));                          \
+      enlng_ffi_gil_held++;                                                    \
+      bool enlng_r_ = enlng_f_ VALS;                                           \
+      ENLNG_FFI_CHECK_CB_ERR();                                                \
+      return enlng_make_bool(enlng_r_);                                        \
     }                                                                          \
     case ENLNG_FFI_CSTR: {                                                     \
       typedef const char *(*enlng_fn_t) TYPES;                                 \
       enlng_fn_t enlng_f_;                                                     \
       memcpy(&enlng_f_, &(fn_ptr), sizeof(enlng_f_));                          \
+      enlng_ffi_gil_held++;                                                    \
       const char *enlng_r_ = enlng_f_ VALS;                                    \
+      ENLNG_FFI_CHECK_CB_ERR();                                                \
       return enlng_r_ ? enlng_make_string(enlng_r_) : enlng_make_null();       \
     }                                                                          \
     case ENLNG_FFI_PTR: {                                                      \
       typedef void *(*enlng_fn_t) TYPES;                                       \
       enlng_fn_t enlng_f_;                                                     \
       memcpy(&enlng_f_, &(fn_ptr), sizeof(enlng_f_));                          \
+      enlng_ffi_gil_held++;                                                    \
       void *enlng_r_ = enlng_f_ VALS;                                          \
+      ENLNG_FFI_CHECK_CB_ERR();                                                \
       return enlng_r_ ? enlng_make_int((int64_t)(intptr_t)enlng_r_)            \
                       : enlng_make_null();                                     \
     }                                                                          \
@@ -6537,43 +11744,87 @@ static inline void *enlng_ffi_sym(const char *lib, const char *sym) {
   } while (0)
 
 #if !defined(__i386__) && !defined(_M_IX86)
+/* 3-way argument type helpers: 0 = int64_t, 1 = double, 2 = float */
+#define ENLNG_FFI_K0 int64_t
+#define ENLNG_FFI_K1 double
+#define ENLNG_FFI_K2 float
+#define ENLNG_FFI_A0(i) ia[i]
+#define ENLNG_FFI_A1(i) da[i]
+#define ENLNG_FFI_A2(i) fa[i]
+
+#define ENLNG_FFI_3W_1(c0)                                                     \
+  case (c0):                                                                   \
+    ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_K##c0),                       \
+                        (ENLNG_FFI_A##c0(0)));                                 \
+    break;
+#define ENLNG_FFI_3W_2(c1, c0)                                                 \
+  case ((c1) * 3 + (c0)):                                                      \
+    ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_K##c0, ENLNG_FFI_K##c1),      \
+                        (ENLNG_FFI_A##c0(0), ENLNG_FFI_A##c1(1)));             \
+    break;
+#define ENLNG_FFI_3W_3(c2, c1, c0)                                             \
+  case ((c2) * 9 + (c1) * 3 + (c0)):                                           \
+    ENLNG_FFI_CALL_CASE(                                                       \
+        ret_type, fn, (ENLNG_FFI_K##c0, ENLNG_FFI_K##c1, ENLNG_FFI_K##c2),     \
+        (ENLNG_FFI_A##c0(0), ENLNG_FFI_A##c1(1), ENLNG_FFI_A##c2(2)));         \
+    break;
+#define ENLNG_FFI_3W_4(c3, c2, c1, c0)                                         \
+  case ((c3) * 27 + (c2) * 9 + (c1) * 3 + (c0)):                               \
+    ENLNG_FFI_CALL_CASE(                                                       \
+        ret_type, fn,                                                          \
+        (ENLNG_FFI_K##c0, ENLNG_FFI_K##c1, ENLNG_FFI_K##c2, ENLNG_FFI_K##c3),  \
+        (ENLNG_FFI_A##c0(0), ENLNG_FFI_A##c1(1), ENLNG_FFI_A##c2(2),           \
+         ENLNG_FFI_A##c3(3)));                                                 \
+    break;
+
+#define ENLNG_FFI_3X1(M) M(0) M(1) M(2)
+#define ENLNG_FFI_3X2_0(M, c1) M(c1, 0) M(c1, 1) M(c1, 2)
+#define ENLNG_FFI_3X2(M)                                                       \
+  ENLNG_FFI_3X2_0(M, 0) ENLNG_FFI_3X2_0(M, 1) ENLNG_FFI_3X2_0(M, 2)
+#define ENLNG_FFI_3X3_0(M, c2, c1) M(c2, c1, 0) M(c2, c1, 1) M(c2, c1, 2)
+#define ENLNG_FFI_3X3_1(M, c2)                                                 \
+  ENLNG_FFI_3X3_0(M, c2, 0) ENLNG_FFI_3X3_0(M, c2, 1) ENLNG_FFI_3X3_0(M, c2, 2)
+#define ENLNG_FFI_3X3(M)                                                       \
+  ENLNG_FFI_3X3_1(M, 0) ENLNG_FFI_3X3_1(M, 1) ENLNG_FFI_3X3_1(M, 2)
+#define ENLNG_FFI_3X4_0(M, c3, c2, c1)                                         \
+  M(c3, c2, c1, 0) M(c3, c2, c1, 1) M(c3, c2, c1, 2)
+#define ENLNG_FFI_3X4_1(M, c3, c2)                                             \
+  ENLNG_FFI_3X4_0(M, c3, c2, 0) ENLNG_FFI_3X4_0(M, c3, c2, 1)                  \
+      ENLNG_FFI_3X4_0(M, c3, c2, 2)
+#define ENLNG_FFI_3X4_2(M, c3)                                                 \
+  ENLNG_FFI_3X4_1(M, c3, 0) ENLNG_FFI_3X4_1(M, c3, 1)                          \
+      ENLNG_FFI_3X4_1(M, c3, 2)
+#define ENLNG_FFI_3X4(M)                                                       \
+  ENLNG_FFI_3X4_2(M, 0) ENLNG_FFI_3X4_2(M, 1) ENLNG_FFI_3X4_2(M, 2)
+
+#ifdef _WIN32
+/* Win64: args 0..3 exact 3-way {i64,f64,f32}, args 4..11 64-bit stack slots. */
+#define ENLNG_FFI_W64_12(c3, c2, c1, c0)                                       \
+  case ((c3) * 27 + (c2) * 9 + (c1) * 3 + (c0)):                               \
+    ENLNG_FFI_CALL_CASE(                                                       \
+        ret_type, fn,                                                          \
+        (ENLNG_FFI_K##c0, ENLNG_FFI_K##c1, ENLNG_FFI_K##c2, ENLNG_FFI_K##c3,   \
+         int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,        \
+         int64_t),                                                             \
+        (ENLNG_FFI_A##c0(0), ENLNG_FFI_A##c1(1), ENLNG_FFI_A##c2(2),           \
+         ENLNG_FFI_A##c3(3), ia[4], ia[5], ia[6], ia[7], ia[8], ia[9], ia[10], \
+         ia[11]));                                                             \
+    break;
+#else
+/* POSIX 2-way {int64_t, double} for argc 5..6 and FP bank packing */
 #define ENLNG_FFI_T0 int64_t
 #define ENLNG_FFI_T1 double
 #define ENLNG_FFI_V0(i) ia[i]
 #define ENLNG_FFI_V1(i) da[i]
 
-#define ENLNG_FFI_S1(b0)                                                       \
-  case (b0):                                                                   \
-    ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_T##b0),                       \
-                        (ENLNG_FFI_V##b0(0)));                                 \
-    break;
-#define ENLNG_FFI_S2(b1, b0)                                                   \
-  case (((b1) << 1) | (b0)):                                                   \
-    ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_T##b0, ENLNG_FFI_T##b1),      \
-                        (ENLNG_FFI_V##b0(0), ENLNG_FFI_V##b1(1)));             \
-    break;
-#define ENLNG_FFI_S3(b2, b1, b0)                                               \
-  case (((b2) << 2) | ((b1) << 1) | (b0)):                                     \
-    ENLNG_FFI_CALL_CASE(                                                       \
-        ret_type, fn, (ENLNG_FFI_T##b0, ENLNG_FFI_T##b1, ENLNG_FFI_T##b2),     \
-        (ENLNG_FFI_V##b0(0), ENLNG_FFI_V##b1(1), ENLNG_FFI_V##b2(2)));         \
-    break;
-#define ENLNG_FFI_S4(b3, b2, b1, b0)                                           \
-  case (((b3) << 3) | ((b2) << 2) | ((b1) << 1) | (b0)):                       \
-    ENLNG_FFI_CALL_CASE(ret_type, fn,                                          \
-                        (ENLNG_FFI_T##b0, ENLNG_FFI_T##b1, ENLNG_FFI_T##b2,    \
-                         ENLNG_FFI_T##b3),                                     \
-                        (ENLNG_FFI_V##b0(0), ENLNG_FFI_V##b1(1),               \
-                         ENLNG_FFI_V##b2(2), ENLNG_FFI_V##b3(3)));             \
-    break;
 #define ENLNG_FFI_S5(b4, b3, b2, b1, b0)                                       \
   case (((b4) << 4) | ((b3) << 3) | ((b2) << 2) | ((b1) << 1) | (b0)):         \
-    ENLNG_FFI_CALL_CASE(ret_type, fn,                                          \
-                        (ENLNG_FFI_T##b0, ENLNG_FFI_T##b1, ENLNG_FFI_T##b2,    \
-                         ENLNG_FFI_T##b3, ENLNG_FFI_T##b4),                    \
-                        (ENLNG_FFI_V##b0(0), ENLNG_FFI_V##b1(1),               \
-                         ENLNG_FFI_V##b2(2), ENLNG_FFI_V##b3(3),               \
-                         ENLNG_FFI_V##b4(4)));                                 \
+    ENLNG_FFI_CALL_CASE(                                                       \
+        ret_type, fn,                                                          \
+        (ENLNG_FFI_T##b0, ENLNG_FFI_T##b1, ENLNG_FFI_T##b2, ENLNG_FFI_T##b3,   \
+         ENLNG_FFI_T##b4),                                                     \
+        (ENLNG_FFI_V##b0(0), ENLNG_FFI_V##b1(1), ENLNG_FFI_V##b2(2),           \
+         ENLNG_FFI_V##b3(3), ENLNG_FFI_V##b4(4)));                             \
     break;
 #define ENLNG_FFI_S6(b5, b4, b3, b2, b1, b0)                                   \
   case (((b5) << 5) | ((b4) << 4) | ((b3) << 3) | ((b2) << 2) | ((b1) << 1) |  \
@@ -6586,36 +11837,150 @@ static inline void *enlng_ffi_sym(const char *lib, const char *sym) {
          ENLNG_FFI_V##b3(3), ENLNG_FFI_V##b4(4), ENLNG_FFI_V##b5(5)));         \
     break;
 
-#define ENLNG_FFI_X1(M) M(0) M(1)
+#define ENLNG_FFI_X5_0(M, b4, b3, b2, b1)                                      \
+  M(b4, b3, b2, b1, 0) M(b4, b3, b2, b1, 1)
+#define ENLNG_FFI_X5_1(M, b4, b3, b2)                                          \
+  ENLNG_FFI_X5_0(M, b4, b3, b2, 0) ENLNG_FFI_X5_0(M, b4, b3, b2, 1)
+#define ENLNG_FFI_X5_2(M, b4, b3)                                              \
+  ENLNG_FFI_X5_1(M, b4, b3, 0) ENLNG_FFI_X5_1(M, b4, b3, 1)
+#define ENLNG_FFI_X5_3(M, b4)                                                  \
+  ENLNG_FFI_X5_2(M, b4, 0) ENLNG_FFI_X5_2(M, b4, 1)
+#define ENLNG_FFI_X5(M) ENLNG_FFI_X5_3(M, 0) ENLNG_FFI_X5_3(M, 1)
+#define ENLNG_FFI_X6_0(M, b5, b4, b3, b2, b1)                                  \
+  M(b5, b4, b3, b2, b1, 0) M(b5, b4, b3, b2, b1, 1)
+#define ENLNG_FFI_X6_1(M, b5, b4, b3, b2)                                      \
+  ENLNG_FFI_X6_0(M, b5, b4, b3, b2, 0) ENLNG_FFI_X6_0(M, b5, b4, b3, b2, 1)
+#define ENLNG_FFI_X6_2(M, b5, b4, b3)                                          \
+  ENLNG_FFI_X6_1(M, b5, b4, b3, 0) ENLNG_FFI_X6_1(M, b5, b4, b3, 1)
+#define ENLNG_FFI_X6_3(M, b5, b4)                                              \
+  ENLNG_FFI_X6_2(M, b5, b4, 0) ENLNG_FFI_X6_2(M, b5, b4, 1)
+#define ENLNG_FFI_X6_4(M, b5)                                                  \
+  ENLNG_FFI_X6_3(M, b5, 0) ENLNG_FFI_X6_3(M, b5, 1)
+#define ENLNG_FFI_X6(M) ENLNG_FFI_X6_4(M, 0) ENLNG_FFI_X6_4(M, 1)
+
+/* Register-bank mixed {double, float} packing with 6/7/8 int64_t slots */
+#define ENLNG_FFI_FT0 double
+#define ENLNG_FFI_FT1 float
+#define ENLNG_FFI_FV0(i) dbank[i]
+#define ENLNG_FFI_FV1(i) fbank[i]
+#define ENLNG_FFI_6I_TYPES                                                     \
+  int64_t, int64_t, int64_t, int64_t, int64_t, int64_t
+#define ENLNG_FFI_6I_VALS                                                      \
+  ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5]
+#define ENLNG_FFI_7I_TYPES ENLNG_FFI_6I_TYPES, int64_t
+#define ENLNG_FFI_7I_VALS ENLNG_FFI_6I_VALS, ibank[6]
+#define ENLNG_FFI_8I_TYPES ENLNG_FFI_7I_TYPES, int64_t
+#define ENLNG_FFI_8I_VALS ENLNG_FFI_7I_VALS, ibank[7]
+
+#define ENLNG_FFI_FB2N(IPFX, b1, b0)                                           \
+  case (((b1) << 1) | (b0)):                                                   \
+    ENLNG_FFI_CALL_CASE(                                                       \
+        ret_type, fn, (IPFX##_TYPES, ENLNG_FFI_FT##b0, ENLNG_FFI_FT##b1),      \
+        (IPFX##_VALS, ENLNG_FFI_FV##b0(0), ENLNG_FFI_FV##b1(1)));              \
+    break;
+#define ENLNG_FFI_FB3N(IPFX, b2, b1, b0)                                       \
+  case (((b2) << 2) | ((b1) << 1) | (b0)):                                     \
+    ENLNG_FFI_CALL_CASE(                                                       \
+        ret_type, fn,                                                          \
+        (IPFX##_TYPES, ENLNG_FFI_FT##b0, ENLNG_FFI_FT##b1, ENLNG_FFI_FT##b2),  \
+        (IPFX##_VALS, ENLNG_FFI_FV##b0(0), ENLNG_FFI_FV##b1(1),                \
+         ENLNG_FFI_FV##b2(2)));                                                \
+    break;
+#define ENLNG_FFI_FB4N(IPFX, b3, b2, b1, b0)                                   \
+  case (((b3) << 3) | ((b2) << 2) | ((b1) << 1) | (b0)):                       \
+    ENLNG_FFI_CALL_CASE(                                                       \
+        ret_type, fn,                                                          \
+        (IPFX##_TYPES, ENLNG_FFI_FT##b0, ENLNG_FFI_FT##b1, ENLNG_FFI_FT##b2,   \
+         ENLNG_FFI_FT##b3),                                                    \
+        (IPFX##_VALS, ENLNG_FFI_FV##b0(0), ENLNG_FFI_FV##b1(1),                \
+         ENLNG_FFI_FV##b2(2), ENLNG_FFI_FV##b3(3)));                           \
+    break;
+#define ENLNG_FFI_FB5N(IPFX, b4, b3, b2, b1, b0)                               \
+  case (((b4) << 4) | ((b3) << 3) | ((b2) << 2) | ((b1) << 1) | (b0)):         \
+    ENLNG_FFI_CALL_CASE(                                                       \
+        ret_type, fn,                                                          \
+        (IPFX##_TYPES, ENLNG_FFI_FT##b0, ENLNG_FFI_FT##b1, ENLNG_FFI_FT##b2,   \
+         ENLNG_FFI_FT##b3, ENLNG_FFI_FT##b4),                                  \
+        (IPFX##_VALS, ENLNG_FFI_FV##b0(0), ENLNG_FFI_FV##b1(1),                \
+         ENLNG_FFI_FV##b2(2), ENLNG_FFI_FV##b3(3), ENLNG_FFI_FV##b4(4)));      \
+    break;
+#define ENLNG_FFI_FB6N(IPFX, b5, b4, b3, b2, b1, b0)                           \
+  case (((b5) << 5) | ((b4) << 4) | ((b3) << 3) | ((b2) << 2) | ((b1) << 1) |  \
+        (b0)):                                                                 \
+    ENLNG_FFI_CALL_CASE(                                                       \
+        ret_type, fn,                                                          \
+        (IPFX##_TYPES, ENLNG_FFI_FT##b0, ENLNG_FFI_FT##b1, ENLNG_FFI_FT##b2,   \
+         ENLNG_FFI_FT##b3, ENLNG_FFI_FT##b4, ENLNG_FFI_FT##b5),                \
+        (IPFX##_VALS, ENLNG_FFI_FV##b0(0), ENLNG_FFI_FV##b1(1),                \
+         ENLNG_FFI_FV##b2(2), ENLNG_FFI_FV##b3(3), ENLNG_FFI_FV##b4(4),        \
+         ENLNG_FFI_FV##b5(5)));                                                \
+    break;
+
+#define ENLNG_FFI_FB2_6(b1, b0) ENLNG_FFI_FB2N(ENLNG_FFI_6I, b1, b0)
+#define ENLNG_FFI_FB3_6(b2, b1, b0) ENLNG_FFI_FB3N(ENLNG_FFI_6I, b2, b1, b0)
+#define ENLNG_FFI_FB4_6(b3, b2, b1, b0)                                        \
+  ENLNG_FFI_FB4N(ENLNG_FFI_6I, b3, b2, b1, b0)
+#define ENLNG_FFI_FB5_6(b4, b3, b2, b1, b0)                                    \
+  ENLNG_FFI_FB5N(ENLNG_FFI_6I, b4, b3, b2, b1, b0)
+#define ENLNG_FFI_FB6_6(b5, b4, b3, b2, b1, b0)                                \
+  ENLNG_FFI_FB6N(ENLNG_FFI_6I, b5, b4, b3, b2, b1, b0)
+
+#define ENLNG_FFI_FB2_7(b1, b0) ENLNG_FFI_FB2N(ENLNG_FFI_7I, b1, b0)
+#define ENLNG_FFI_FB3_7(b2, b1, b0) ENLNG_FFI_FB3N(ENLNG_FFI_7I, b2, b1, b0)
+#define ENLNG_FFI_FB4_7(b3, b2, b1, b0)                                        \
+  ENLNG_FFI_FB4N(ENLNG_FFI_7I, b3, b2, b1, b0)
+#define ENLNG_FFI_FB5_7(b4, b3, b2, b1, b0)                                    \
+  ENLNG_FFI_FB5N(ENLNG_FFI_7I, b4, b3, b2, b1, b0)
+#define ENLNG_FFI_FB6_7(b5, b4, b3, b2, b1, b0)                                \
+  ENLNG_FFI_FB6N(ENLNG_FFI_7I, b5, b4, b3, b2, b1, b0)
+
+#define ENLNG_FFI_FB2_8(b1, b0) ENLNG_FFI_FB2N(ENLNG_FFI_8I, b1, b0)
+#define ENLNG_FFI_FB3_8(b2, b1, b0) ENLNG_FFI_FB3N(ENLNG_FFI_8I, b2, b1, b0)
+#define ENLNG_FFI_FB4_8(b3, b2, b1, b0)                                        \
+  ENLNG_FFI_FB4N(ENLNG_FFI_8I, b3, b2, b1, b0)
+#define ENLNG_FFI_FB5_8(b4, b3, b2, b1, b0)                                    \
+  ENLNG_FFI_FB5N(ENLNG_FFI_8I, b4, b3, b2, b1, b0)
+#define ENLNG_FFI_FB6_8(b5, b4, b3, b2, b1, b0)                                \
+  ENLNG_FFI_FB6N(ENLNG_FFI_8I, b5, b4, b3, b2, b1, b0)
+
+#define ENLNG_FFI_FB_SWITCH(IPFX_SUF)                                          \
+  switch (nf) {                                                                \
+  case 2:                                                                      \
+    switch (fpmask) { ENLNG_FFI_X2(ENLNG_FFI_FB2_##IPFX_SUF) }                 \
+    break;                                                                     \
+  case 3:                                                                      \
+    switch (fpmask) { ENLNG_FFI_X3(ENLNG_FFI_FB3_##IPFX_SUF) }                 \
+    break;                                                                     \
+  case 4:                                                                      \
+    switch (fpmask) { ENLNG_FFI_X4(ENLNG_FFI_FB4_##IPFX_SUF) }                 \
+    break;                                                                     \
+  case 5:                                                                      \
+    switch (fpmask) { ENLNG_FFI_X5(ENLNG_FFI_FB5_##IPFX_SUF) }                 \
+    break;                                                                     \
+  case 6:                                                                      \
+    switch (fpmask) { ENLNG_FFI_X6(ENLNG_FFI_FB6_##IPFX_SUF) }                 \
+    break;                                                                     \
+  }
 #define ENLNG_FFI_X2_0(M, b1) M(b1, 0) M(b1, 1)
 #define ENLNG_FFI_X2(M) ENLNG_FFI_X2_0(M, 0) ENLNG_FFI_X2_0(M, 1)
 #define ENLNG_FFI_X3_0(M, b2, b1) M(b2, b1, 0) M(b2, b1, 1)
 #define ENLNG_FFI_X3_1(M, b2) ENLNG_FFI_X3_0(M, b2, 0) ENLNG_FFI_X3_0(M, b2, 1)
 #define ENLNG_FFI_X3(M) ENLNG_FFI_X3_1(M, 0) ENLNG_FFI_X3_1(M, 1)
 #define ENLNG_FFI_X4_0(M, b3, b2, b1) M(b3, b2, b1, 0) M(b3, b2, b1, 1)
-#define ENLNG_FFI_X4_1(M, b3, b2) ENLNG_FFI_X4_0(M, b3, b2, 0) ENLNG_FFI_X4_0(M, b3, b2, 1)
+#define ENLNG_FFI_X4_1(M, b3, b2)                                              \
+  ENLNG_FFI_X4_0(M, b3, b2, 0) ENLNG_FFI_X4_0(M, b3, b2, 1)
 #define ENLNG_FFI_X4_2(M, b3) ENLNG_FFI_X4_1(M, b3, 0) ENLNG_FFI_X4_1(M, b3, 1)
 #define ENLNG_FFI_X4(M) ENLNG_FFI_X4_2(M, 0) ENLNG_FFI_X4_2(M, 1)
-#define ENLNG_FFI_X5_0(M, b4, b3, b2, b1) M(b4, b3, b2, b1, 0) M(b4, b3, b2, b1, 1)
-#define ENLNG_FFI_X5_1(M, b4, b3, b2) ENLNG_FFI_X5_0(M, b4, b3, b2, 0) ENLNG_FFI_X5_0(M, b4, b3, b2, 1)
-#define ENLNG_FFI_X5_2(M, b4, b3) ENLNG_FFI_X5_1(M, b4, b3, 0) ENLNG_FFI_X5_1(M, b4, b3, 1)
-#define ENLNG_FFI_X5_3(M, b4) ENLNG_FFI_X5_2(M, b4, 0) ENLNG_FFI_X5_2(M, b4, 1)
-#define ENLNG_FFI_X5(M) ENLNG_FFI_X5_3(M, 0) ENLNG_FFI_X5_3(M, 1)
-#define ENLNG_FFI_X6_0(M, b5, b4, b3, b2, b1) M(b5, b4, b3, b2, b1, 0) M(b5, b4, b3, b2, b1, 1)
-#define ENLNG_FFI_X6_1(M, b5, b4, b3, b2) ENLNG_FFI_X6_0(M, b5, b4, b3, b2, 0) ENLNG_FFI_X6_0(M, b5, b4, b3, b2, 1)
-#define ENLNG_FFI_X6_2(M, b5, b4, b3) ENLNG_FFI_X6_1(M, b5, b4, b3, 0) ENLNG_FFI_X6_1(M, b5, b4, b3, 1)
-#define ENLNG_FFI_X6_3(M, b5, b4) ENLNG_FFI_X6_2(M, b5, b4, 0) ENLNG_FFI_X6_2(M, b5, b4, 1)
-#define ENLNG_FFI_X6_4(M, b5) ENLNG_FFI_X6_3(M, b5, 0) ENLNG_FFI_X6_3(M, b5, 1)
-#define ENLNG_FFI_X6(M) ENLNG_FFI_X6_4(M, 0) ENLNG_FFI_X6_4(M, 1)
+#endif
 #endif
 
 static inline EnlngVal enlng_ffi_call(const char *lib, const char *sym, int argc,
-                                      const uint8_t *arg_types, uint8_t ret_type,
-                                      EnlngVal *args) {
+                                      const uint8_t *arg_types,
+                                      uint8_t ret_type, EnlngVal *args) {
   char msg[320];
-  if (argc < 0 || argc > 6) {
+  if (argc < 0 || argc > 12) {
     snprintf(msg, sizeof(msg),
-             "C library function '%.120s' cannot take %d inputs (maximum is 6).",
+             "C library function '%.120s' cannot take %d inputs (maximum is 12).",
              sym ? sym : "", argc);
     enlng_throw(msg);
     return enlng_make_null();
@@ -6627,14 +11992,14 @@ static inline EnlngVal enlng_ffi_call(const char *lib, const char *sym, int argc
   void *fn = enlng_ffi_sym(lib, sym);
   if (!fn)
     return enlng_make_null();
-  if (ret_type > ENLNG_FFI_PTR) {
+  if (ret_type > ENLNG_FFI_BOOL) {
     enlng_throw("Unknown C library return kind.");
     return enlng_make_null();
   }
 
 #if defined(__i386__) || defined(_M_IX86)
-  /* 32-bit x86 cdecl: stack slots are 4-byte uint32_t words; I64/F64 take 2 words. */
-  uint32_t w[12];
+  /* 32-bit x86 cdecl: stack slots are 4-byte uint32_t words; I64/U64/F64 take 2 words. */
+  uint32_t w[24];
   int nw = 0;
   for (int i = 0; i < argc; i++) {
     EnlngVal v = args[i];
@@ -6652,6 +12017,19 @@ static inline EnlngVal enlng_ffi_call(const char *lib, const char *sym, int argc
       nw += 2;
       break;
     }
+    case ENLNG_FFI_U64: {
+      uint64_t uv = 0;
+      if (!enlng_val_to_u64(v, &uv)) {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs an unsigned whole number, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      memcpy(&w[nw], &uv, 8);
+      nw += 2;
+      break;
+    }
     case ENLNG_FFI_I32: {
       if (v.type != ENLNG_VAL_INT) {
         snprintf(msg, sizeof(msg),
@@ -6662,6 +12040,17 @@ static inline EnlngVal enlng_ffi_call(const char *lib, const char *sym, int argc
       }
       int32_t iv32 = (int32_t)v.as.i;
       w[nw++] = (uint32_t)iv32;
+      break;
+    }
+    case ENLNG_FFI_BOOL: {
+      if (v.type != ENLNG_VAL_BOOL) {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs a boolean, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      w[nw++] = v.as.b ? 1u : 0u;
       break;
     }
     case ENLNG_FFI_F64: {
@@ -6679,6 +12068,24 @@ static inline EnlngVal enlng_ffi_call(const char *lib, const char *sym, int argc
       }
       memcpy(&w[nw], &dv, 8);
       nw += 2;
+      break;
+    }
+    case ENLNG_FFI_F32: {
+      float fv = 0.0f;
+      if (v.type == ENLNG_VAL_FLOAT)
+        fv = (float)v.as.f;
+      else if (v.type == ENLNG_VAL_INT)
+        fv = (float)v.as.i;
+      else {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs a small float, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      uint32_t fw = 0;
+      memcpy(&fw, &fv, 4);
+      w[nw++] = fw;
       break;
     }
     case ENLNG_FFI_CSTR: {
@@ -6700,7 +12107,13 @@ static inline EnlngVal enlng_ffi_call(const char *lib, const char *sym, int argc
         w[nw++] = 0u;
       else if (v.type == ENLNG_VAL_INT)
         w[nw++] = (uint32_t)(uintptr_t)v.as.i;
-      else {
+      else if (v.type == ENLNG_VAL_BYTES && v.as.bytes) {
+        if (v.as.bytes->frozen) {
+          enlng_throw("Cannot pass a frozen bytes buffer as a writable C pointer.");
+          return enlng_make_null();
+        }
+        w[nw++] = (uint32_t)(uintptr_t)v.as.bytes->data;
+      } else {
         snprintf(msg, sizeof(msg),
                  "Input %d of C function '%.120s' needs a pointer, but got %s.",
                  i + 1, sym ? sym : "", enlng_kind(v));
@@ -6728,11 +12141,33 @@ static inline EnlngVal enlng_ffi_call(const char *lib, const char *sym, int argc
   case 10: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]));
   case 11: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10]));
   case 12: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]));
+  case 13: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12]));
+  case 14: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13]));
+  case 15: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14]));
+  case 16: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]));
+  case 17: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15], w[16]));
+  case 18: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15], w[16], w[17]));
+  case 19: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15], w[16], w[17], w[18]));
+  case 20: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15], w[16], w[17], w[18], w[19]));
+  case 21: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15], w[16], w[17], w[18], w[19], w[20]));
+  case 22: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15], w[16], w[17], w[18], w[19], w[20], w[21]));
+  case 23: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15], w[16], w[17], w[18], w[19], w[20], w[21], w[22]));
+  case 24: ENLNG_FFI_CALL_CASE(ret_type, fn, (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15], w[16], w[17], w[18], w[19], w[20], w[21], w[22], w[23]));
   }
 #else
-  int64_t ia[6] = {0, 0, 0, 0, 0, 0};
-  double da[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-  unsigned fmask = 0;
+  int64_t ia[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  double da[12] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  float fa[12] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                  0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  uint8_t akind[12] = {0};
+  int64_t ibank[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  double dbank[12] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                      0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  float fbank[12] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0};
+  uint8_t fkind[12] = {0};
+  int ni = 0, nf64 = 0, nf32 = 0, nf = 0;
+
   for (int i = 0; i < argc; i++) {
     EnlngVal v = args[i];
     switch (arg_types[i]) {
@@ -6745,7 +12180,23 @@ static inline EnlngVal enlng_ffi_call(const char *lib, const char *sym, int argc
         return enlng_make_null();
       }
       ia[i] = v.as.i;
+      ibank[ni++] = ia[i];
+      akind[i] = 0;
       break;
+    case ENLNG_FFI_U64: {
+      uint64_t uv = 0;
+      if (!enlng_val_to_u64(v, &uv)) {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs an unsigned whole number, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      ia[i] = (int64_t)uv;
+      ibank[ni++] = ia[i];
+      akind[i] = 0;
+      break;
+    }
     case ENLNG_FFI_I32:
       if (v.type != ENLNG_VAL_INT) {
         snprintf(msg, sizeof(msg),
@@ -6755,6 +12206,20 @@ static inline EnlngVal enlng_ffi_call(const char *lib, const char *sym, int argc
         return enlng_make_null();
       }
       ia[i] = (int64_t)(int32_t)v.as.i;
+      ibank[ni++] = ia[i];
+      akind[i] = 0;
+      break;
+    case ENLNG_FFI_BOOL:
+      if (v.type != ENLNG_VAL_BOOL) {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs a boolean, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      ia[i] = v.as.b ? 1 : 0;
+      ibank[ni++] = ia[i];
+      akind[i] = 0;
       break;
     case ENLNG_FFI_F64:
       if (v.type == ENLNG_VAL_FLOAT)
@@ -6768,7 +12233,31 @@ static inline EnlngVal enlng_ffi_call(const char *lib, const char *sym, int argc
         enlng_throw(msg);
         return enlng_make_null();
       }
-      fmask |= (1u << i);
+      memcpy(&ia[i], &da[i], 8);
+      dbank[nf] = da[i];
+      fkind[nf] = 0;
+      nf++;
+      nf64++;
+      akind[i] = 1;
+      break;
+    case ENLNG_FFI_F32:
+      if (v.type == ENLNG_VAL_FLOAT)
+        fa[i] = (float)v.as.f;
+      else if (v.type == ENLNG_VAL_INT)
+        fa[i] = (float)v.as.i;
+      else {
+        snprintf(msg, sizeof(msg),
+                 "Input %d of C function '%.120s' needs a small float, but got %s.",
+                 i + 1, sym ? sym : "", enlng_kind(v));
+        enlng_throw(msg);
+        return enlng_make_null();
+      }
+      memcpy(&ia[i], &fa[i], 4);
+      fbank[nf] = fa[i];
+      fkind[nf] = 1;
+      nf++;
+      nf32++;
+      akind[i] = 2;
       break;
     case ENLNG_FFI_CSTR:
       if (v.type == ENLNG_VAL_STRING)
@@ -6782,50 +12271,2644 @@ static inline EnlngVal enlng_ffi_call(const char *lib, const char *sym, int argc
         enlng_throw(msg);
         return enlng_make_null();
       }
+      ibank[ni++] = ia[i];
+      akind[i] = 0;
       break;
     case ENLNG_FFI_PTR:
       if (v.type == ENLNG_VAL_NULL)
         ia[i] = 0;
       else if (v.type == ENLNG_VAL_INT)
         ia[i] = (int64_t)(intptr_t)v.as.i;
-      else {
+      else if (v.type == ENLNG_VAL_BYTES && v.as.bytes) {
+        if (v.as.bytes->frozen) {
+          enlng_throw("Cannot pass a frozen bytes buffer as a writable C pointer.");
+          return enlng_make_null();
+        }
+        ia[i] = (int64_t)(intptr_t)v.as.bytes->data;
+      } else {
         snprintf(msg, sizeof(msg),
                  "Input %d of C function '%.120s' needs a pointer, but got %s.",
                  i + 1, sym ? sym : "", enlng_kind(v));
         enlng_throw(msg);
         return enlng_make_null();
       }
+      ibank[ni++] = ia[i];
+      akind[i] = 0;
       break;
     default:
       enlng_throw("Unknown C library input kind.");
       return enlng_make_null();
     }
   }
+
+  (void)ibank;
+  (void)dbank;
+  (void)fbank;
+  (void)fkind;
+  (void)nf64;
+  (void)nf32;
+
+#ifdef _WIN32
+  int tag3 = 0;
+  int lim4 = argc < 4 ? argc : 4;
+  for (int i = lim4 - 1; i >= 0; i--)
+    tag3 = tag3 * 3 + (int)akind[i];
+
   switch (argc) {
   case 0:
     ENLNG_FFI_CALL_CASE(ret_type, fn, (void), ());
     break;
   case 1:
-    switch (fmask) { ENLNG_FFI_X1(ENLNG_FFI_S1) }
+    switch (tag3) { ENLNG_FFI_3X1(ENLNG_FFI_3W_1) }
     break;
   case 2:
-    switch (fmask) { ENLNG_FFI_X2(ENLNG_FFI_S2) }
+    switch (tag3) { ENLNG_FFI_3X2(ENLNG_FFI_3W_2) }
     break;
   case 3:
-    switch (fmask) { ENLNG_FFI_X3(ENLNG_FFI_S3) }
+    switch (tag3) { ENLNG_FFI_3X3(ENLNG_FFI_3W_3) }
     break;
   case 4:
-    switch (fmask) { ENLNG_FFI_X4(ENLNG_FFI_S4) }
+    switch (tag3) { ENLNG_FFI_3X4(ENLNG_FFI_3W_4) }
     break;
-  case 5:
-    switch (fmask) { ENLNG_FFI_X5(ENLNG_FFI_S5) }
-    break;
-  case 6:
-    switch (fmask) { ENLNG_FFI_X6(ENLNG_FFI_S6) }
+  default:
+    switch (tag3) { ENLNG_FFI_3X4(ENLNG_FFI_W64_12) }
     break;
   }
+#else
+  if (argc == 0) {
+    ENLNG_FFI_CALL_CASE(ret_type, fn, (void), ());
+  } else if (nf == 0) {
+    switch (argc) {
+    case 1:  ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t), (ia[0]));
+    case 2:  ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t), (ia[0], ia[1]));
+    case 3:  ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t), (ia[0], ia[1], ia[2]));
+    case 4:  ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t), (ia[0], ia[1], ia[2], ia[3]));
+    case 5:  ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t), (ia[0], ia[1], ia[2], ia[3], ia[4]));
+    case 6:  ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t), (ia[0], ia[1], ia[2], ia[3], ia[4], ia[5]));
+    case 7:  ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t), (ia[0], ia[1], ia[2], ia[3], ia[4], ia[5], ia[6]));
+    case 8:  ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t), (ia[0], ia[1], ia[2], ia[3], ia[4], ia[5], ia[6], ia[7]));
+    case 9:  ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t), (ia[0], ia[1], ia[2], ia[3], ia[4], ia[5], ia[6], ia[7], ia[8]));
+    case 10: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t), (ia[0], ia[1], ia[2], ia[3], ia[4], ia[5], ia[6], ia[7], ia[8], ia[9]));
+    case 11: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t), (ia[0], ia[1], ia[2], ia[3], ia[4], ia[5], ia[6], ia[7], ia[8], ia[9], ia[10]));
+    case 12: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t), (ia[0], ia[1], ia[2], ia[3], ia[4], ia[5], ia[6], ia[7], ia[8], ia[9], ia[10], ia[11]));
+    }
+  } else if (ni == 0 && nf32 == 0) {
+    switch (argc) {
+    case 1:  ENLNG_FFI_CALL_CASE(ret_type, fn, (double), (da[0]));
+    case 2:  ENLNG_FFI_CALL_CASE(ret_type, fn, (double, double), (da[0], da[1]));
+    case 3:  ENLNG_FFI_CALL_CASE(ret_type, fn, (double, double, double), (da[0], da[1], da[2]));
+    case 4:  ENLNG_FFI_CALL_CASE(ret_type, fn, (double, double, double, double), (da[0], da[1], da[2], da[3]));
+    case 5:  ENLNG_FFI_CALL_CASE(ret_type, fn, (double, double, double, double, double), (da[0], da[1], da[2], da[3], da[4]));
+    case 6:  ENLNG_FFI_CALL_CASE(ret_type, fn, (double, double, double, double, double, double), (da[0], da[1], da[2], da[3], da[4], da[5]));
+    case 7:  ENLNG_FFI_CALL_CASE(ret_type, fn, (double, double, double, double, double, double, double), (da[0], da[1], da[2], da[3], da[4], da[5], da[6]));
+    case 8:  ENLNG_FFI_CALL_CASE(ret_type, fn, (double, double, double, double, double, double, double, double), (da[0], da[1], da[2], da[3], da[4], da[5], da[6], da[7]));
+    case 9:  ENLNG_FFI_CALL_CASE(ret_type, fn, (double, double, double, double, double, double, double, double, double), (da[0], da[1], da[2], da[3], da[4], da[5], da[6], da[7], da[8]));
+    case 10: ENLNG_FFI_CALL_CASE(ret_type, fn, (double, double, double, double, double, double, double, double, double, double), (da[0], da[1], da[2], da[3], da[4], da[5], da[6], da[7], da[8], da[9]));
+    case 11: ENLNG_FFI_CALL_CASE(ret_type, fn, (double, double, double, double, double, double, double, double, double, double, double), (da[0], da[1], da[2], da[3], da[4], da[5], da[6], da[7], da[8], da[9], da[10]));
+    case 12: ENLNG_FFI_CALL_CASE(ret_type, fn, (double, double, double, double, double, double, double, double, double, double, double, double), (da[0], da[1], da[2], da[3], da[4], da[5], da[6], da[7], da[8], da[9], da[10], da[11]));
+    }
+  } else if (ni == 0 && nf64 == 0) {
+    switch (argc) {
+    case 1:  ENLNG_FFI_CALL_CASE(ret_type, fn, (float), (fa[0]));
+    case 2:  ENLNG_FFI_CALL_CASE(ret_type, fn, (float, float), (fa[0], fa[1]));
+    case 3:  ENLNG_FFI_CALL_CASE(ret_type, fn, (float, float, float), (fa[0], fa[1], fa[2]));
+    case 4:  ENLNG_FFI_CALL_CASE(ret_type, fn, (float, float, float, float), (fa[0], fa[1], fa[2], fa[3]));
+    case 5:  ENLNG_FFI_CALL_CASE(ret_type, fn, (float, float, float, float, float), (fa[0], fa[1], fa[2], fa[3], fa[4]));
+    case 6:  ENLNG_FFI_CALL_CASE(ret_type, fn, (float, float, float, float, float, float), (fa[0], fa[1], fa[2], fa[3], fa[4], fa[5]));
+    case 7:  ENLNG_FFI_CALL_CASE(ret_type, fn, (float, float, float, float, float, float, float), (fa[0], fa[1], fa[2], fa[3], fa[4], fa[5], fa[6]));
+    case 8:  ENLNG_FFI_CALL_CASE(ret_type, fn, (float, float, float, float, float, float, float, float), (fa[0], fa[1], fa[2], fa[3], fa[4], fa[5], fa[6], fa[7]));
+    case 9:  ENLNG_FFI_CALL_CASE(ret_type, fn, (float, float, float, float, float, float, float, float, float), (fa[0], fa[1], fa[2], fa[3], fa[4], fa[5], fa[6], fa[7], fa[8]));
+    case 10: ENLNG_FFI_CALL_CASE(ret_type, fn, (float, float, float, float, float, float, float, float, float, float), (fa[0], fa[1], fa[2], fa[3], fa[4], fa[5], fa[6], fa[7], fa[8], fa[9]));
+    case 11: ENLNG_FFI_CALL_CASE(ret_type, fn, (float, float, float, float, float, float, float, float, float, float, float), (fa[0], fa[1], fa[2], fa[3], fa[4], fa[5], fa[6], fa[7], fa[8], fa[9], fa[10]));
+    case 12: ENLNG_FFI_CALL_CASE(ret_type, fn, (float, float, float, float, float, float, float, float, float, float, float, float), (fa[0], fa[1], fa[2], fa[3], fa[4], fa[5], fa[6], fa[7], fa[8], fa[9], fa[10], fa[11]));
+    }
+  } else if (argc <= 4) {
+    int tag3 = 0;
+    for (int i = argc - 1; i >= 0; i--)
+      tag3 = tag3 * 3 + (int)akind[i];
+    switch (argc) {
+    case 1:
+      switch (tag3) { ENLNG_FFI_3X1(ENLNG_FFI_3W_1) }
+      break;
+    case 2:
+      switch (tag3) { ENLNG_FFI_3X2(ENLNG_FFI_3W_2) }
+      break;
+    case 3:
+      switch (tag3) { ENLNG_FFI_3X3(ENLNG_FFI_3W_3) }
+      break;
+    case 4:
+      switch (tag3) { ENLNG_FFI_3X4(ENLNG_FFI_3W_4) }
+      break;
+    }
+  } else if (argc <= 6 && nf32 == 0) {
+    unsigned fmask = 0;
+    for (int i = 0; i < argc; i++)
+      if (akind[i] == 1)
+        fmask |= (1u << i);
+    switch (argc) {
+    case 5:
+      switch (fmask) { ENLNG_FFI_X5(ENLNG_FFI_S5) }
+      break;
+    case 6:
+      switch (fmask) { ENLNG_FFI_X6(ENLNG_FFI_S6) }
+      break;
+    }
+  } else if (ni <= 8 && nf <= 6) {
+    if (nf32 == 0) {
+      switch ((ni << 4) | nf) {
+      case 0x11: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, double), (ibank[0], dbank[0]));
+      case 0x12: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, double, double), (ibank[0], dbank[0], dbank[1]));
+      case 0x13: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, double, double, double), (ibank[0], dbank[0], dbank[1], dbank[2]));
+      case 0x14: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, double, double, double, double), (ibank[0], dbank[0], dbank[1], dbank[2], dbank[3]));
+      case 0x15: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, double, double, double, double, double), (ibank[0], dbank[0], dbank[1], dbank[2], dbank[3], dbank[4]));
+      case 0x16: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, double, double, double, double, double, double), (ibank[0], dbank[0], dbank[1], dbank[2], dbank[3], dbank[4], dbank[5]));
+      case 0x21: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, double), (ibank[0], ibank[1], dbank[0]));
+      case 0x22: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, double, double), (ibank[0], ibank[1], dbank[0], dbank[1]));
+      case 0x23: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, double, double, double), (ibank[0], ibank[1], dbank[0], dbank[1], dbank[2]));
+      case 0x24: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, double, double, double, double), (ibank[0], ibank[1], dbank[0], dbank[1], dbank[2], dbank[3]));
+      case 0x25: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, double, double, double, double, double), (ibank[0], ibank[1], dbank[0], dbank[1], dbank[2], dbank[3], dbank[4]));
+      case 0x26: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, double, double, double, double, double, double), (ibank[0], ibank[1], dbank[0], dbank[1], dbank[2], dbank[3], dbank[4], dbank[5]));
+      case 0x31: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, double), (ibank[0], ibank[1], ibank[2], dbank[0]));
+      case 0x32: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, double, double), (ibank[0], ibank[1], ibank[2], dbank[0], dbank[1]));
+      case 0x33: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, double, double, double), (ibank[0], ibank[1], ibank[2], dbank[0], dbank[1], dbank[2]));
+      case 0x34: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, double, double, double, double), (ibank[0], ibank[1], ibank[2], dbank[0], dbank[1], dbank[2], dbank[3]));
+      case 0x35: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, double, double, double, double, double), (ibank[0], ibank[1], ibank[2], dbank[0], dbank[1], dbank[2], dbank[3], dbank[4]));
+      case 0x36: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, double, double, double, double, double, double), (ibank[0], ibank[1], ibank[2], dbank[0], dbank[1], dbank[2], dbank[3], dbank[4], dbank[5]));
+      case 0x41: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, double), (ibank[0], ibank[1], ibank[2], ibank[3], dbank[0]));
+      case 0x42: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], dbank[0], dbank[1]));
+      case 0x43: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, double, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], dbank[0], dbank[1], dbank[2]));
+      case 0x44: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, double, double, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], dbank[0], dbank[1], dbank[2], dbank[3]));
+      case 0x45: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, double, double, double, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], dbank[0], dbank[1], dbank[2], dbank[3], dbank[4]));
+      case 0x46: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, double, double, double, double, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], dbank[0], dbank[1], dbank[2], dbank[3], dbank[4], dbank[5]));
+      case 0x51: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, double), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], dbank[0]));
+      case 0x52: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], dbank[0], dbank[1]));
+      case 0x53: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, double, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], dbank[0], dbank[1], dbank[2]));
+      case 0x54: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, double, double, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], dbank[0], dbank[1], dbank[2], dbank[3]));
+      case 0x55: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, double, double, double, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], dbank[0], dbank[1], dbank[2], dbank[3], dbank[4]));
+      case 0x56: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, double, double, double, double, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], dbank[0], dbank[1], dbank[2], dbank[3], dbank[4], dbank[5]));
+      case 0x61: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], dbank[0]));
+      case 0x62: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], dbank[0], dbank[1]));
+      case 0x63: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], dbank[0], dbank[1], dbank[2]));
+      case 0x64: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double, double, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], dbank[0], dbank[1], dbank[2], dbank[3]));
+      case 0x65: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double, double, double, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], dbank[0], dbank[1], dbank[2], dbank[3], dbank[4]));
+      case 0x66: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double, double, double, double, double, double), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], dbank[0], dbank[1], dbank[2], dbank[3], dbank[4], dbank[5]));
+      case 0x71: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, double), (ENLNG_FFI_7I_VALS, dbank[0]));
+      case 0x72: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, double, double), (ENLNG_FFI_7I_VALS, dbank[0], dbank[1]));
+      case 0x73: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, double, double, double), (ENLNG_FFI_7I_VALS, dbank[0], dbank[1], dbank[2]));
+      case 0x74: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, double, double, double, double), (ENLNG_FFI_7I_VALS, dbank[0], dbank[1], dbank[2], dbank[3]));
+      case 0x75: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, double, double, double, double, double), (ENLNG_FFI_7I_VALS, dbank[0], dbank[1], dbank[2], dbank[3], dbank[4]));
+      case 0x81: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, double), (ENLNG_FFI_8I_VALS, dbank[0]));
+      case 0x82: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, double, double), (ENLNG_FFI_8I_VALS, dbank[0], dbank[1]));
+      case 0x83: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, double, double, double), (ENLNG_FFI_8I_VALS, dbank[0], dbank[1], dbank[2]));
+      case 0x84: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, double, double, double, double), (ENLNG_FFI_8I_VALS, dbank[0], dbank[1], dbank[2], dbank[3]));
+      }
+    } else if (nf64 == 0) {
+      switch ((ni << 4) | nf) {
+      case 0x11: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, float), (ibank[0], fbank[0]));
+      case 0x12: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, float, float), (ibank[0], fbank[0], fbank[1]));
+      case 0x13: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, float, float, float), (ibank[0], fbank[0], fbank[1], fbank[2]));
+      case 0x14: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, float, float, float, float), (ibank[0], fbank[0], fbank[1], fbank[2], fbank[3]));
+      case 0x15: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, float, float, float, float, float), (ibank[0], fbank[0], fbank[1], fbank[2], fbank[3], fbank[4]));
+      case 0x16: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, float, float, float, float, float, float), (ibank[0], fbank[0], fbank[1], fbank[2], fbank[3], fbank[4], fbank[5]));
+      case 0x21: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, float), (ibank[0], ibank[1], fbank[0]));
+      case 0x22: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, float, float), (ibank[0], ibank[1], fbank[0], fbank[1]));
+      case 0x23: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, float, float, float), (ibank[0], ibank[1], fbank[0], fbank[1], fbank[2]));
+      case 0x24: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, float, float, float, float), (ibank[0], ibank[1], fbank[0], fbank[1], fbank[2], fbank[3]));
+      case 0x25: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, float, float, float, float, float), (ibank[0], ibank[1], fbank[0], fbank[1], fbank[2], fbank[3], fbank[4]));
+      case 0x26: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, float, float, float, float, float, float), (ibank[0], ibank[1], fbank[0], fbank[1], fbank[2], fbank[3], fbank[4], fbank[5]));
+      case 0x31: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, float), (ibank[0], ibank[1], ibank[2], fbank[0]));
+      case 0x32: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, float, float), (ibank[0], ibank[1], ibank[2], fbank[0], fbank[1]));
+      case 0x33: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, float, float, float), (ibank[0], ibank[1], ibank[2], fbank[0], fbank[1], fbank[2]));
+      case 0x34: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, float, float, float, float), (ibank[0], ibank[1], ibank[2], fbank[0], fbank[1], fbank[2], fbank[3]));
+      case 0x35: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, float, float, float, float, float), (ibank[0], ibank[1], ibank[2], fbank[0], fbank[1], fbank[2], fbank[3], fbank[4]));
+      case 0x36: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, float, float, float, float, float, float), (ibank[0], ibank[1], ibank[2], fbank[0], fbank[1], fbank[2], fbank[3], fbank[4], fbank[5]));
+      case 0x41: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, float), (ibank[0], ibank[1], ibank[2], ibank[3], fbank[0]));
+      case 0x42: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], fbank[0], fbank[1]));
+      case 0x43: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, float, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], fbank[0], fbank[1], fbank[2]));
+      case 0x44: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, float, float, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], fbank[0], fbank[1], fbank[2], fbank[3]));
+      case 0x45: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, float, float, float, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], fbank[0], fbank[1], fbank[2], fbank[3], fbank[4]));
+      case 0x46: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, float, float, float, float, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], fbank[0], fbank[1], fbank[2], fbank[3], fbank[4], fbank[5]));
+      case 0x51: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, float), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], fbank[0]));
+      case 0x52: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], fbank[0], fbank[1]));
+      case 0x53: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, float, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], fbank[0], fbank[1], fbank[2]));
+      case 0x54: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, float, float, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], fbank[0], fbank[1], fbank[2], fbank[3]));
+      case 0x55: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, float, float, float, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], fbank[0], fbank[1], fbank[2], fbank[3], fbank[4]));
+      case 0x56: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, float, float, float, float, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], fbank[0], fbank[1], fbank[2], fbank[3], fbank[4], fbank[5]));
+      case 0x61: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], fbank[0]));
+      case 0x62: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], fbank[0], fbank[1]));
+      case 0x63: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], fbank[0], fbank[1], fbank[2]));
+      case 0x64: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, float, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], fbank[0], fbank[1], fbank[2], fbank[3]));
+      case 0x65: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, float, float, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], fbank[0], fbank[1], fbank[2], fbank[3], fbank[4]));
+      case 0x66: ENLNG_FFI_CALL_CASE(ret_type, fn, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, float, float, float, float, float), (ibank[0], ibank[1], ibank[2], ibank[3], ibank[4], ibank[5], fbank[0], fbank[1], fbank[2], fbank[3], fbank[4], fbank[5]));
+      case 0x71: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, float), (ENLNG_FFI_7I_VALS, fbank[0]));
+      case 0x72: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, float, float), (ENLNG_FFI_7I_VALS, fbank[0], fbank[1]));
+      case 0x73: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, float, float, float), (ENLNG_FFI_7I_VALS, fbank[0], fbank[1], fbank[2]));
+      case 0x74: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, float, float, float, float), (ENLNG_FFI_7I_VALS, fbank[0], fbank[1], fbank[2], fbank[3]));
+      case 0x75: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_7I_TYPES, float, float, float, float, float), (ENLNG_FFI_7I_VALS, fbank[0], fbank[1], fbank[2], fbank[3], fbank[4]));
+      case 0x81: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, float), (ENLNG_FFI_8I_VALS, fbank[0]));
+      case 0x82: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, float, float), (ENLNG_FFI_8I_VALS, fbank[0], fbank[1]));
+      case 0x83: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, float, float, float), (ENLNG_FFI_8I_VALS, fbank[0], fbank[1], fbank[2]));
+      case 0x84: ENLNG_FFI_CALL_CASE(ret_type, fn, (ENLNG_FFI_8I_TYPES, float, float, float, float), (ENLNG_FFI_8I_VALS, fbank[0], fbank[1], fbank[2], fbank[3]));
+      }
+    } else {
+      unsigned fpmask = 0;
+      for (int i = 0; i < nf; i++)
+        if (fkind[i])
+          fpmask |= (1u << i);
+      if (ni <= 6) {
+        ENLNG_FFI_FB_SWITCH(6)
+      } else if (ni == 7) {
+        ENLNG_FFI_FB_SWITCH(7)
+      } else {
+        ENLNG_FFI_FB_SWITCH(8)
+      }
+    }
+  } else {
+    snprintf(msg, sizeof(msg),
+             "C library function '%.120s' mixes too many integer (%d) and floating-point (%d) inputs on this platform.",
+             sym ? sym : "", ni, nf);
+    enlng_throw(msg);
+    return enlng_make_null();
+  }
+#endif
 #endif
   return enlng_make_null();
+}
+
+/* --- Raw Memory & Typed Pointer Builtins ------------------------------- */
+typedef struct {
+  uintptr_t addr;
+  size_t size;
+  uint8_t state; /* 0 = empty, 1 = live, 2 = freed */
+} EnlngMemSlot;
+
+static EnlngMemSlot *enlng_mem_tbl = NULL;
+static size_t enlng_mem_cap = 0;
+static size_t enlng_mem_used = 0;
+static size_t enlng_mem_freed = 0;
+
+static inline size_t enlng_mem_hash(uintptr_t addr) {
+  uint64_t x = (uint64_t)addr;
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33;
+  x *= 0xc4ceb9fe1a85ec53ULL;
+  x ^= x >> 33;
+  return (size_t)x;
+}
+
+static inline void enlng_mem_rehash(size_t new_cap) {
+  EnlngMemSlot *nt = (EnlngMemSlot *)calloc(new_cap, sizeof(EnlngMemSlot));
+  if (!nt)
+    enlng_out_of_memory(new_cap * sizeof(EnlngMemSlot));
+  bool drop_freed = enlng_mem_freed > 8192;
+  size_t used = 0, freed = 0;
+  for (size_t i = 0; i < enlng_mem_cap; i++) {
+    EnlngMemSlot s = enlng_mem_tbl[i];
+    if (s.state == 0 || (drop_freed && s.state == 2))
+      continue;
+    size_t idx = enlng_mem_hash(s.addr) & (new_cap - 1);
+    while (nt[idx].state != 0)
+      idx = (idx + 1) & (new_cap - 1);
+    nt[idx] = s;
+    used++;
+    if (s.state == 2)
+      freed++;
+  }
+  free(enlng_mem_tbl);
+  enlng_mem_tbl = nt;
+  enlng_mem_cap = new_cap;
+  enlng_mem_used = used;
+  enlng_mem_freed = freed;
+}
+
+static inline void enlng_mem_track_add(void *p, size_t sz) {
+  if (enlng_mem_cap == 0)
+    enlng_mem_rehash(64);
+  else if ((enlng_mem_used + 1) * 2 >= enlng_mem_cap)
+    enlng_mem_rehash(enlng_mem_cap * 2);
+  uintptr_t addr = (uintptr_t)p;
+  size_t idx = enlng_mem_hash(addr) & (enlng_mem_cap - 1);
+  size_t first_freed = (size_t)-1;
+  while (enlng_mem_tbl[idx].state != 0) {
+    if (enlng_mem_tbl[idx].addr == addr) {
+      if (enlng_mem_tbl[idx].state == 2 && enlng_mem_freed > 0)
+        enlng_mem_freed--;
+      enlng_mem_tbl[idx].size = sz;
+      enlng_mem_tbl[idx].state = 1;
+      return;
+    }
+    if (enlng_mem_tbl[idx].state == 2 && first_freed == (size_t)-1)
+      first_freed = idx;
+    idx = (idx + 1) & (enlng_mem_cap - 1);
+  }
+  if (first_freed != (size_t)-1) {
+    idx = first_freed;
+    if (enlng_mem_freed > 0)
+      enlng_mem_freed--;
+  } else {
+    enlng_mem_used++;
+  }
+  enlng_mem_tbl[idx].addr = addr;
+  enlng_mem_tbl[idx].size = sz;
+  enlng_mem_tbl[idx].state = 1;
+}
+
+static inline EnlngMemSlot *enlng_mem_track_find(uintptr_t addr) {
+  if (enlng_mem_cap == 0)
+    return NULL;
+  size_t idx = enlng_mem_hash(addr) & (enlng_mem_cap - 1);
+  while (enlng_mem_tbl[idx].state != 0) {
+    if (enlng_mem_tbl[idx].addr == addr)
+      return &enlng_mem_tbl[idx];
+    idx = (idx + 1) & (enlng_mem_cap - 1);
+  }
+  return NULL;
+}
+
+static inline EnlngVal enlng_builtin_bytes_ptr(EnlngVal b_val) {
+  EnlngBytes *b = enlng_ffi_need_bytes("bytes_ptr", b_val);
+  return enlng_make_int(b->data ? (int64_t)(intptr_t)b->data : 0);
+}
+
+static inline EnlngVal enlng_builtin_mem_alloc(EnlngVal n_val) {
+  int64_t n = enlng_need_whole("mem_alloc", n_val);
+  if (n < 0)
+    enlng_throw("mem_alloc: size cannot be negative.");
+  if ((uint64_t)n > (uint64_t)ENLNG_BYTES_MAX_CAP)
+    enlng_throw("mem_alloc: size exceeds the 256 MB limit.");
+  size_t alloc_sz = n > 0 ? (size_t)n : 1u;
+  void *p = calloc(alloc_sz, 1);
+  if (!p)
+    enlng_out_of_memory(alloc_sz);
+  enlng_mem_track_add(p, (size_t)n);
+  return enlng_make_int((int64_t)(intptr_t)p);
+}
+
+static inline EnlngVal enlng_builtin_mem_free(EnlngVal ptr_val) {
+  if (ptr_val.type == ENLNG_VAL_NULL)
+    return enlng_make_null();
+  if (ptr_val.type != ENLNG_VAL_INT)
+    enlng_throw("mem_free: needs a pointer.");
+  if (ptr_val.as.i == 0)
+    return enlng_make_null();
+  uintptr_t addr = (uintptr_t)ptr_val.as.i;
+  EnlngMemSlot *slot = enlng_mem_track_find(addr);
+  if (!slot)
+    enlng_throw("mem_free: pointer was not allocated by mem_alloc.");
+  if (slot->state == 2)
+    enlng_throw("mem_free: pointer has already been freed (double free).");
+  free((void *)addr);
+  slot->state = 2;
+  enlng_mem_freed++;
+  return enlng_make_null();
+}
+
+static inline EnlngVal enlng_builtin_mem_read_bytes(EnlngVal ptr_val,
+                                                    EnlngVal n_val) {
+  int64_t n = enlng_need_whole("mem_read_bytes", n_val);
+  if (n < 0)
+    enlng_throw("mem_read_bytes: length cannot be negative.");
+  if ((uint64_t)n > (uint64_t)ENLNG_BYTES_MAX_CAP)
+    enlng_throw("mem_read_bytes: length exceeds the 256 MB limit.");
+  size_t len = (size_t)n;
+  const uint8_t *src = NULL;
+  if (ptr_val.type == ENLNG_VAL_BYTES && ptr_val.as.bytes) {
+    EnlngBytes *b = ptr_val.as.bytes;
+    if (len > b->len)
+      enlng_throw("mem_read_bytes: length exceeds bytes buffer size.");
+    src = b->data;
+  } else if (ptr_val.type == ENLNG_VAL_INT) {
+    if (ptr_val.as.i == 0)
+      enlng_throw("mem_read_bytes: cannot read from a null pointer.");
+    src = (const uint8_t *)(uintptr_t)ptr_val.as.i;
+  } else if (ptr_val.type == ENLNG_VAL_NULL) {
+    enlng_throw("mem_read_bytes: cannot read from a null pointer.");
+  } else {
+    enlng_throw("mem_read_bytes: needs a pointer or bytes.");
+  }
+  EnlngBytes *out = enlng_bytes_create(len);
+  if (len > 0 && src)
+    memcpy(out->data, src, len);
+  return enlng_make_bytes(out);
+}
+
+static inline EnlngVal enlng_builtin_mem_write_bytes(EnlngVal ptr_val,
+                                                     EnlngVal buf_val) {
+  EnlngBytes *src = enlng_ffi_need_bytes("mem_write_bytes", buf_val);
+  uint8_t *dst = NULL;
+  if (ptr_val.type == ENLNG_VAL_BYTES && ptr_val.as.bytes) {
+    EnlngBytes *b = ptr_val.as.bytes;
+    if (b->frozen)
+      enlng_throw("Cannot write to a frozen bytes buffer.");
+    if (src->len > b->len)
+      enlng_throw("mem_write_bytes: source bytes exceed destination buffer size.");
+    dst = b->data;
+  } else if (ptr_val.type == ENLNG_VAL_INT) {
+    if (ptr_val.as.i == 0)
+      enlng_throw("mem_write_bytes: cannot write to a null pointer.");
+    dst = (uint8_t *)(uintptr_t)ptr_val.as.i;
+  } else if (ptr_val.type == ENLNG_VAL_NULL) {
+    enlng_throw("mem_write_bytes: cannot write to a null pointer.");
+  } else {
+    enlng_throw("mem_write_bytes: needs a pointer or bytes.");
+  }
+  if (src->len > 0 && dst && src->data)
+    memmove(dst, src->data, src->len);
+  return enlng_make_null();
+}
+
+static inline const uint8_t *enlng_ptr_resolve_ro(const char *fn,
+                                                  EnlngVal ptr_val,
+                                                  int64_t off, size_t width) {
+  if (ptr_val.type == ENLNG_VAL_BYTES && ptr_val.as.bytes) {
+    EnlngBytes *b = ptr_val.as.bytes;
+    if (off < 0 || (uint64_t)off > (uint64_t)b->len ||
+        width > (size_t)(b->len - (size_t)off)) {
+      char msg[160];
+      snprintf(msg, sizeof(msg), "%s: offset out of bounds for bytes buffer.",
+               fn);
+      enlng_throw(msg);
+    }
+    return b->data + (size_t)off;
+  }
+  if (ptr_val.type == ENLNG_VAL_INT) {
+    if (ptr_val.as.i == 0) {
+      char msg[160];
+      snprintf(msg, sizeof(msg), "%s: cannot dereference a null pointer.", fn);
+      enlng_throw(msg);
+    }
+    uintptr_t addr = (uintptr_t)((intptr_t)ptr_val.as.i + (intptr_t)off);
+    if (addr == 0) {
+      char msg[160];
+      snprintf(msg, sizeof(msg), "%s: cannot dereference a null pointer.", fn);
+      enlng_throw(msg);
+    }
+    return (const uint8_t *)addr;
+  }
+  if (ptr_val.type == ENLNG_VAL_NULL) {
+    char msg[160];
+    snprintf(msg, sizeof(msg), "%s: cannot dereference a null pointer.", fn);
+    enlng_throw(msg);
+  }
+  char msg[160];
+  snprintf(msg, sizeof(msg), "%s: needs a pointer or bytes.", fn);
+  enlng_throw(msg);
+  return NULL;
+}
+
+static inline uint8_t *enlng_ptr_resolve_rw(const char *fn, EnlngVal ptr_val,
+                                            int64_t off, size_t width) {
+  if (ptr_val.type == ENLNG_VAL_BYTES && ptr_val.as.bytes) {
+    EnlngBytes *b = ptr_val.as.bytes;
+    if (b->frozen)
+      enlng_throw("Cannot write to a frozen bytes buffer.");
+    if (off < 0 || (uint64_t)off > (uint64_t)b->len ||
+        width > (size_t)(b->len - (size_t)off)) {
+      char msg[160];
+      snprintf(msg, sizeof(msg), "%s: offset out of bounds for bytes buffer.",
+               fn);
+      enlng_throw(msg);
+    }
+    return b->data + (size_t)off;
+  }
+  if (ptr_val.type == ENLNG_VAL_INT) {
+    if (ptr_val.as.i == 0) {
+      char msg[160];
+      snprintf(msg, sizeof(msg), "%s: cannot dereference a null pointer.", fn);
+      enlng_throw(msg);
+    }
+    uintptr_t addr = (uintptr_t)((intptr_t)ptr_val.as.i + (intptr_t)off);
+    if (addr == 0) {
+      char msg[160];
+      snprintf(msg, sizeof(msg), "%s: cannot dereference a null pointer.", fn);
+      enlng_throw(msg);
+    }
+    return (uint8_t *)addr;
+  }
+  if (ptr_val.type == ENLNG_VAL_NULL) {
+    char msg[160];
+    snprintf(msg, sizeof(msg), "%s: cannot dereference a null pointer.", fn);
+    enlng_throw(msg);
+  }
+  char msg[160];
+  snprintf(msg, sizeof(msg), "%s: needs a pointer or bytes.", fn);
+  enlng_throw(msg);
+  return NULL;
+}
+
+static inline EnlngVal enlng_builtin_ptr_read_i8(EnlngVal p, EnlngVal off_v) {
+  int64_t off = enlng_need_whole("ptr_read_i8", off_v);
+  int8_t v = 0;
+  memcpy(&v, enlng_ptr_resolve_ro("ptr_read_i8", p, off, sizeof(v)), sizeof(v));
+  return enlng_make_int((int64_t)v);
+}
+static inline EnlngVal enlng_builtin_ptr_read_u8(EnlngVal p, EnlngVal off_v) {
+  int64_t off = enlng_need_whole("ptr_read_u8", off_v);
+  uint8_t v = 0;
+  memcpy(&v, enlng_ptr_resolve_ro("ptr_read_u8", p, off, sizeof(v)), sizeof(v));
+  return enlng_make_int((int64_t)v);
+}
+static inline EnlngVal enlng_builtin_ptr_read_i16(EnlngVal p, EnlngVal off_v) {
+  int64_t off = enlng_need_whole("ptr_read_i16", off_v);
+  int16_t v = 0;
+  memcpy(&v, enlng_ptr_resolve_ro("ptr_read_i16", p, off, sizeof(v)), sizeof(v));
+  return enlng_make_int((int64_t)v);
+}
+static inline EnlngVal enlng_builtin_ptr_read_i32(EnlngVal p, EnlngVal off_v) {
+  int64_t off = enlng_need_whole("ptr_read_i32", off_v);
+  int32_t v = 0;
+  memcpy(&v, enlng_ptr_resolve_ro("ptr_read_i32", p, off, sizeof(v)), sizeof(v));
+  return enlng_make_int((int64_t)v);
+}
+static inline EnlngVal enlng_builtin_ptr_read_i64(EnlngVal p, EnlngVal off_v) {
+  int64_t off = enlng_need_whole("ptr_read_i64", off_v);
+  int64_t v = 0;
+  memcpy(&v, enlng_ptr_resolve_ro("ptr_read_i64", p, off, sizeof(v)), sizeof(v));
+  return enlng_make_int(v);
+}
+static inline EnlngVal enlng_builtin_ptr_read_f32(EnlngVal p, EnlngVal off_v) {
+  int64_t off = enlng_need_whole("ptr_read_f32", off_v);
+  float v = 0.0f;
+  memcpy(&v, enlng_ptr_resolve_ro("ptr_read_f32", p, off, sizeof(v)), sizeof(v));
+  return enlng_make_float((double)v);
+}
+static inline EnlngVal enlng_builtin_ptr_read_f64(EnlngVal p, EnlngVal off_v) {
+  int64_t off = enlng_need_whole("ptr_read_f64", off_v);
+  double v = 0.0;
+  memcpy(&v, enlng_ptr_resolve_ro("ptr_read_f64", p, off, sizeof(v)), sizeof(v));
+  return enlng_make_float(v);
+}
+static inline EnlngVal enlng_builtin_ptr_read_ptr(EnlngVal p, EnlngVal off_v) {
+  int64_t off = enlng_need_whole("ptr_read_ptr", off_v);
+  void *v = NULL;
+  memcpy(&v, enlng_ptr_resolve_ro("ptr_read_ptr", p, off, sizeof(v)), sizeof(v));
+  return v ? enlng_make_int((int64_t)(intptr_t)v) : enlng_make_null();
+}
+
+static inline EnlngVal enlng_builtin_ptr_write_i8(EnlngVal p, EnlngVal off_v,
+                                                  EnlngVal val) {
+  int64_t off = enlng_need_whole("ptr_write_i8", off_v);
+  int64_t w = enlng_need_whole("ptr_write_i8", val);
+  if (w < -128 || w > 127)
+    enlng_throw("ptr_write_i8: value must be from -128 to 127.");
+  uint8_t *dst = enlng_ptr_resolve_rw("ptr_write_i8", p, off, 1);
+  int8_t v = (int8_t)w;
+  memcpy(dst, &v, sizeof(v));
+  return enlng_make_null();
+}
+static inline EnlngVal enlng_builtin_ptr_write_u8(EnlngVal p, EnlngVal off_v,
+                                                  EnlngVal val) {
+  int64_t off = enlng_need_whole("ptr_write_u8", off_v);
+  int64_t w = enlng_need_whole("ptr_write_u8", val);
+  if (w < 0 || w > 255)
+    enlng_throw("ptr_write_u8: value must be from 0 to 255.");
+  uint8_t *dst = enlng_ptr_resolve_rw("ptr_write_u8", p, off, 1);
+  uint8_t v = (uint8_t)w;
+  memcpy(dst, &v, sizeof(v));
+  return enlng_make_null();
+}
+static inline EnlngVal enlng_builtin_ptr_write_i16(EnlngVal p, EnlngVal off_v,
+                                                   EnlngVal val) {
+  int64_t off = enlng_need_whole("ptr_write_i16", off_v);
+  int64_t w = enlng_need_whole("ptr_write_i16", val);
+  if (w < -32768 || w > 32767)
+    enlng_throw("ptr_write_i16: value must be from -32768 to 32767.");
+  uint8_t *dst = enlng_ptr_resolve_rw("ptr_write_i16", p, off, 2);
+  int16_t v = (int16_t)w;
+  memcpy(dst, &v, sizeof(v));
+  return enlng_make_null();
+}
+static inline EnlngVal enlng_builtin_ptr_write_i32(EnlngVal p, EnlngVal off_v,
+                                                   EnlngVal val) {
+  int64_t off = enlng_need_whole("ptr_write_i32", off_v);
+  int64_t w = enlng_need_whole("ptr_write_i32", val);
+  if (w < -2147483648LL || w > 2147483647LL)
+    enlng_throw("ptr_write_i32: value out of 32-bit signed range.");
+  uint8_t *dst = enlng_ptr_resolve_rw("ptr_write_i32", p, off, 4);
+  int32_t v = (int32_t)w;
+  memcpy(dst, &v, sizeof(v));
+  return enlng_make_null();
+}
+static inline EnlngVal enlng_builtin_ptr_write_i64(EnlngVal p, EnlngVal off_v,
+                                                   EnlngVal val) {
+  int64_t off = enlng_need_whole("ptr_write_i64", off_v);
+  int64_t v = enlng_need_whole("ptr_write_i64", val);
+  uint8_t *dst = enlng_ptr_resolve_rw("ptr_write_i64", p, off, 8);
+  memcpy(dst, &v, sizeof(v));
+  return enlng_make_null();
+}
+static inline EnlngVal enlng_builtin_ptr_write_f32(EnlngVal p, EnlngVal off_v,
+                                                   EnlngVal val) {
+  int64_t off = enlng_need_whole("ptr_write_f32", off_v);
+  float v = 0.0f;
+  if (val.type == ENLNG_VAL_FLOAT)
+    v = (float)val.as.f;
+  else if (val.type == ENLNG_VAL_INT)
+    v = (float)val.as.i;
+  else
+    enlng_throw("ptr_write_f32: needs a number.");
+  uint8_t *dst = enlng_ptr_resolve_rw("ptr_write_f32", p, off, sizeof(v));
+  memcpy(dst, &v, sizeof(v));
+  return enlng_make_null();
+}
+static inline EnlngVal enlng_builtin_ptr_write_f64(EnlngVal p, EnlngVal off_v,
+                                                   EnlngVal val) {
+  int64_t off = enlng_need_whole("ptr_write_f64", off_v);
+  double v = 0.0;
+  if (val.type == ENLNG_VAL_FLOAT)
+    v = val.as.f;
+  else if (val.type == ENLNG_VAL_INT)
+    v = (double)val.as.i;
+  else
+    enlng_throw("ptr_write_f64: needs a number.");
+  uint8_t *dst = enlng_ptr_resolve_rw("ptr_write_f64", p, off, sizeof(v));
+  memcpy(dst, &v, sizeof(v));
+  return enlng_make_null();
+}
+static inline EnlngVal enlng_builtin_ptr_write_ptr(EnlngVal p, EnlngVal off_v,
+                                                   EnlngVal val) {
+  int64_t off = enlng_need_whole("ptr_write_ptr", off_v);
+  void *v = NULL;
+  if (val.type == ENLNG_VAL_NULL)
+    v = NULL;
+  else if (val.type == ENLNG_VAL_INT)
+    v = (void *)(intptr_t)val.as.i;
+  else if (val.type == ENLNG_VAL_BYTES && val.as.bytes)
+    v = (void *)val.as.bytes->data;
+  else
+    enlng_throw("ptr_write_ptr: needs a pointer or null.");
+  uint8_t *dst = enlng_ptr_resolve_rw("ptr_write_ptr", p, off, sizeof(v));
+  memcpy(dst, &v, sizeof(v));
+  return enlng_make_null();
+}
+
+/* --- Binary Struct Pack / Unpack --------------------------------------- */
+static inline bool enlng_is_little_endian(void) {
+  const uint16_t u = 1;
+  uint8_t b[2];
+  memcpy(b, &u, 2);
+  return b[0] == 1;
+}
+
+static inline size_t enlng_struct_code_size(char code) {
+  switch (code) {
+  case 'b':
+  case 'B':
+  case '?':
+  case 'x': return 1;
+  case 'h':
+  case 'H': return 2;
+  case 'i':
+  case 'I':
+  case 'f': return 4;
+  case 'q':
+  case 'Q':
+  case 'd': return 8;
+  default: return 0;
+  }
+}
+
+static inline void enlng_struct_measure(const char *fn, const char *fmt,
+                                        bool *out_little, size_t *out_bytes,
+                                        size_t *out_vals) {
+  bool little = enlng_is_little_endian();
+  const char *p = fmt;
+  if (*p == '<') {
+    little = true;
+    p++;
+  } else if (*p == '>' || *p == '!') {
+    little = false;
+    p++;
+  } else if (*p == '=') {
+    p++;
+  }
+  size_t total_bytes = 0;
+  size_t total_vals = 0;
+  while (*p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+      p++;
+    if (!*p)
+      break;
+    size_t rep = 1;
+    if (*p >= '0' && *p <= '9') {
+      rep = 0;
+      while (*p >= '0' && *p <= '9') {
+        size_t d = (size_t)(*p - '0');
+        if (rep > (ENLNG_BYTES_MAX_CAP - d) / 10u) {
+          char msg[160];
+          snprintf(msg, sizeof(msg), "%s: repeat count too large.", fn);
+          enlng_throw(msg);
+        }
+        rep = rep * 10u + d;
+        p++;
+      }
+      if (!*p) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "%s: trailing repeat count without format code.", fn);
+        enlng_throw(msg);
+      }
+    }
+    char code = *p++;
+    size_t item_sz = enlng_struct_code_size(code);
+    if (item_sz == 0) {
+      char msg[160];
+      snprintf(msg, sizeof(msg), "%s: unsupported format code '%c'.", fn, code);
+      enlng_throw(msg);
+    }
+    if (rep > 0 && item_sz > (ENLNG_BYTES_MAX_CAP - total_bytes) / rep) {
+      char msg[160];
+      snprintf(msg, sizeof(msg), "%s: packed size exceeds 256 MB limit.", fn);
+      enlng_throw(msg);
+    }
+    total_bytes += rep * item_sz;
+    if (code != 'x') {
+      if (rep > ENLNG_BYTES_MAX_CAP - total_vals) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "%s: value count too large.", fn);
+        enlng_throw(msg);
+      }
+      total_vals += rep;
+    }
+  }
+  *out_little = little;
+  *out_bytes = total_bytes;
+  *out_vals = total_vals;
+}
+
+static inline void enlng_struct_copy_ordered(uint8_t *dst, const uint8_t *src,
+                                             size_t n, bool swap) {
+  if (!swap || n <= 1) {
+    memcpy(dst, src, n);
+  } else {
+    for (size_t i = 0; i < n; i++)
+      dst[i] = src[n - 1 - i];
+  }
+}
+
+static inline EnlngVal enlng_builtin_struct_pack(EnlngVal fmt_val,
+                                                 EnlngVal vals_val) {
+  const char *fmt = enlng_need_text("struct_pack", fmt_val);
+  EnlngList *vals = enlng_need_list("struct_pack", vals_val);
+  bool little = true;
+  size_t total_bytes = 0, total_vals = 0;
+  enlng_struct_measure("struct_pack", fmt, &little, &total_bytes, &total_vals);
+  if ((size_t)vals->count != total_vals) {
+    char msg[180];
+    snprintf(msg, sizeof(msg),
+             "struct_pack: expected %lu value(s) for format, got %d.",
+             (unsigned long)total_vals, vals->count);
+    enlng_throw(msg);
+  }
+  bool swap = (little != enlng_is_little_endian());
+  EnlngBytes *out = enlng_bytes_create(total_bytes);
+  size_t off = 0;
+  size_t vi = 0;
+  const char *p = fmt;
+  if (*p == '<' || *p == '>' || *p == '!' || *p == '=')
+    p++;
+  while (*p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+      p++;
+    if (!*p)
+      break;
+    size_t rep = 1;
+    if (*p >= '0' && *p <= '9') {
+      rep = 0;
+      while (*p >= '0' && *p <= '9')
+        rep = rep * 10u + (size_t)(*p++ - '0');
+    }
+    char code = *p++;
+    if (code == 'x') {
+      if (rep > 0) {
+        memset(out->data + off, 0, rep);
+        off += rep;
+      }
+      continue;
+    }
+    for (size_t r = 0; r < rep; r++) {
+      EnlngVal v = vals->items[vi++];
+      uint8_t raw[8];
+      size_t sz = enlng_struct_code_size(code);
+      switch (code) {
+      case 'b': {
+        int64_t x = enlng_need_whole("struct_pack", v);
+        if (x < -128 || x > 127)
+          enlng_throw("struct_pack: 'b' requires a whole number from -128 to 127.");
+        int8_t iv = (int8_t)x;
+        memcpy(raw, &iv, 1);
+        break;
+      }
+      case 'B': {
+        int64_t x = enlng_need_whole("struct_pack", v);
+        if (x < 0 || x > 255)
+          enlng_throw("struct_pack: 'B' requires a whole number from 0 to 255.");
+        uint8_t uv = (uint8_t)x;
+        memcpy(raw, &uv, 1);
+        break;
+      }
+      case 'h': {
+        int64_t x = enlng_need_whole("struct_pack", v);
+        if (x < -32768 || x > 32767)
+          enlng_throw("struct_pack: 'h' requires a whole number from -32768 to 32767.");
+        int16_t iv = (int16_t)x;
+        memcpy(raw, &iv, 2);
+        break;
+      }
+      case 'H': {
+        int64_t x = enlng_need_whole("struct_pack", v);
+        if (x < 0 || x > 65535)
+          enlng_throw("struct_pack: 'H' requires a whole number from 0 to 65535.");
+        uint16_t uv = (uint16_t)x;
+        memcpy(raw, &uv, 2);
+        break;
+      }
+      case 'i': {
+        int64_t x = enlng_need_whole("struct_pack", v);
+        if (x < -2147483648LL || x > 2147483647LL)
+          enlng_throw("struct_pack: 'i' value out of 32-bit signed range.");
+        int32_t iv = (int32_t)x;
+        memcpy(raw, &iv, 4);
+        break;
+      }
+      case 'I': {
+        int64_t x = enlng_need_whole("struct_pack", v);
+        if (x < 0 || x > 4294967295LL)
+          enlng_throw("struct_pack: 'I' value out of 32-bit unsigned range.");
+        uint32_t uv = (uint32_t)x;
+        memcpy(raw, &uv, 4);
+        break;
+      }
+      case 'q': {
+        int64_t iv = enlng_need_whole("struct_pack", v);
+        memcpy(raw, &iv, 8);
+        break;
+      }
+      case 'Q': {
+        uint64_t uv = 0;
+        if (!enlng_val_to_u64(v, &uv))
+          enlng_throw("struct_pack: 'Q' requires an unsigned 64-bit whole number.");
+        memcpy(raw, &uv, 8);
+        break;
+      }
+      case 'f': {
+        float fv = 0.0f;
+        if (v.type == ENLNG_VAL_FLOAT)
+          fv = (float)v.as.f;
+        else if (v.type == ENLNG_VAL_INT)
+          fv = (float)v.as.i;
+        else
+          enlng_throw("struct_pack: 'f' requires a number.");
+        memcpy(raw, &fv, 4);
+        break;
+      }
+      case 'd': {
+        double dv = 0.0;
+        if (v.type == ENLNG_VAL_FLOAT)
+          dv = v.as.f;
+        else if (v.type == ENLNG_VAL_INT)
+          dv = (double)v.as.i;
+        else
+          enlng_throw("struct_pack: 'd' requires a number.");
+        memcpy(raw, &dv, 8);
+        break;
+      }
+      case '?': {
+        if (v.type != ENLNG_VAL_BOOL)
+          enlng_throw("struct_pack: '?' requires a boolean.");
+        raw[0] = v.as.b ? 1u : 0u;
+        break;
+      }
+      }
+      enlng_struct_copy_ordered(out->data + off, raw, sz, swap);
+      off += sz;
+    }
+  }
+  return enlng_make_bytes(out);
+}
+
+static inline EnlngVal enlng_builtin_struct_unpack(EnlngVal fmt_val,
+                                                   EnlngVal buf_val) {
+  const char *fmt = enlng_need_text("struct_unpack", fmt_val);
+  EnlngBytes *b = enlng_ffi_need_bytes("struct_unpack", buf_val);
+  bool little = true;
+  size_t total_bytes = 0, total_vals = 0;
+  enlng_struct_measure("struct_unpack", fmt, &little, &total_bytes, &total_vals);
+  if (b->len != total_bytes) {
+    char msg[180];
+    snprintf(msg, sizeof(msg),
+             "struct_unpack: expected %lu byte(s) for format, got %lu.",
+             (unsigned long)total_bytes, (unsigned long)b->len);
+    enlng_throw(msg);
+  }
+  bool swap = (little != enlng_is_little_endian());
+  EnlngList *out = enlng_list_create();
+  size_t off = 0;
+  const char *p = fmt;
+  if (*p == '<' || *p == '>' || *p == '!' || *p == '=')
+    p++;
+  while (*p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+      p++;
+    if (!*p)
+      break;
+    size_t rep = 1;
+    if (*p >= '0' && *p <= '9') {
+      rep = 0;
+      while (*p >= '0' && *p <= '9')
+        rep = rep * 10u + (size_t)(*p++ - '0');
+    }
+    char code = *p++;
+    if (code == 'x') {
+      off += rep;
+      continue;
+    }
+    size_t sz = enlng_struct_code_size(code);
+    for (size_t r = 0; r < rep; r++) {
+      uint8_t raw[8];
+      enlng_struct_copy_ordered(raw, b->data + off, sz, swap);
+      off += sz;
+      switch (code) {
+      case 'b': {
+        int8_t v = 0;
+        memcpy(&v, raw, 1);
+        enlng_list_push(out, enlng_make_int((int64_t)v));
+        break;
+      }
+      case 'B': {
+        uint8_t v = 0;
+        memcpy(&v, raw, 1);
+        enlng_list_push(out, enlng_make_int((int64_t)v));
+        break;
+      }
+      case 'h': {
+        int16_t v = 0;
+        memcpy(&v, raw, 2);
+        enlng_list_push(out, enlng_make_int((int64_t)v));
+        break;
+      }
+      case 'H': {
+        uint16_t v = 0;
+        memcpy(&v, raw, 2);
+        enlng_list_push(out, enlng_make_int((int64_t)v));
+        break;
+      }
+      case 'i': {
+        int32_t v = 0;
+        memcpy(&v, raw, 4);
+        enlng_list_push(out, enlng_make_int((int64_t)v));
+        break;
+      }
+      case 'I': {
+        uint32_t v = 0;
+        memcpy(&v, raw, 4);
+        enlng_list_push(out, enlng_make_int((int64_t)v));
+        break;
+      }
+      case 'q': {
+        int64_t v = 0;
+        memcpy(&v, raw, 8);
+        enlng_list_push(out, enlng_make_int(v));
+        break;
+      }
+      case 'Q': {
+        uint64_t v = 0;
+        memcpy(&v, raw, 8);
+        enlng_list_push(out, enlng_make_u64(v));
+        break;
+      }
+      case 'f': {
+        float v = 0.0f;
+        memcpy(&v, raw, 4);
+        enlng_list_push(out, enlng_make_float((double)v));
+        break;
+      }
+      case 'd': {
+        double v = 0.0;
+        memcpy(&v, raw, 8);
+        enlng_list_push(out, enlng_make_float(v));
+        break;
+      }
+      case '?':
+        enlng_list_push(out, enlng_make_bool(raw[0] != 0));
+        break;
+      }
+    }
+  }
+  return enlng_make_list(out);
+}
+
+/* --- 32-Slot Static C FFI Callback Trampoline Pool (Zero JIT / W^X) ---- */
+#define ENLNG_CB_MAX_SLOTS 32
+
+typedef enum {
+  ENLNG_CB_I32_P0 = 0,
+  ENLNG_CB_I32_P1,
+  ENLNG_CB_I32_P2,
+  ENLNG_CB_I32_P3,
+  ENLNG_CB_I32_P4,
+  ENLNG_CB_I64_0,
+  ENLNG_CB_I64_1,
+  ENLNG_CB_I64_2,
+  ENLNG_CB_I64_3,
+  ENLNG_CB_I64_4,
+  ENLNG_CB_I64_5,
+  ENLNG_CB_I64_6,
+  ENLNG_CB_VOID_P0,
+  ENLNG_CB_VOID_P1,
+  ENLNG_CB_VOID_P2,
+  ENLNG_CB_VOID_P3,
+  ENLNG_CB_VOID_P4,
+  ENLNG_CB_F64_1,
+  ENLNG_CB_F64_2,
+  ENLNG_CB_F32_1,
+  ENLNG_CB_PTR_P2
+} EnlngCbKind;
+
+typedef struct {
+  bool active;
+  EnlngVal fn;
+  EnlngCbKind kind;
+  uint8_t ret_type;
+  int argc;
+  uint8_t arg_types[6];
+  void *trampoline;
+} EnlngCbSlot;
+
+static EnlngCbSlot enlng_cb_slots[ENLNG_CB_MAX_SLOTS];
+
+static inline void enlng_gc_mark_ffi_roots(void) {
+  for (int i = 0; i < ENLNG_CB_MAX_SLOTS; i++) {
+    if (enlng_cb_slots[i].active)
+      enlng_gc_mark_val(enlng_cb_slots[i].fn);
+  }
+}
+
+static inline EnlngVal enlng_cb_arg_from_intptr(uint8_t t, intptr_t raw) {
+  switch (t) {
+  case ENLNG_FFI_PTR:
+    return raw ? enlng_make_int((int64_t)raw) : enlng_make_null();
+  case ENLNG_FFI_CSTR: {
+    const char *s = (const char *)raw;
+    return s ? enlng_make_string(s) : enlng_make_null();
+  }
+  case ENLNG_FFI_I32:
+    return enlng_make_int((int64_t)(int32_t)raw);
+  case ENLNG_FFI_BOOL:
+    return enlng_make_bool(raw != 0);
+  default:
+    return enlng_make_int((int64_t)raw);
+  }
+}
+
+static inline EnlngVal enlng_cb_arg_from_i64(uint8_t t, int64_t raw) {
+  switch (t) {
+  case ENLNG_FFI_PTR:
+    return raw ? enlng_make_int((int64_t)(intptr_t)raw) : enlng_make_null();
+  case ENLNG_FFI_CSTR: {
+    const char *s = (const char *)(intptr_t)raw;
+    return s ? enlng_make_string(s) : enlng_make_null();
+  }
+  case ENLNG_FFI_I32:
+    return enlng_make_int((int64_t)(int32_t)raw);
+  case ENLNG_FFI_U64:
+    return enlng_make_u64((uint64_t)raw);
+  case ENLNG_FFI_BOOL:
+    return enlng_make_bool(raw != 0);
+  default:
+    return enlng_make_int(raw);
+  }
+}
+
+static inline EnlngVal enlng_cb_run_core(int slot_idx, int argc,
+                                         EnlngVal *argv) {
+  if (enlng_cb_failed)
+    return enlng_make_null();
+  if (slot_idx < 0 || slot_idx >= ENLNG_CB_MAX_SLOTS ||
+      !enlng_cb_slots[slot_idx].active || !enlng_call_hook) {
+    enlng_cb_failed = 1;
+    snprintf(enlng_cb_err, sizeof(enlng_cb_err),
+             "Called a freed or invalid FFI callback.");
+    return enlng_make_null();
+  }
+  EnlngCbSlot *slot = &enlng_cb_slots[slot_idx];
+  volatile bool need_gil = (enlng_threads_on > 0) && (enlng_ffi_gil_held == 0);
+  if (need_gil)
+    enlng_gil_lock();
+
+  int saved_eg = enlng_try_stack.eg_depth;
+  int saved_trace = enlng_trace_depth();
+  EnlngRootFrame *saved_roots = enlng_native_roots;
+  EnlngVal res = enlng_make_null();
+
+  if (saved_eg >= ENLNG_MAX_TRY) {
+    enlng_cb_failed = 1;
+    snprintf(enlng_cb_err, sizeof(enlng_cb_err),
+             "Too many 'try' blocks inside each other.");
+  } else {
+    enlng_try_stack.eg_depth = saved_eg + 1;
+    if (setjmp(enlng_try_stack.eg_jb[saved_eg]) == 0) {
+      res = enlng_call_hook(slot->fn, argc, argv);
+    } else {
+      enlng_cb_failed = 1;
+      snprintf(enlng_cb_err, sizeof(enlng_cb_err), "%s",
+               enlng_try_stack.eg_msg);
+    }
+    enlng_try_stack.eg_depth = saved_eg;
+    enlng_trace_restore(saved_trace);
+    enlng_native_roots = saved_roots;
+  }
+
+  if (need_gil)
+    enlng_gil_unlock();
+  return res;
+}
+
+static inline int32_t enlng_cb_invoke_i32_p(int slot_idx, int argc, intptr_t a0,
+                                            intptr_t a1, intptr_t a2,
+                                            intptr_t a3) {
+  EnlngVal argv[4];
+  intptr_t raw[4] = {a0, a1, a2, a3};
+  EnlngCbSlot *slot = &enlng_cb_slots[slot_idx];
+  for (int i = 0; i < argc; i++)
+    argv[i] = enlng_cb_arg_from_intptr(slot->arg_types[i], raw[i]);
+  EnlngVal r = enlng_cb_run_core(slot_idx, argc, argc > 0 ? argv : NULL);
+  if (enlng_cb_failed)
+    return 0;
+  if (r.type == ENLNG_VAL_INT)
+    return (int32_t)r.as.i;
+  if (r.type == ENLNG_VAL_BOOL)
+    return r.as.b ? 1 : 0;
+  enlng_cb_failed = 1;
+  snprintf(enlng_cb_err, sizeof(enlng_cb_err),
+           "FFI callback expected to return a small number, but got %s.",
+           enlng_kind(r));
+  return 0;
+}
+
+static inline int64_t enlng_cb_invoke_i64(int slot_idx, int argc, int64_t a0,
+                                          int64_t a1, int64_t a2, int64_t a3,
+                                          int64_t a4, int64_t a5) {
+  EnlngVal argv[6];
+  int64_t raw[6] = {a0, a1, a2, a3, a4, a5};
+  EnlngCbSlot *slot = &enlng_cb_slots[slot_idx];
+  for (int i = 0; i < argc; i++)
+    argv[i] = enlng_cb_arg_from_i64(slot->arg_types[i], raw[i]);
+  EnlngVal r = enlng_cb_run_core(slot_idx, argc, argc > 0 ? argv : NULL);
+  if (enlng_cb_failed)
+    return 0;
+  if (slot->ret_type == ENLNG_FFI_U64) {
+    uint64_t u = 0;
+    if (enlng_val_to_u64(r, &u))
+      return (int64_t)u;
+    enlng_cb_failed = 1;
+    snprintf(enlng_cb_err, sizeof(enlng_cb_err),
+             "FFI callback expected to return an unsigned whole number, but got %s.",
+             enlng_kind(r));
+    return 0;
+  }
+  if (r.type == ENLNG_VAL_INT)
+    return r.as.i;
+  enlng_cb_failed = 1;
+  snprintf(enlng_cb_err, sizeof(enlng_cb_err),
+           "FFI callback expected to return a whole number, but got %s.",
+           enlng_kind(r));
+  return 0;
+}
+
+static inline void enlng_cb_invoke_void_p(int slot_idx, int argc, intptr_t a0,
+                                          intptr_t a1, intptr_t a2,
+                                          intptr_t a3) {
+  EnlngVal argv[4];
+  intptr_t raw[4] = {a0, a1, a2, a3};
+  EnlngCbSlot *slot = &enlng_cb_slots[slot_idx];
+  for (int i = 0; i < argc; i++)
+    argv[i] = enlng_cb_arg_from_intptr(slot->arg_types[i], raw[i]);
+  (void)enlng_cb_run_core(slot_idx, argc, argc > 0 ? argv : NULL);
+}
+
+static inline double enlng_cb_invoke_f64(int slot_idx, int argc, double a0,
+                                         double a1) {
+  EnlngVal argv[2];
+  argv[0] = enlng_make_float(a0);
+  argv[1] = enlng_make_float(a1);
+  EnlngVal r = enlng_cb_run_core(slot_idx, argc, argv);
+  if (enlng_cb_failed)
+    return 0.0;
+  if (r.type == ENLNG_VAL_FLOAT)
+    return r.as.f;
+  if (r.type == ENLNG_VAL_INT)
+    return (double)r.as.i;
+  enlng_cb_failed = 1;
+  snprintf(enlng_cb_err, sizeof(enlng_cb_err),
+           "FFI callback expected to return a number, but got %s.",
+           enlng_kind(r));
+  return 0.0;
+}
+
+static inline float enlng_cb_invoke_f32(int slot_idx, float a0) {
+  EnlngVal argv[1];
+  argv[0] = enlng_make_float((double)a0);
+  EnlngVal r = enlng_cb_run_core(slot_idx, 1, argv);
+  if (enlng_cb_failed)
+    return 0.0f;
+  if (r.type == ENLNG_VAL_FLOAT)
+    return (float)r.as.f;
+  if (r.type == ENLNG_VAL_INT)
+    return (float)r.as.i;
+  enlng_cb_failed = 1;
+  snprintf(enlng_cb_err, sizeof(enlng_cb_err),
+           "FFI callback expected to return a small float, but got %s.",
+           enlng_kind(r));
+  return 0.0f;
+}
+
+static inline void *enlng_cb_invoke_ptr_p2(int slot_idx, intptr_t a0,
+                                           intptr_t a1) {
+  EnlngVal argv[2];
+  EnlngCbSlot *slot = &enlng_cb_slots[slot_idx];
+  argv[0] = enlng_cb_arg_from_intptr(slot->arg_types[0], a0);
+  argv[1] = enlng_cb_arg_from_intptr(slot->arg_types[1], a1);
+  EnlngVal r = enlng_cb_run_core(slot_idx, 2, argv);
+  if (enlng_cb_failed)
+    return NULL;
+  if (r.type == ENLNG_VAL_NULL)
+    return NULL;
+  if (r.type == ENLNG_VAL_INT)
+    return (void *)(intptr_t)r.as.i;
+  if (r.type == ENLNG_VAL_BYTES && r.as.bytes)
+    return (void *)r.as.bytes->data;
+  enlng_cb_failed = 1;
+  snprintf(enlng_cb_err, sizeof(enlng_cb_err),
+           "FFI callback expected to return a pointer, but got %s.",
+           enlng_kind(r));
+  return NULL;
+}
+
+#define ENLNG_CB_DEF_I32_P0(N)                                                 \
+  static int32_t enlng_cb_i32_p0_##N(void) {                                   \
+    return enlng_cb_invoke_i32_p(N, 0, 0, 0, 0, 0);                            \
+  }
+#define ENLNG_CB_DEF_I32_P1(N)                                                 \
+  static int32_t enlng_cb_i32_p1_##N(intptr_t a0) {                            \
+    return enlng_cb_invoke_i32_p(N, 1, a0, 0, 0, 0);                           \
+  }
+#define ENLNG_CB_DEF_I32_P2(N)                                                 \
+  static int32_t enlng_cb_i32_p2_##N(intptr_t a0, intptr_t a1) {               \
+    return enlng_cb_invoke_i32_p(N, 2, a0, a1, 0, 0);                          \
+  }
+#define ENLNG_CB_DEF_I32_P3(N)                                                 \
+  static int32_t enlng_cb_i32_p3_##N(intptr_t a0, intptr_t a1, intptr_t a2) {  \
+    return enlng_cb_invoke_i32_p(N, 3, a0, a1, a2, 0);                         \
+  }
+#define ENLNG_CB_DEF_I32_P4(N)                                                 \
+  static int32_t enlng_cb_i32_p4_##N(intptr_t a0, intptr_t a1, intptr_t a2,    \
+                                     intptr_t a3) {                            \
+    return enlng_cb_invoke_i32_p(N, 4, a0, a1, a2, a3);                        \
+  }
+
+#define ENLNG_CB_DEF_I64_0(N)                                                  \
+  static int64_t enlng_cb_i64_0_##N(void) {                                    \
+    return enlng_cb_invoke_i64(N, 0, 0, 0, 0, 0, 0, 0);                        \
+  }
+#define ENLNG_CB_DEF_I64_1(N)                                                  \
+  static int64_t enlng_cb_i64_1_##N(int64_t a0) {                              \
+    return enlng_cb_invoke_i64(N, 1, a0, 0, 0, 0, 0, 0);                       \
+  }
+#define ENLNG_CB_DEF_I64_2(N)                                                  \
+  static int64_t enlng_cb_i64_2_##N(int64_t a0, int64_t a1) {                  \
+    return enlng_cb_invoke_i64(N, 2, a0, a1, 0, 0, 0, 0);                      \
+  }
+#define ENLNG_CB_DEF_I64_3(N)                                                  \
+  static int64_t enlng_cb_i64_3_##N(int64_t a0, int64_t a1, int64_t a2) {      \
+    return enlng_cb_invoke_i64(N, 3, a0, a1, a2, 0, 0, 0);                     \
+  }
+#define ENLNG_CB_DEF_I64_4(N)                                                  \
+  static int64_t enlng_cb_i64_4_##N(int64_t a0, int64_t a1, int64_t a2,        \
+                                    int64_t a3) {                              \
+    return enlng_cb_invoke_i64(N, 4, a0, a1, a2, a3, 0, 0);                    \
+  }
+#define ENLNG_CB_DEF_I64_5(N)                                                  \
+  static int64_t enlng_cb_i64_5_##N(int64_t a0, int64_t a1, int64_t a2,        \
+                                    int64_t a3, int64_t a4) {                  \
+    return enlng_cb_invoke_i64(N, 5, a0, a1, a2, a3, a4, 0);                   \
+  }
+#define ENLNG_CB_DEF_I64_6(N)                                                  \
+  static int64_t enlng_cb_i64_6_##N(int64_t a0, int64_t a1, int64_t a2,        \
+                                    int64_t a3, int64_t a4, int64_t a5) {      \
+    return enlng_cb_invoke_i64(N, 6, a0, a1, a2, a3, a4, a5);                  \
+  }
+
+#define ENLNG_CB_DEF_VOID_P0(N)                                                \
+  static void enlng_cb_void_p0_##N(void) {                                     \
+    enlng_cb_invoke_void_p(N, 0, 0, 0, 0, 0);                                  \
+  }
+#define ENLNG_CB_DEF_VOID_P1(N)                                                \
+  static void enlng_cb_void_p1_##N(intptr_t a0) {                              \
+    enlng_cb_invoke_void_p(N, 1, a0, 0, 0, 0);                                 \
+  }
+#define ENLNG_CB_DEF_VOID_P2(N)                                                \
+  static void enlng_cb_void_p2_##N(intptr_t a0, intptr_t a1) {                 \
+    enlng_cb_invoke_void_p(N, 2, a0, a1, 0, 0);                                \
+  }
+#define ENLNG_CB_DEF_VOID_P3(N)                                                \
+  static void enlng_cb_void_p3_##N(intptr_t a0, intptr_t a1, intptr_t a2) {    \
+    enlng_cb_invoke_void_p(N, 3, a0, a1, a2, 0);                               \
+  }
+#define ENLNG_CB_DEF_VOID_P4(N)                                                \
+  static void enlng_cb_void_p4_##N(intptr_t a0, intptr_t a1, intptr_t a2,      \
+                                   intptr_t a3) {                              \
+    enlng_cb_invoke_void_p(N, 4, a0, a1, a2, a3);                              \
+  }
+
+#define ENLNG_CB_DEF_F64_1(N)                                                  \
+  static double enlng_cb_f64_1_##N(double a0) {                                \
+    return enlng_cb_invoke_f64(N, 1, a0, 0.0);                                 \
+  }
+#define ENLNG_CB_DEF_F64_2(N)                                                  \
+  static double enlng_cb_f64_2_##N(double a0, double a1) {                     \
+    return enlng_cb_invoke_f64(N, 2, a0, a1);                                  \
+  }
+#define ENLNG_CB_DEF_F32_1(N)                                                  \
+  static float enlng_cb_f32_1_##N(float a0) {                                  \
+    return enlng_cb_invoke_f32(N, a0);                                         \
+  }
+#define ENLNG_CB_DEF_PTR_P2(N)                                                 \
+  static void *enlng_cb_ptr_p2_##N(intptr_t a0, intptr_t a1) {                 \
+    return enlng_cb_invoke_ptr_p2(N, a0, a1);                                  \
+  }
+
+#define ENLNG_CB_FOR_32(M)                                                     \
+  M(0)  M(1)  M(2)  M(3)  M(4)  M(5)  M(6)  M(7)                               \
+  M(8)  M(9)  M(10) M(11) M(12) M(13) M(14) M(15)                              \
+  M(16) M(17) M(18) M(19) M(20) M(21) M(22) M(23)                              \
+  M(24) M(25) M(26) M(27) M(28) M(29) M(30) M(31)
+
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_I32_P0)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_I32_P1)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_I32_P2)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_I32_P3)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_I32_P4)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_I64_0)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_I64_1)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_I64_2)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_I64_3)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_I64_4)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_I64_5)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_I64_6)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_VOID_P0)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_VOID_P1)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_VOID_P2)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_VOID_P3)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_VOID_P4)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_F64_1)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_F64_2)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_F32_1)
+ENLNG_CB_FOR_32(ENLNG_CB_DEF_PTR_P2)
+
+#define ENLNG_CB_FN_ADDR(fn_expr) ((EnlngCbVoidFn)(fn_expr))
+#define ENLNG_CB_TBL_ENTRY(PFX, N) ENLNG_CB_FN_ADDR(enlng_cb_##PFX##_##N),
+
+static inline void *enlng_cb_get_trampoline(EnlngCbKind kind, int slot) {
+  typedef void (*EnlngCbVoidFn)(void);
+  static const EnlngCbVoidFn tbl[21][32] = {
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_0), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_2), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_4), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_6), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_8), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_10), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_12), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_14), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_16), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_18), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_20), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_22), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_24), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_26), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_28), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_30), ENLNG_CB_FN_ADDR(enlng_cb_i32_p0_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_0), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_2), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_4), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_6), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_8), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_10), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_12), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_14), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_16), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_18), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_20), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_22), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_24), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_26), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_28), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_30), ENLNG_CB_FN_ADDR(enlng_cb_i32_p1_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_0), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_2), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_4), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_6), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_8), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_10), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_12), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_14), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_16), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_18), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_20), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_22), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_24), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_26), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_28), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_30), ENLNG_CB_FN_ADDR(enlng_cb_i32_p2_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_0), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_2), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_4), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_6), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_8), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_10), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_12), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_14), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_16), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_18), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_20), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_22), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_24), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_26), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_28), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_30), ENLNG_CB_FN_ADDR(enlng_cb_i32_p3_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_0), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_2), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_4), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_6), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_8), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_10), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_12), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_14), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_16), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_18), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_20), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_22), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_24), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_26), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_28), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_30), ENLNG_CB_FN_ADDR(enlng_cb_i32_p4_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_0), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_2), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_4), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_6), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_8), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_10), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_12), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_14), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_16), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_18), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_20), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_22), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_24), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_26), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_28), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_0_30), ENLNG_CB_FN_ADDR(enlng_cb_i64_0_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_0), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_2), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_4), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_6), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_8), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_10), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_12), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_14), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_16), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_18), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_20), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_22), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_24), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_26), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_28), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_1_30), ENLNG_CB_FN_ADDR(enlng_cb_i64_1_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_0), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_2), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_4), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_6), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_8), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_10), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_12), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_14), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_16), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_18), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_20), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_22), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_24), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_26), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_28), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_2_30), ENLNG_CB_FN_ADDR(enlng_cb_i64_2_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_0), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_2), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_4), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_6), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_8), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_10), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_12), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_14), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_16), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_18), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_20), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_22), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_24), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_26), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_28), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_3_30), ENLNG_CB_FN_ADDR(enlng_cb_i64_3_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_0), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_2), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_4), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_6), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_8), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_10), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_12), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_14), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_16), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_18), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_20), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_22), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_24), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_26), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_28), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_4_30), ENLNG_CB_FN_ADDR(enlng_cb_i64_4_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_0), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_2), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_4), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_6), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_8), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_10), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_12), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_14), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_16), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_18), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_20), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_22), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_24), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_26), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_28), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_5_30), ENLNG_CB_FN_ADDR(enlng_cb_i64_5_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_0), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_2), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_4), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_6), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_8), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_10), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_12), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_14), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_16), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_18), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_20), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_22), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_24), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_26), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_28), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_i64_6_30), ENLNG_CB_FN_ADDR(enlng_cb_i64_6_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_0), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_2), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_4), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_6), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_8), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_10), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_12), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_14), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_16), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_18), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_20), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_22), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_24), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_26), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_28), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p0_30), ENLNG_CB_FN_ADDR(enlng_cb_void_p0_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_0), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_2), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_4), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_6), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_8), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_10), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_12), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_14), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_16), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_18), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_20), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_22), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_24), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_26), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_28), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p1_30), ENLNG_CB_FN_ADDR(enlng_cb_void_p1_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_0), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_2), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_4), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_6), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_8), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_10), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_12), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_14), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_16), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_18), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_20), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_22), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_24), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_26), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_28), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p2_30), ENLNG_CB_FN_ADDR(enlng_cb_void_p2_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_0), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_2), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_4), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_6), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_8), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_10), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_12), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_14), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_16), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_18), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_20), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_22), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_24), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_26), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_28), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p3_30), ENLNG_CB_FN_ADDR(enlng_cb_void_p3_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_0), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_2), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_4), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_6), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_8), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_10), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_12), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_14), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_16), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_18), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_20), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_22), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_24), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_26), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_28), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_void_p4_30), ENLNG_CB_FN_ADDR(enlng_cb_void_p4_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_0), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_2), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_4), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_6), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_8), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_10), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_12), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_14), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_16), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_18), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_20), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_22), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_24), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_26), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_28), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_1_30), ENLNG_CB_FN_ADDR(enlng_cb_f64_1_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_0), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_2), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_4), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_6), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_8), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_10), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_12), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_14), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_16), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_18), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_20), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_22), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_24), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_26), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_28), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_f64_2_30), ENLNG_CB_FN_ADDR(enlng_cb_f64_2_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_0), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_2), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_4), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_6), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_8), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_10), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_12), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_14), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_16), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_18), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_20), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_22), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_24), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_26), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_28), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_f32_1_30), ENLNG_CB_FN_ADDR(enlng_cb_f32_1_31),
+      },
+      {
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_0), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_1),
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_2), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_3),
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_4), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_5),
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_6), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_7),
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_8), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_9),
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_10), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_11),
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_12), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_13),
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_14), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_15),
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_16), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_17),
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_18), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_19),
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_20), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_21),
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_22), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_23),
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_24), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_25),
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_26), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_27),
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_28), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_29),
+          ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_30), ENLNG_CB_FN_ADDR(enlng_cb_ptr_p2_31),
+      },
+  };
+  union {
+    EnlngCbVoidFn fp;
+    void *p;
+  } u;
+  u.p = NULL;
+  u.fp = tbl[(int)kind][slot];
+  return u.p;
+}
+
+static inline bool enlng_cb_parse_type(const char *raw, uint8_t *out) {
+  char norm[64];
+  size_t len = 0;
+  const char *s = raw;
+  while (*s == ' ' || *s == '\t')
+    s++;
+  bool prev_sp = false;
+  for (; *s; s++) {
+    char c = *s;
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      if (!prev_sp && len > 0 && len + 1 < sizeof(norm)) {
+        norm[len++] = ' ';
+        prev_sp = true;
+      }
+    } else if (c == '*') {
+      if (len > 0 && norm[len - 1] != ' ' && len + 1 < sizeof(norm))
+        norm[len++] = ' ';
+      if (len + 1 < sizeof(norm))
+        norm[len++] = '*';
+      prev_sp = false;
+    } else {
+      if (len + 1 < sizeof(norm))
+        norm[len++] = (char)tolower((unsigned char)c);
+      prev_sp = false;
+    }
+  }
+  while (len > 0 && norm[len - 1] == ' ')
+    len--;
+  norm[len] = '\0';
+
+  const char *t = norm;
+  if (strncmp(t, "a ", 2) == 0)
+    t += 2;
+  else if (strncmp(t, "an ", 3) == 0)
+    t += 3;
+
+  if (strcmp(t, "whole number") == 0 || strcmp(t, "i64") == 0 ||
+      strcmp(t, "int64") == 0 || strcmp(t, "int64_t") == 0 ||
+      strcmp(t, "long long") == 0) {
+    *out = ENLNG_FFI_I64;
+    return true;
+  }
+  if (strcmp(t, "small number") == 0 || strcmp(t, "i32") == 0 ||
+      strcmp(t, "int32") == 0 || strcmp(t, "int32_t") == 0 ||
+      strcmp(t, "int") == 0) {
+    *out = ENLNG_FFI_I32;
+    return true;
+  }
+  if (strcmp(t, "unsigned whole number") == 0 || strcmp(t, "u64") == 0 ||
+      strcmp(t, "uint64") == 0 || strcmp(t, "uint64_t") == 0 ||
+      strcmp(t, "unsigned long long") == 0) {
+    *out = ENLNG_FFI_U64;
+    return true;
+  }
+  if (strcmp(t, "number") == 0 || strcmp(t, "decimal") == 0 ||
+      strcmp(t, "f64") == 0 || strcmp(t, "double") == 0) {
+    *out = ENLNG_FFI_F64;
+    return true;
+  }
+  if (strcmp(t, "small float") == 0 || strcmp(t, "f32") == 0 ||
+      strcmp(t, "float") == 0) {
+    *out = ENLNG_FFI_F32;
+    return true;
+  }
+  if (strcmp(t, "boolean") == 0 || strcmp(t, "bool") == 0 ||
+      strcmp(t, "_bool") == 0) {
+    *out = ENLNG_FFI_BOOL;
+    return true;
+  }
+  if (strcmp(t, "text") == 0 || strcmp(t, "cstr") == 0 ||
+      strcmp(t, "const char *") == 0 || strcmp(t, "char *") == 0) {
+    *out = ENLNG_FFI_CSTR;
+    return true;
+  }
+  if (strcmp(t, "pointer") == 0 || strcmp(t, "ptr") == 0 ||
+      strcmp(t, "void *") == 0 || strcmp(t, "const void *") == 0) {
+    *out = ENLNG_FFI_PTR;
+    return true;
+  }
+  if (strcmp(t, "nothing") == 0 || strcmp(t, "void") == 0) {
+    *out = ENLNG_FFI_VOID;
+    return true;
+  }
+  return false;
+}
+
+static inline bool enlng_cb_is_ptr_word(uint8_t t) {
+  if (t == ENLNG_FFI_PTR || t == ENLNG_FFI_I32 || t == ENLNG_FFI_BOOL ||
+      t == ENLNG_FFI_CSTR)
+    return true;
+#if !defined(__i386__) && !defined(_M_IX86)
+  if (t == ENLNG_FFI_I64 || t == ENLNG_FFI_U64)
+    return true;
+#endif
+  return false;
+}
+
+static inline bool enlng_cb_is_i64_word(uint8_t t) {
+  if (t == ENLNG_FFI_I64 || t == ENLNG_FFI_U64)
+    return true;
+#if !defined(__i386__) && !defined(_M_IX86)
+  if (t == ENLNG_FFI_PTR || t == ENLNG_FFI_I32 || t == ENLNG_FFI_BOOL ||
+      t == ENLNG_FFI_CSTR)
+    return true;
+#endif
+  return false;
+}
+
+static inline bool enlng_cb_parse_sig(const char *sig, EnlngCbKind *out_kind,
+                                      uint8_t *out_ret, int *out_argc,
+                                      uint8_t *out_args) {
+  const char *arrow = strstr(sig, "->");
+  if (!arrow)
+    return false;
+  uint8_t ret_type = ENLNG_FFI_VOID;
+  if (!enlng_cb_parse_type(arrow + 2, &ret_type))
+    return false;
+
+  size_t plen = (size_t)(arrow - sig);
+  if (plen >= 256)
+    return false;
+  char pbuf[256];
+  memcpy(pbuf, sig, plen);
+  pbuf[plen] = '\0';
+
+  char *ps = pbuf;
+  while (*ps == ' ' || *ps == '\t')
+    ps++;
+  size_t cur = strlen(ps);
+  while (cur > 0 && (ps[cur - 1] == ' ' || ps[cur - 1] == '\t'))
+    ps[--cur] = '\0';
+  if (cur >= 2 && ps[0] == '(' && ps[cur - 1] == ')') {
+    ps[--cur] = '\0';
+    ps++;
+    while (*ps == ' ' || *ps == '\t')
+      ps++;
+    cur = strlen(ps);
+    while (cur > 0 && (ps[cur - 1] == ' ' || ps[cur - 1] == '\t'))
+      ps[--cur] = '\0';
+  }
+
+  int argc = 0;
+  if (cur > 0) {
+    char *tok = ps;
+    for (;;) {
+      char *comma = strchr(tok, ',');
+      if (comma)
+        *comma = '\0';
+      uint8_t at = ENLNG_FFI_VOID;
+      if (!enlng_cb_parse_type(tok, &at))
+        return false;
+      if (at == ENLNG_FFI_VOID) {
+        if (argc == 0 && !comma) {
+          argc = 0;
+          break;
+        }
+        return false;
+      }
+      if (argc >= 6)
+        return false;
+      out_args[argc++] = at;
+      if (!comma)
+        break;
+      tok = comma + 1;
+    }
+  }
+
+  *out_ret = ret_type;
+  *out_argc = argc;
+
+  if (ret_type == ENLNG_FFI_I32 && argc <= 4) {
+    bool ok = true;
+    for (int i = 0; i < argc; i++)
+      if (!enlng_cb_is_ptr_word(out_args[i]))
+        ok = false;
+    if (ok) {
+      *out_kind = (EnlngCbKind)(ENLNG_CB_I32_P0 + argc);
+      return true;
+    }
+  }
+  if (ret_type == ENLNG_FFI_VOID && argc <= 4) {
+    bool ok = true;
+    for (int i = 0; i < argc; i++)
+      if (!enlng_cb_is_ptr_word(out_args[i]))
+        ok = false;
+    if (ok) {
+      *out_kind = (EnlngCbKind)(ENLNG_CB_VOID_P0 + argc);
+      return true;
+    }
+  }
+  if ((ret_type == ENLNG_FFI_I64 || ret_type == ENLNG_FFI_U64) && argc <= 6) {
+    bool ok = true;
+    for (int i = 0; i < argc; i++)
+      if (!enlng_cb_is_i64_word(out_args[i]))
+        ok = false;
+    if (ok) {
+      *out_kind = (EnlngCbKind)(ENLNG_CB_I64_0 + argc);
+      return true;
+    }
+  }
+  if (ret_type == ENLNG_FFI_F64 && argc == 1 && out_args[0] == ENLNG_FFI_F64) {
+    *out_kind = ENLNG_CB_F64_1;
+    return true;
+  }
+  if (ret_type == ENLNG_FFI_F64 && argc == 2 &&
+      out_args[0] == ENLNG_FFI_F64 && out_args[1] == ENLNG_FFI_F64) {
+    *out_kind = ENLNG_CB_F64_2;
+    return true;
+  }
+  if (ret_type == ENLNG_FFI_F32 && argc == 1 && out_args[0] == ENLNG_FFI_F32) {
+    *out_kind = ENLNG_CB_F32_1;
+    return true;
+  }
+  if (ret_type == ENLNG_FFI_PTR && argc == 2 &&
+      enlng_cb_is_ptr_word(out_args[0]) && enlng_cb_is_ptr_word(out_args[1])) {
+    *out_kind = ENLNG_CB_PTR_P2;
+    return true;
+  }
+  return false;
+}
+
+static inline EnlngVal enlng_builtin_ffi_callback(EnlngVal fn_val,
+                                                  EnlngVal sig_val) {
+  if (fn_val.type != ENLNG_VAL_FUNC || !fn_val.as.fn)
+    enlng_throw("'ffi_callback' needs a function as its first input.");
+  const char *sig = enlng_need_text("ffi_callback", sig_val);
+  if (!enlng_call_hook)
+    enlng_throw("'ffi_callback' is not available here.");
+
+  EnlngCbKind kind = ENLNG_CB_I32_P0;
+  uint8_t ret_type = ENLNG_FFI_VOID;
+  int argc = 0;
+  uint8_t arg_types[6] = {0};
+  if (!enlng_cb_parse_sig(sig, &kind, &ret_type, &argc, arg_types)) {
+    char msg[260];
+    snprintf(msg, sizeof(msg),
+             "ffi_callback: unsupported callback signature '%.160s'.", sig);
+    enlng_throw(msg);
+  }
+
+  int free_slot = -1;
+  for (int i = 0; i < ENLNG_CB_MAX_SLOTS; i++) {
+    if (!enlng_cb_slots[i].active) {
+      free_slot = i;
+      break;
+    }
+  }
+  if (free_slot < 0)
+    enlng_throw("ffi_callback: all 32 callback slots are in use. Free unused callbacks with ffi_callback_free().");
+
+  void *tramp = enlng_cb_get_trampoline(kind, free_slot);
+  EnlngCbSlot *slot = &enlng_cb_slots[free_slot];
+  slot->active = true;
+  slot->fn = fn_val;
+  slot->kind = kind;
+  slot->ret_type = ret_type;
+  slot->argc = argc;
+  for (int i = 0; i < argc; i++)
+    slot->arg_types[i] = arg_types[i];
+  slot->trampoline = tramp;
+  return enlng_make_int((int64_t)(intptr_t)tramp);
+}
+
+static inline EnlngVal enlng_builtin_ffi_callback_free(EnlngVal cb_val) {
+  if (cb_val.type == ENLNG_VAL_NULL)
+    return enlng_make_null();
+  if (cb_val.type != ENLNG_VAL_INT)
+    enlng_throw("ffi_callback_free: needs a callback pointer.");
+  if (cb_val.as.i == 0)
+    return enlng_make_null();
+  void *target = (void *)(intptr_t)cb_val.as.i;
+  for (int i = 0; i < ENLNG_CB_MAX_SLOTS; i++) {
+    if (enlng_cb_slots[i].active && enlng_cb_slots[i].trampoline == target) {
+      enlng_cb_slots[i].active = false;
+      enlng_cb_slots[i].fn = enlng_make_null();
+      enlng_cb_slots[i].trampoline = NULL;
+      return enlng_make_null();
+    }
+  }
+  enlng_throw("ffi_callback_free: pointer is not an active callback.");
+  return enlng_make_null();
+}
+
+#ifndef ENLNG_WAVE1_OS_TTY_INC
+#define ENLNG_WAVE1_OS_TTY_INC
+
+/* =====================================================================
+ * 1. ASYNC-SIGNAL-SAFE OS SIGNALS
+ * ===================================================================== */
+
+#define ENLNG_SIG_IDX_INT   0
+#define ENLNG_SIG_IDX_TERM  1
+#define ENLNG_SIG_BIT_INT   ((sig_atomic_t)1)
+#define ENLNG_SIG_BIT_TERM  ((sig_atomic_t)2)
+
+static EnlngVal enlng_sig_handlers[2] = {
+    {ENLNG_VAL_NULL, {0}},
+    {ENLNG_VAL_NULL, {0}}
+};
+static volatile sig_atomic_t enlng_sig_dispatching = 0;
+
+/*
+ * GC integration note for integrator:
+ * Wire enlng_gc_mark_runtime_roots() into src/enlng_runtime.h (called from
+ * vm_gc() and igc() and enlng_gc_collect_native()) so BOTH FFI callbacks and
+ * registered OS signal handlers remain rooted across garbage collection:
+ *
+ *   static inline void enlng_gc_mark_runtime_roots(void) {
+ *     enlng_gc_mark_ffi_roots();     // from wave1_ffi_runtime.inc
+ *     enlng_gc_mark_signal_roots();  // marks enlng_sig_handlers[0..1]
+ *   }
+ */
+static inline void enlng_gc_mark_signal_roots(void) {
+  for (int i = 0; i < 2; i++) {
+    if (enlng_sig_handlers[i].type == ENLNG_VAL_FUNC) {
+      enlng_gc_mark_val(enlng_sig_handlers[i]);
+    }
+  }
+}
+
+#if defined(_WIN32)
+typedef void (*enlng_c_sig_fn_t)(int);
+typedef enlng_c_sig_fn_t (*enlng_win_signal_fn_t)(int, enlng_c_sig_fn_t);
+static enlng_win_signal_fn_t enlng_ucrt_signal_fn = NULL;
+static int enlng_ucrt_signal_probed = 0;
+
+static inline void enlng_win_probe_ucrt_signal(void) {
+  if (enlng_ucrt_signal_probed)
+    return;
+  enlng_ucrt_signal_probed = 1;
+  HMODULE h = GetModuleHandleA("ucrtbase.dll");
+  if (!h)
+    h = LoadLibraryA("ucrtbase.dll");
+  if (h) {
+    FARPROC fp = GetProcAddress(h, "signal");
+    if (fp)
+      memcpy(&enlng_ucrt_signal_fn, &fp, sizeof(enlng_ucrt_signal_fn));
+  }
+}
+#endif
+
+#if !defined(__EMSCRIPTEN__)
+/* Pure async-signal-safe C handler: ZERO malloc, GC, stdio, or Enlng calls! */
+static void enlng_sig_c_handler(int sig) {
+  if (sig == SIGINT) {
+    enlng_sig_pending_mask |= ENLNG_SIG_BIT_INT;
+  } else if (sig == SIGTERM) {
+    enlng_sig_pending_mask |= ENLNG_SIG_BIT_TERM;
+  }
+#ifdef _WIN32
+  /* Windows resets signal disposition to SIG_DFL on delivery; re-arm safely. */
+  signal(sig, enlng_sig_c_handler);
+  if (enlng_ucrt_signal_fn) {
+    enlng_ucrt_signal_fn(sig, enlng_sig_c_handler);
+  }
+#endif
+}
+#endif
+
+static inline int enlng_sig_parse_name(const char *name, int *out_c_sig,
+                                       sig_atomic_t *out_bit) {
+  if (strcmp(name, "SIGINT") == 0) {
+    *out_c_sig = SIGINT;
+    *out_bit = ENLNG_SIG_BIT_INT;
+    return ENLNG_SIG_IDX_INT;
+  }
+  if (strcmp(name, "SIGTERM") == 0) {
+    *out_c_sig = SIGTERM;
+    *out_bit = ENLNG_SIG_BIT_TERM;
+    return ENLNG_SIG_IDX_TERM;
+  }
+  return -1;
+}
+
+static inline sig_atomic_t enlng_sig_take_pending(void) {
+  if (enlng_sig_pending_mask == 0)
+    return 0;
+#if defined(__EMSCRIPTEN__)
+  sig_atomic_t mask = enlng_sig_pending_mask;
+  enlng_sig_pending_mask = 0;
+  return mask;
+#elif defined(_WIN32)
+  if (sizeof(sig_atomic_t) == sizeof(LONG)) {
+    return (sig_atomic_t)InterlockedExchange(
+        (volatile LONG *)(void *)&enlng_sig_pending_mask, 0);
+  } else {
+    sig_atomic_t mask = enlng_sig_pending_mask;
+    enlng_sig_pending_mask = 0;
+    return mask;
+  }
+#else
+  sigset_t set, oldset;
+  sigemptyset(&set);
+  sigaddset(&set, SIGINT);
+  sigaddset(&set, SIGTERM);
+  sigprocmask(SIG_BLOCK, &set, &oldset);
+  sig_atomic_t mask = enlng_sig_pending_mask;
+  enlng_sig_pending_mask = 0;
+  sigprocmask(SIG_SETMASK, &oldset, NULL);
+  return mask;
+#endif
+}
+
+static inline int enlng_sig_dispatch_pending(void) {
+  if (enlng_sig_dispatching)
+    return 0;
+  if (enlng_sig_pending_mask == 0)
+    return 0;
+  if (!enlng_call_hook)
+    return 0;
+
+  sig_atomic_t mask = enlng_sig_take_pending();
+  if (mask == 0)
+    return 0;
+
+  int count = 0;
+  enlng_sig_dispatching = 1;
+  if (enlng_try_stack.eg_depth < ENLNG_MAX_TRY) {
+    int slot = enlng_try_stack.eg_depth++;
+    int saved_trace = enlng_trace_depth();
+    if (setjmp(enlng_try_stack.eg_jb[slot]) == 0) {
+      for (int idx = 0; idx < 2; idx++) {
+        sig_atomic_t bit = (sig_atomic_t)(1 << idx);
+        if ((mask & bit) && enlng_sig_handlers[idx].type == ENLNG_VAL_FUNC) {
+          enlng_call_hook(enlng_sig_handlers[idx], 0, NULL);
+          count++;
+        }
+      }
+      enlng_try_stack.eg_depth = slot;
+    } else {
+      enlng_try_stack.eg_depth = slot;
+      enlng_trace_restore(saved_trace);
+      enlng_sig_dispatching = 0;
+      enlng_throw(enlng_try_stack.eg_msg);
+    }
+  } else {
+    for (int idx = 0; idx < 2; idx++) {
+      sig_atomic_t bit = (sig_atomic_t)(1 << idx);
+      if ((mask & bit) && enlng_sig_handlers[idx].type == ENLNG_VAL_FUNC) {
+        enlng_call_hook(enlng_sig_handlers[idx], 0, NULL);
+        count++;
+      }
+    }
+  }
+  enlng_sig_dispatching = 0;
+  return count;
+}
+
+static inline EnlngVal enlng_builtin_on_signal(EnlngVal sig_name_val,
+                                               EnlngVal fn_val) {
+  const char *name = enlng_need_text("on_signal", sig_name_val);
+  int c_sig = 0;
+  sig_atomic_t bit = 0;
+  int idx = enlng_sig_parse_name(name, &c_sig, &bit);
+  if (idx < 0) {
+    char msg[160];
+    snprintf(msg, sizeof(msg),
+             "'on_signal' does not know signal '%.64s'. Use \"SIGINT\" or \"SIGTERM\".",
+             name);
+    enlng_throw(msg);
+  }
+  if (fn_val.type != ENLNG_VAL_FUNC && fn_val.type != ENLNG_VAL_NULL) {
+    enlng_throw("'on_signal' needs a function or null as the second argument.");
+  }
+
+  if (fn_val.type == ENLNG_VAL_NULL) {
+    enlng_sig_handlers[idx] = enlng_make_null();
+#if !defined(__EMSCRIPTEN__)
+    enlng_sig_pending_mask &= ~bit;
+#if defined(_WIN32)
+    signal(c_sig, SIG_DFL);
+    enlng_win_probe_ucrt_signal();
+    if (enlng_ucrt_signal_fn)
+      enlng_ucrt_signal_fn(c_sig, SIG_DFL);
+#else
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(c_sig, &sa, NULL);
+#endif
+#else
+    (void)c_sig;
+    (void)bit;
+#endif
+  } else {
+    enlng_sig_handlers[idx] = fn_val;
+#if !defined(__EMSCRIPTEN__)
+#if defined(_WIN32)
+    enlng_win_probe_ucrt_signal();
+    if (enlng_ucrt_signal_fn)
+      enlng_ucrt_signal_fn(c_sig, enlng_sig_c_handler);
+    if (signal(c_sig, enlng_sig_c_handler) == SIG_ERR) {
+      enlng_sig_handlers[idx] = enlng_make_null();
+      enlng_throw("'on_signal' could not install the signal handler.");
+    }
+#else
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = enlng_sig_c_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* SA_RESTART=0 so blocking reads/polls wake cleanly */
+    if (sigaction(c_sig, &sa, NULL) != 0) {
+      enlng_sig_handlers[idx] = enlng_make_null();
+      enlng_throw("'on_signal' could not install the signal handler.");
+    }
+#endif
+#endif
+  }
+  return enlng_make_null();
+}
+
+static inline EnlngVal enlng_builtin_poll_signals(void) {
+  return enlng_make_int((int64_t)enlng_sig_dispatch_pending());
+}
+
+/* =====================================================================
+ * 2. CROSS-PLATFORM RAW TTY
+ * ===================================================================== */
+
+#if defined(_WIN32)
+static bool enlng_tty_raw_active = false;
+static bool enlng_tty_atexit_reg = false;
+static DWORD enlng_tty_saved_in_mode = 0;
+#elif !defined(__EMSCRIPTEN__)
+static bool enlng_tty_raw_active = false;
+static bool enlng_tty_atexit_reg = false;
+static struct termios enlng_tty_saved_termios;
+#endif
+
+static inline bool enlng_tty_check_terminal(void) {
+#if defined(__EMSCRIPTEN__)
+  return false;
+#elif defined(_WIN32)
+  if (!_isatty(0))
+    return false;
+  HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+  if (!hIn || hIn == INVALID_HANDLE_VALUE)
+    return false;
+  DWORD mode = 0;
+  return GetConsoleMode(hIn, &mode) != 0;
+#else
+  return isatty(STDIN_FILENO) != 0;
+#endif
+}
+
+static void enlng_tty_restore_raw(void) {
+#if defined(_WIN32)
+  if (!enlng_tty_raw_active)
+    return;
+  HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+  if (hIn && hIn != INVALID_HANDLE_VALUE)
+    SetConsoleMode(hIn, enlng_tty_saved_in_mode);
+  enlng_tty_raw_active = false;
+#elif !defined(__EMSCRIPTEN__)
+  if (!enlng_tty_raw_active)
+    return;
+  tcsetattr(STDIN_FILENO, TCSAFLUSH, &enlng_tty_saved_termios);
+  enlng_tty_raw_active = false;
+#endif
+}
+
+static inline EnlngVal enlng_builtin_tty_is_terminal(void) {
+  return enlng_make_bool(enlng_tty_check_terminal());
+}
+
+static inline EnlngVal enlng_builtin_tty_size(void) {
+  int64_t cols = 80;
+  int64_t rows = 24;
+#if defined(_WIN32)
+  HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+  if (hOut && hOut != INVALID_HANDLE_VALUE) {
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (GetConsoleScreenBufferInfo(hOut, &csbi)) {
+      int64_t c = (int64_t)(csbi.srWindow.Right - csbi.srWindow.Left + 1);
+      int64_t r = (int64_t)(csbi.srWindow.Bottom - csbi.srWindow.Top + 1);
+      if (c > 0) cols = c;
+      if (r > 0) rows = r;
+    }
+  }
+#elif !defined(__EMSCRIPTEN__)
+  struct winsize ws;
+  memset(&ws, 0, sizeof(ws));
+  if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 ||
+      ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0) {
+    if (ws.ws_col > 0) cols = (int64_t)ws.ws_col;
+    if (ws.ws_row > 0) rows = (int64_t)ws.ws_row;
+  }
+#endif
+  EnlngVal m = enlng_make_map(enlng_map_create());
+  enlng_map_set(m, "cols", enlng_make_int(cols));
+  enlng_map_set(m, "rows", enlng_make_int(rows));
+  return m;
+}
+
+static inline EnlngVal enlng_builtin_tty_raw_begin(void) {
+#if defined(__EMSCRIPTEN__)
+  return enlng_make_bool(false);
+#elif defined(_WIN32)
+  if (!enlng_tty_check_terminal())
+    return enlng_make_bool(false);
+  if (enlng_tty_raw_active)
+    return enlng_make_bool(true);
+  HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+  DWORD mode = 0;
+  if (!GetConsoleMode(hIn, &mode))
+    return enlng_make_bool(false);
+  enlng_tty_saved_in_mode = mode;
+  DWORD raw = mode & ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT |
+                              ENABLE_PROCESSED_INPUT);
+  if (!SetConsoleMode(hIn, raw))
+    return enlng_make_bool(false);
+  enlng_tty_raw_active = true;
+  if (!enlng_tty_atexit_reg) {
+    atexit(enlng_tty_restore_raw);
+    enlng_tty_atexit_reg = true;
+  }
+  return enlng_make_bool(true);
+#else
+  if (!enlng_tty_check_terminal())
+    return enlng_make_bool(false);
+  if (enlng_tty_raw_active)
+    return enlng_make_bool(true);
+  struct termios raw;
+  if (tcgetattr(STDIN_FILENO, &enlng_tty_saved_termios) != 0)
+    return enlng_make_bool(false);
+  raw = enlng_tty_saved_termios;
+  raw.c_iflag &= ~(tcflag_t)(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+  raw.c_oflag &= ~(tcflag_t)(OPOST);
+  raw.c_cflag |= (tcflag_t)(CS8);
+  raw.c_lflag &= ~(tcflag_t)(ECHO | ICANON | IEXTEN | ISIG);
+  raw.c_cc[VMIN] = 0;
+  raw.c_cc[VTIME] = 0;
+  if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0)
+    return enlng_make_bool(false);
+  enlng_tty_raw_active = true;
+  if (!enlng_tty_atexit_reg) {
+    atexit(enlng_tty_restore_raw);
+    enlng_tty_atexit_reg = true;
+  }
+  return enlng_make_bool(true);
+#endif
+}
+
+static inline EnlngVal enlng_builtin_tty_raw_end(void) {
+#if defined(__EMSCRIPTEN__)
+  return enlng_make_bool(false);
+#else
+  if (!enlng_tty_raw_active)
+    return enlng_make_bool(false);
+  enlng_tty_restore_raw();
+  return enlng_make_bool(true);
+#endif
+}
+
+static inline int enlng_tty_cp_to_utf8(uint32_t cp, char out[8]) {
+  if (cp < 0x80u) {
+    out[0] = (char)cp;
+    out[1] = '\0';
+    return 1;
+  }
+  if (cp < 0x800u) {
+    out[0] = (char)(0xC0u | (cp >> 6));
+    out[1] = (char)(0x80u | (cp & 0x3Fu));
+    out[2] = '\0';
+    return 2;
+  }
+  if (cp < 0x10000u) {
+    out[0] = (char)(0xE0u | (cp >> 12));
+    out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+    out[2] = (char)(0x80u | (cp & 0x3Fu));
+    out[3] = '\0';
+    return 3;
+  }
+  if (cp <= 0x10FFFFu) {
+    out[0] = (char)(0xF0u | (cp >> 18));
+    out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+    out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+    out[3] = (char)(0x80u | (cp & 0x3Fu));
+    out[4] = '\0';
+    return 4;
+  }
+  out[0] = '\0';
+  return 0;
+}
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+static inline int enlng_tty_posix_poll_read(int fd, int timeout_ms, uint8_t *out) {
+  struct pollfd pfd;
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  int pr = poll(&pfd, 1, timeout_ms);
+  if (pr <= 0)
+    return pr;
+  if (!(pfd.revents & POLLIN))
+    return 0;
+  ssize_t nr = read(fd, out, 1);
+  return nr == 1 ? 1 : 0;
+}
+#endif
+
+static inline EnlngVal enlng_builtin_tty_read_key(EnlngVal timeout_val) {
+  int64_t timeout_ms = enlng_need_whole("tty_read_key", timeout_val);
+  if (timeout_ms < 0)
+    enlng_throw("'tty_read_key' timeout_ms cannot be negative.");
+#if defined(__EMSCRIPTEN__)
+  return enlng_make_null();
+#elif defined(_WIN32)
+  if (!enlng_tty_check_terminal())
+    return enlng_make_null();
+  HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+  DWORD start_tick = GetTickCount();
+  DWORD total_ms = timeout_ms > 0x7FFFFFFFLL ? 0x7FFFFFFFu : (DWORD)timeout_ms;
+  for (;;) {
+    DWORD elapsed = GetTickCount() - start_tick;
+    DWORD rem = (elapsed >= total_ms) ? 0u : (total_ms - elapsed);
+    DWORD wr = WaitForSingleObject(hIn, rem);
+    if (wr != WAIT_OBJECT_0)
+      return enlng_make_null();
+    DWORD nread = 0;
+    INPUT_RECORD rec;
+    if (!ReadConsoleInputW(hIn, &rec, 1, &nread) || nread == 0)
+      return enlng_make_null();
+    if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown)
+      continue;
+    WORD vk = rec.Event.KeyEvent.wVirtualKeyCode;
+    switch (vk) {
+    case VK_UP:     return enlng_make_string("UP");
+    case VK_DOWN:   return enlng_make_string("DOWN");
+    case VK_LEFT:   return enlng_make_string("LEFT");
+    case VK_RIGHT:  return enlng_make_string("RIGHT");
+    case VK_RETURN: return enlng_make_string("ENTER");
+    case VK_ESCAPE: return enlng_make_string("ESC");
+    case VK_BACK:   return enlng_make_string("BACKSPACE");
+    case VK_TAB:    return enlng_make_string("TAB");
+    case VK_HOME:   return enlng_make_string("HOME");
+    case VK_END:    return enlng_make_string("END");
+    case VK_DELETE: return enlng_make_string("DELETE");
+    case VK_PRIOR:  return enlng_make_string("PAGE_UP");
+    case VK_NEXT:   return enlng_make_string("PAGE_DOWN");
+    default: break;
+    }
+    WCHAR wc = rec.Event.KeyEvent.uChar.UnicodeChar;
+    if (wc == 0)
+      continue;
+    uint32_t cp = (uint32_t)wc;
+    if (wc >= 0xD800u && wc <= 0xDBFFu) {
+      DWORD n2 = 0;
+      INPUT_RECORD rec2;
+      if (PeekConsoleInputW(hIn, &rec2, 1, &n2) && n2 == 1 &&
+          rec2.EventType == KEY_EVENT && rec2.Event.KeyEvent.bKeyDown &&
+          rec2.Event.KeyEvent.uChar.UnicodeChar >= 0xDC00u &&
+          rec2.Event.KeyEvent.uChar.UnicodeChar <= 0xDFFFu) {
+        ReadConsoleInputW(hIn, &rec2, 1, &n2);
+        cp = 0x10000u + (((uint32_t)(wc - 0xD800u) << 10) |
+                         (uint32_t)(rec2.Event.KeyEvent.uChar.UnicodeChar - 0xDC00u));
+      }
+    }
+    char u8[8];
+    int nbytes = enlng_tty_cp_to_utf8(cp, u8);
+    if (nbytes > 0)
+      return enlng_make_string_len(u8, (size_t)nbytes);
+  }
+#else
+  if (!enlng_tty_check_terminal())
+    return enlng_make_null();
+  int tms = timeout_ms > 2147483647LL ? 2147483647 : (int)timeout_ms;
+  uint8_t c = 0;
+  if (enlng_tty_posix_poll_read(STDIN_FILENO, tms, &c) <= 0)
+    return enlng_make_null();
+  if (c == '\r' || c == '\n')
+    return enlng_make_string("ENTER");
+  if (c == '\t')
+    return enlng_make_string("TAB");
+  if (c == 127 || c == 8)
+    return enlng_make_string("BACKSPACE");
+  if (c == 0x1B) {
+    uint8_t c2 = 0;
+    if (enlng_tty_posix_poll_read(STDIN_FILENO, 20, &c2) <= 0)
+      return enlng_make_string("ESC");
+    if (c2 == '[') {
+      uint8_t seq[16];
+      int slen = 0;
+      while (slen < 15) {
+        uint8_t ch = 0;
+        if (enlng_tty_posix_poll_read(STDIN_FILENO, 20, &ch) <= 0)
+          break;
+        seq[slen++] = ch;
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '~')
+          break;
+      }
+      if (slen == 1) {
+        if (seq[0] == 'A') return enlng_make_string("UP");
+        if (seq[0] == 'B') return enlng_make_string("DOWN");
+        if (seq[0] == 'C') return enlng_make_string("RIGHT");
+        if (seq[0] == 'D') return enlng_make_string("LEFT");
+        if (seq[0] == 'H') return enlng_make_string("HOME");
+        if (seq[0] == 'F') return enlng_make_string("END");
+      } else if (slen >= 2 && seq[slen - 1] == '~') {
+        if (seq[0] == '1' || seq[0] == '7') return enlng_make_string("HOME");
+        if (seq[0] == '3') return enlng_make_string("DELETE");
+        if (seq[0] == '4' || seq[0] == '8') return enlng_make_string("END");
+        if (seq[0] == '5') return enlng_make_string("PAGE_UP");
+        if (seq[0] == '6') return enlng_make_string("PAGE_DOWN");
+      }
+      return enlng_make_string("ESC");
+    }
+    if (c2 == 'O') {
+      uint8_t c3 = 0;
+      if (enlng_tty_posix_poll_read(STDIN_FILENO, 20, &c3) > 0) {
+        if (c3 == 'A') return enlng_make_string("UP");
+        if (c3 == 'B') return enlng_make_string("DOWN");
+        if (c3 == 'C') return enlng_make_string("RIGHT");
+        if (c3 == 'D') return enlng_make_string("LEFT");
+        if (c3 == 'H') return enlng_make_string("HOME");
+        if (c3 == 'F') return enlng_make_string("END");
+      }
+      return enlng_make_string("ESC");
+    }
+    return enlng_make_string("ESC");
+  }
+  char u8[8];
+  u8[0] = (char)c;
+  int need = 1;
+  if ((c & 0xE0u) == 0xC0u) need = 2;
+  else if ((c & 0xF0u) == 0xE0u) need = 3;
+  else if ((c & 0xF8u) == 0xF0u) need = 4;
+  int got = 1;
+  while (got < need) {
+    uint8_t cont = 0;
+    if (enlng_tty_posix_poll_read(STDIN_FILENO, 20, &cont) <= 0)
+      break;
+    u8[got++] = (char)cont;
+  }
+  u8[got] = '\0';
+  return enlng_make_string_len(u8, (size_t)got);
+#endif
+}
+
+#endif /* ENLNG_WAVE1_OS_TTY_INC */
+
+static inline void enlng_gc_mark_runtime_roots(void) {
+  for (int i = 0; i < enlng_gc_nextra; i++)
+    enlng_gc_mark_val(enlng_gc_extra[i]);
+  enlng_gc_mark_ffi_roots();
+  enlng_gc_mark_signal_roots();
 }
 
 /* --- Bytes ------------------------------------------------------------- */
@@ -9118,6 +17201,20 @@ static inline EnlngVal enlng_builtin_run_together(EnlngVal fns) {
   X(bytes_from_hex, 1) X(bytes_to_base64, 1) X(bytes_from_base64, 1)          \
   X(random_bytes, 1) X(hmac_sha256, 2) X(pbkdf2_sha256, 4) X(secure_equal, 2) \
   X(crc32, 1)                                                                 \
+  X(sha512, 1) X(blake2b, 3)                                                  \
+  X(aes256_gcm_encrypt, 4) X(aes256_gcm_decrypt, 4)                           \
+  X(chacha20_poly1305_encrypt, 4) X(chacha20_poly1305_decrypt, 4)             \
+  X(x25519_keypair, 0) X(x25519_shared, 2)                                    \
+  X(ed25519_keypair, 0) X(ed25519_sign, 2) X(ed25519_verify, 3)               \
+  X(argon2id, 6)                                                              \
+  X(deflate_compress, 1) X(deflate_decompress, 1)                             \
+  X(gzip_compress, 1) X(gzip_decompress, 1)                                   \
+  X(zip_create, 2) X(zip_list, 1) X(zip_read, 2)                              \
+  X(parse_toml, 1) X(to_toml, 1) X(parse_yaml, 1)                             \
+  X(on_signal, 2) X(poll_signals, 0)                                          \
+  X(tty_is_terminal, 0) X(tty_size, 0) X(tty_raw_begin, 0)                    \
+  X(tty_raw_end, 0) X(tty_read_key, 1)                                        \
+  ENLNG_FFI_V2_BUILTINS(X)                                                    \
   X(net_listen, 1) X(net_accept, 1) X(net_connect, 2) X(net_send, 2)          \
   X(net_receive, 1) X(net_close, 1) X(net_set_timeout, 2) X(net_poll, 2)      \
   X(udp_open, 1) X(udp_send, 4) X(udp_recv, 2) X(udp_close, 1)                \
@@ -9179,6 +17276,7 @@ static inline int enlng_builtin_arity(const char *name) {
 #define ENLNG_BI_ARGS3 a[0], a[1], a[2]
 #define ENLNG_BI_ARGS4 a[0], a[1], a[2], a[3]
 #define ENLNG_BI_ARGS5 a[0], a[1], a[2], a[3], a[4]
+#define ENLNG_BI_ARGS6 a[0], a[1], a[2], a[3], a[4], a[5]
 #define ENLNG_BI_CALL(nm, n)                                                  \
   if (strcmp(name, #nm) == 0)                                                 \
     return enlng_builtin_##nm(ENLNG_BI_ARGS##n);

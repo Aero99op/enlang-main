@@ -1913,9 +1913,17 @@ static ASTNode *parse_comparison(Parser *p) {
       } else if (tok_is(k1, "small") && tok_is(peek(p, 2), "number")) {
         kind = "small number";
         words = 2;
+      } else if (tok_is(k1, "small") && tok_is(peek(p, 2), "float")) {
+        kind = "small float";
+        words = 2;
+      } else if (tok_is(k1, "unsigned") && tok_is(peek(p, 2), "whole") &&
+                 tok_is(peek(p, 3), "number")) {
+        kind = "unsigned whole number";
+        words = 3;
       } else if (tok_is(k1, "number") || tok_is(k1, "decimal") ||
                  tok_is(k1, "list") || tok_is(k1, "map") ||
-                 tok_is(k1, "pointer") ||
+                 tok_is(k1, "pointer") || tok_is(k1, "boolean") ||
+                 tok_is(k1, "bytes") ||
                  k1->type == ENLNG_TOKEN_FUNCTION ||
                  (k1->text && strcmp(k1->text, "text") == 0)) {
         kind = k1->type == ENLNG_TOKEN_FUNCTION ? "function" : k1->text;
@@ -2790,15 +2798,35 @@ static ASTNode *parse_choose_by_value(Parser *p) {
   return first;
 }
 
-/* Parse a C FFI kind phrase: [a|an] (whole number | small number | number |
- * decimal | text | pointer). Returns true and sets out_type / out_kind_str. */
+/* Parse a C FFI kind phrase: [a|an] (whole number | i64 | small number | i32 |
+ * number | decimal | f64 | small float | f32 | unsigned whole number | u64 |
+ * boolean | bool | text | cstr | pointer | ptr | nothing | void).
+ * Returns true and sets out_type / out_kind_str. */
 static bool parse_ffi_kind(Parser *p, uint8_t *out_type,
                            const char **out_kind_str) {
   if (oop_is_ident(peek(p, 0), "a") || oop_is_ident(peek(p, 0), "an"))
     advance(p);
+  if (check(p, ENLNG_TOKEN_NULL)) {
+    advance(p);
+    *out_type = ENLNG_FFI_VOID;
+    *out_kind_str = "nothing";
+    return true;
+  }
   Token *k1 = peek(p, 0);
+  if (tok_is(k1, "void")) {
+    advance(p);
+    *out_type = ENLNG_FFI_VOID;
+    *out_kind_str = "nothing";
+    return true;
+  }
   if (tok_is(k1, "whole") && tok_is(peek(p, 1), "number")) {
     advance(p);
+    advance(p);
+    *out_type = ENLNG_FFI_I64;
+    *out_kind_str = "whole number";
+    return true;
+  }
+  if (tok_is(k1, "i64")) {
     advance(p);
     *out_type = ENLNG_FFI_I64;
     *out_kind_str = "whole number";
@@ -2811,7 +2839,47 @@ static bool parse_ffi_kind(Parser *p, uint8_t *out_type,
     *out_kind_str = "small number";
     return true;
   }
-  if (tok_is(k1, "number")) {
+  if (tok_is(k1, "i32")) {
+    advance(p);
+    *out_type = ENLNG_FFI_I32;
+    *out_kind_str = "small number";
+    return true;
+  }
+  if (tok_is(k1, "small") && tok_is(peek(p, 1), "float")) {
+    advance(p);
+    advance(p);
+    *out_type = ENLNG_FFI_F32;
+    *out_kind_str = "small float";
+    return true;
+  }
+  if (tok_is(k1, "f32")) {
+    advance(p);
+    *out_type = ENLNG_FFI_F32;
+    *out_kind_str = "small float";
+    return true;
+  }
+  if (tok_is(k1, "unsigned") && tok_is(peek(p, 1), "whole") &&
+      tok_is(peek(p, 2), "number")) {
+    advance(p);
+    advance(p);
+    advance(p);
+    *out_type = ENLNG_FFI_U64;
+    *out_kind_str = "unsigned whole number";
+    return true;
+  }
+  if (tok_is(k1, "u64")) {
+    advance(p);
+    *out_type = ENLNG_FFI_U64;
+    *out_kind_str = "unsigned whole number";
+    return true;
+  }
+  if (tok_is(k1, "boolean") || tok_is(k1, "bool")) {
+    advance(p);
+    *out_type = ENLNG_FFI_BOOL;
+    *out_kind_str = "boolean";
+    return true;
+  }
+  if (tok_is(k1, "number") || tok_is(k1, "f64")) {
     advance(p);
     *out_type = ENLNG_FFI_F64;
     *out_kind_str = "number";
@@ -2823,13 +2891,13 @@ static bool parse_ffi_kind(Parser *p, uint8_t *out_type,
     *out_kind_str = "decimal";
     return true;
   }
-  if (tok_is(k1, "text")) {
+  if (tok_is(k1, "text") || tok_is(k1, "cstr")) {
     advance(p);
     *out_type = ENLNG_FFI_CSTR;
     *out_kind_str = "text";
     return true;
   }
-  if (tok_is(k1, "pointer")) {
+  if (tok_is(k1, "pointer") || tok_is(k1, "ptr")) {
     advance(p);
     *out_type = ENLNG_FFI_PTR;
     *out_kind_str = "pointer";
@@ -2983,10 +3051,12 @@ static ASTNode *parse_ffi_function(Parser *p, char *name, ParamList *pl,
       }
       uint8_t ftype = 0;
       const char *kind_str = NULL;
-      if (!parse_ffi_kind(p, &ftype, &kind_str)) {
+      if (!parse_ffi_kind(p, &ftype, &kind_str) || ftype == ENLNG_FFI_VOID) {
         set_error(p,
-                  "Expected a C type ('whole number', 'small number', "
-                  "'number', 'decimal', 'text', or 'pointer').",
+                  "Expected a C type ('whole number'/'i64', 'small number'/'i32', "
+                  "'number'/'decimal'/'f64', 'small float'/'f32', "
+                  "'unsigned whole number'/'u64', 'boolean'/'bool', "
+                  "'text'/'cstr', or 'pointer'/'ptr').",
                   peek(p, 0)->line);
         break;
       }
@@ -3019,19 +3089,16 @@ static ASTNode *parse_ffi_function(Parser *p, char *name, ParamList *pl,
         break;
       }
       has_give = true;
-      if (match(p, ENLNG_TOKEN_NULL)) {
-        ret_type = ENLNG_FFI_VOID;
-      } else if (tok_is(peek(p, 0), "void")) {
-        advance(p);
-        ret_type = ENLNG_FFI_VOID;
-      } else {
+      {
         uint8_t rtype = 0;
         const char *rkind = NULL;
         if (!parse_ffi_kind(p, &rtype, &rkind)) {
           set_error(p,
-                    "Expected a C return type ('whole number', 'small number', "
-                    "'number', 'decimal', 'text', 'pointer', 'nothing', or "
-                    "'void') after 'give'.",
+                    "Expected a C return type ('whole number'/'i64', "
+                    "'small number'/'i32', 'number'/'decimal'/'f64', "
+                    "'small float'/'f32', 'unsigned whole number'/'u64', "
+                    "'boolean'/'bool', 'text'/'cstr', 'pointer'/'ptr', "
+                    "'nothing', or 'void') after 'give'.",
                     peek(p, 0)->line);
           break;
         }
@@ -4445,7 +4512,7 @@ static void frozen_check_block(Parser *p, ASTNode **stmts, int count,
                          n->as.repeat_times.body_count, f);
       break;
     case AST_FUNCTION: {
-      FrozenSet inner = {0, 0, 0};
+      FrozenSet inner = {0, 0, 0, false};
       frozen_check_block(p, n->as.func_def.body, n->as.func_def.body_count,
                          &inner);
       free(inner.names);
@@ -4853,7 +4920,7 @@ static ASTNode *parser_parse_program_inner(Parser *p) {
   }
 
   if (!p->has_error) {
-    FrozenSet top = {0, 0, 0};
+    FrozenSet top = {0, 0, 0, false};
     frozen_check_block(p, prog->as.program.statements, prog->as.program.count,
                        &top);
     free(top.names);
@@ -5116,30 +5183,55 @@ static bool kind_fits(const char *have, const char *want) {
   if (strcmp(want, "number") == 0)
     return strcmp(have, "whole number") == 0 ||
            strcmp(have, "small number") == 0 ||
-           strcmp(have, "decimal") == 0;
+           strcmp(have, "unsigned whole number") == 0 ||
+           strcmp(have, "decimal") == 0 ||
+           strcmp(have, "small float") == 0;
   if (strcmp(want, "whole number") == 0)
     return strcmp(have, "whole number") == 0 ||
-           strcmp(have, "small number") == 0;
+           strcmp(have, "small number") == 0 ||
+           strcmp(have, "unsigned whole number") == 0;
   if (strcmp(want, "small number") == 0)
     return strcmp(have, "small number") == 0 ||
            strcmp(have, "whole number") == 0;
+  if (strcmp(want, "unsigned whole number") == 0)
+    return strcmp(have, "unsigned whole number") == 0 ||
+           strcmp(have, "whole number") == 0 ||
+           strcmp(have, "small number") == 0;
+  if (strcmp(want, "small float") == 0)
+    return strcmp(have, "small float") == 0 ||
+           strcmp(have, "decimal") == 0 ||
+           strcmp(have, "whole number") == 0 ||
+           strcmp(have, "small number") == 0;
+  if (strcmp(want, "boolean") == 0)
+    return strcmp(have, "boolean") == 0 ||
+           strcmp(have, "true/false") == 0;
   if (strcmp(want, "pointer") == 0)
     return strcmp(have, "pointer") == 0 ||
-           strcmp(have, "whole number") == 0;
+           strcmp(have, "whole number") == 0 ||
+           strcmp(have, "small number") == 0 ||
+           strcmp(have, "unsigned whole number") == 0 ||
+           strcmp(have, "bytes") == 0;
   return strcmp(have, want) == 0;
 }
 
 static const char *kind_words(const char *kind) {
-  if (strcmp(kind, "text") == 0 || strcmp(kind, "true/false") == 0)
+  if (strcmp(kind, "text") == 0 || strcmp(kind, "true/false") == 0 ||
+      strcmp(kind, "bytes") == 0)
     return kind;
   if (strcmp(kind, "whole number") == 0)
     return "a whole number";
   if (strcmp(kind, "small number") == 0)
     return "a small number";
+  if (strcmp(kind, "unsigned whole number") == 0)
+    return "an unsigned whole number";
   if (strcmp(kind, "number") == 0)
     return "a number";
   if (strcmp(kind, "decimal") == 0)
     return "a decimal";
+  if (strcmp(kind, "small float") == 0)
+    return "a small float";
+  if (strcmp(kind, "boolean") == 0)
+    return "a boolean";
   if (strcmp(kind, "list") == 0)
     return "a list";
   if (strcmp(kind, "map") == 0)
