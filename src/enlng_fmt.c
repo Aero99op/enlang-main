@@ -113,7 +113,8 @@ static bool fmt_unary_minus_ctx(const FmtBuf *out) {
         "when",   "if",     "otherwise", "else", "and",  "or",      "not",
         "is",     "than",   "plus",  "minus",   "times","mod",     "modulo",
         "show",   "display","print", "check",   "fail", "at",      "in",
-        "with",   "while",  "until", "repeat",  "for",  "divided", "multiplied"};
+        "with",   "while",  "until", "repeat",  "for",  "divided", "multiplied",
+        "await",  "wait"};
     for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++) {
       if (fmt_last_word_is(out->s, n, kw[i]))
         return true;

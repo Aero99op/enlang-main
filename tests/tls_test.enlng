@@ -1,0 +1,349 @@
+type enlng
+
+# Wave 2 Milestone 4 Verification Suite:
+# Real TLS 1.3 / 1.2 Server & Client + HTTPS via Dynamic OpenSSL + Schannel
+
+function rm_tree with p:
+    when p is null:
+        give null
+    when not file_exists(p) and not is_folder(p):
+        give null
+    when is_folder(p):
+        remember items as list_folder(p)
+        for each item in items:
+            rm_tree(path_join(p, item))
+        delete_file(p)
+        give null
+    delete_file(p)
+    give null
+
+function make_temp_dir:
+    remember base as env("TMPDIR")
+    when base is null or len(base) is 0:
+        base = env("TEMP")
+    when base is null or len(base) is 0:
+        base = env("TMP")
+    when base is null or len(base) is 0:
+        when os_name() is "windows":
+            base = current_folder()
+        otherwise:
+            base = "/tmp"
+    remember d as path_join(base, "enlng_tls_test_" + uuid())
+    check that make_folder(d) is true
+    give d
+
+function find_openssl_bin:
+    remember candidates as ["openssl"]
+    when os_name() is "windows":
+        candidates = [
+            "C:\\Program Files\\Git\\mingw64\\bin\\openssl.exe",
+            "C:\\Program Files\\Git\\usr\\bin\\openssl.exe",
+            "C:\\Program Files\\OpenSSL-Win64\\bin\\openssl.exe",
+            "C:\\Program Files (x86)\\OpenSSL-Win32\\bin\\openssl.exe",
+            "openssl"
+        ]
+    for each cand in candidates:
+        when cand is "openssl" or file_exists(cand):
+            try:
+                remember r as exec_process([cand, "version"], "")
+                when r["code"] is 0:
+                    give cand
+            on error as err:
+                # try next candidate
+                remember ignored as err
+    fail "Could not locate working openssl CLI binary to generate ephemeral test cert."
+
+function generate_self_signed_pem with dir:
+    remember ossl as find_openssl_bin()
+    remember cnf_path as path_join(dir, "openssl.cnf")
+    remember cert_path as path_join(dir, "cert.pem")
+    remember key_path as path_join(dir, "key.pem")
+    remember cnf_body as "[req]\ndistinguished_name = req_distinguished_name\nx509_extensions = v3_req\nprompt = no\n\n[req_distinguished_name]\nCN = localhost\n\n[v3_req]\nsubjectAltName = @alt_names\n\n[alt_names]\nDNS.1 = localhost\nIP.1 = 127.0.0.1\n"
+    write_file(cnf_path, cnf_body)
+    remember res as exec_process([
+        ossl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", key_path, "-out", cert_path,
+        "-days", "1", "-config", cnf_path, "-extensions", "v3_req"
+    ], "")
+    when res["code"] is not equal to 0:
+        fail "openssl req failed: " + res["stderr"]
+    check that file_exists(cert_path) is true
+    check that file_exists(key_path) is true
+    give {"cert": cert_path, "key": key_path}
+
+function tls_echo_server_once with srv:
+    remember c as tls_accept(srv)
+    try:
+        remember pinfo as tls_peer_info(c)
+        check that starts_with(pinfo["protocol"], "TLSv1.") is true
+        check that len(pinfo["cipher"]) > 0
+
+        # Message 1: text echo
+        remember b1 as tls_recv(c, 4096)
+        check that type_of(b1) is "bytes"
+        check that bytes_to_text(b1) is "hello-tls-world"
+        remember w1 as tls_send(c, "ack:" + bytes_to_text(b1))
+        check that w1 is 19
+
+        # Message 2: binary bytes with embedded NUL and high bytes
+        remember b2 as tls_recv(c, 4096)
+        check that bytes_len(b2) is 6
+        check that bytes_to_hex(b2) is "00ff1020fe7f"
+        remember w2 as tls_send(c, b2)
+        check that w2 is 6
+
+        # Expect clean EOF after client closes
+        remember eof as tls_recv(c, 1024)
+        check that bytes_len(eof) is 0
+    on error as err:
+        tls_close(c)
+        fail err
+    check that tls_close(c) is true
+    give "srv-ok"
+
+function tls_echo_client_once with port:
+    remember c as tls_connect("127.0.0.1", port, {"verify": false, "sni": "localhost", "timeout_ms": 5000})
+    try:
+        remember pinfo as tls_peer_info(c)
+        check that starts_with(pinfo["protocol"], "TLSv1.") is true
+        check that len(pinfo["cipher"]) > 0
+
+        remember w1 as tls_send(c, "hello-tls-world")
+        check that w1 is 15
+        remember r1 as tls_recv(c, 4096)
+        check that bytes_to_text(r1) is "ack:hello-tls-world"
+
+        remember bin_payload as bytes_from_hex("00ff1020fe7f")
+        remember w2 as tls_send(c, bin_payload)
+        check that w2 is 6
+        remember r2 as tls_recv(c, 4096)
+        check that bytes_to_hex(r2) is "00ff1020fe7f"
+    on error as err:
+        tls_close(c)
+        fail err
+    check that tls_close(c) is true
+    # Idempotent second close returns false cleanly
+    check that tls_close(c) is false
+    give "cli-ok"
+
+function tls_accept_ignore_err with srv:
+    try:
+        remember c as tls_accept(srv)
+        tls_close(c)
+    on error as err:
+        # Expected when client aborts untrusted handshake
+        remember ignored as err
+    give true
+
+function tls_connect_expect_fail with port, opts:
+    remember failed as false
+    try:
+        remember c as tls_connect("127.0.0.1", port, opts)
+        tls_close(c)
+    on error as err:
+        failed = true
+    give failed
+
+function tls_connect_expect_ok with port, opts:
+    remember c as tls_connect("127.0.0.1", port, opts)
+    try:
+        remember pinfo as tls_peer_info(c)
+        check that starts_with(pinfo["protocol"], "TLSv1.") is true
+    on error as err:
+        tls_close(c)
+        fail err
+    tls_close(c)
+    give true
+
+function secure_http_handler with req:
+    give {
+        "status": 200,
+        "headers": {"Content-Type": "text/plain"},
+        "body": "hello-tls-https:" + req["path"]
+    }
+
+test "tls_available, tls_info, and validation guards":
+    remember avail as tls_available()
+    remember info as tls_info()
+    check that type_of(avail) is "true/false"
+    check that info is a map
+    check that has_key(info, "available") is true
+    check that has_key(info, "backend") is true
+    check that has_key(info, "client") is true
+    check that has_key(info, "server") is true
+    check that info["available"] is avail
+
+    when not avail:
+        check that info["backend"] is "none"
+        check that info["client"] is false
+        check that info["server"] is false
+        remember wasm_err as false
+        try:
+            tls_connect("127.0.0.1", 443, null)
+        on error as err:
+            wasm_err = true
+        check that wasm_err is true
+    otherwise:
+        check that info["client"] is true
+        check that (info["backend"] is "openssl" or info["backend"] is "schannel") is true
+
+        # Invalid handle checks
+        check that tls_close(999999) is false
+
+        remember bad_recv as false
+        try:
+            tls_recv(999999, 1024)
+        on error as err:
+            bad_recv = true
+        check that bad_recv is true
+
+        remember bad_send as false
+        try:
+            tls_send(999999, "hi")
+        on error as err:
+            bad_send = true
+        check that bad_send is true
+
+        remember bad_info as false
+        try:
+            tls_peer_info(999999)
+        on error as err:
+            bad_info = true
+        check that bad_info is true
+
+        remember bad_opts as false
+        try:
+            tls_connect("127.0.0.1", 443, "not-a-map")
+        on error as err:
+            bad_opts = true
+        check that bad_opts is true
+
+        when not info["server"]:
+            remember no_srv_err as false
+            try:
+                tls_listen(0, "missing.pem", "missing.key")
+            on error as err:
+                no_srv_err = true
+            check that no_srv_err is true
+
+function verify_bad_pem_errors:
+    remember tmp as make_temp_dir()
+    defer:
+        rm_tree(tmp)
+
+    remember missing_err as false
+    try:
+        tls_listen(0, path_join(tmp, "no_cert.pem"), path_join(tmp, "no_key.pem"))
+    on error as err:
+        missing_err = true
+    check that missing_err is true
+
+    remember bad_cert as path_join(tmp, "bad_cert.pem")
+    remember bad_key as path_join(tmp, "bad_key.pem")
+    write_file(bad_cert, "NOT A VALID PEM CERT\n")
+    write_file(bad_key, "NOT A VALID PEM KEY\n")
+    remember corrupt_err as false
+    try:
+        tls_listen(0, bad_cert, bad_key)
+    on error as err:
+        corrupt_err = true
+    check that corrupt_err is true
+
+    # Mismatched cert & key from two separate generated pairs
+    remember d1 as path_join(tmp, "p1")
+    remember d2 as path_join(tmp, "p2")
+    make_folder(d1)
+    make_folder(d2)
+    remember p1 as generate_self_signed_pem(d1)
+    remember p2 as generate_self_signed_pem(d2)
+    remember mismatch_err as false
+    try:
+        tls_listen(0, p1["cert"], p2["key"])
+    on error as err:
+        mismatch_err = true
+    check that mismatch_err is true
+
+function verify_localhost_tls_and_https:
+    remember tmp as make_temp_dir()
+    defer:
+        rm_tree(tmp)
+    remember pems as generate_self_signed_pem(tmp)
+    remember cert_path as pems["cert"]
+    remember key_path as pems["key"]
+
+    # 1. Bidirectional text + binary bytes echo + tls_peer_info + tls_close
+    remember srv as tls_listen(0, cert_path, key_path)
+    remember port as tls_server_port(srv)
+    check that port > 0
+    try:
+        run together:
+            remember s_res as tls_echo_server_once(srv)
+            remember c_res as tls_echo_client_once(port)
+        check that s_res is "srv-ok"
+        check that c_res is "cli-ok"
+    on error as err:
+        tls_close(srv)
+        fail err
+    check that tls_close(srv) is true
+    check that tls_close(srv) is false
+
+    # 2. Certificate verification rejects untrusted self-signed cert (verify: true)
+    #    and accepts when ca_file trusts it with matching SNI, rejects wrong SNI
+    remember vsrv as tls_listen(0, cert_path, key_path)
+    remember vport as tls_server_port(vsrv)
+    try:
+        run together:
+            remember sa1 as tls_accept_ignore_err(vsrv)
+            remember cf1 as tls_connect_expect_fail(vport, {"verify": true, "sni": "localhost", "timeout_ms": 5000})
+        check that cf1 is true
+
+        run together:
+            remember sa2 as tls_accept_ignore_err(vsrv)
+            remember ok2 as tls_connect_expect_ok(vport, {"verify": true, "sni": "localhost", "ca_file": cert_path, "timeout_ms": 5000})
+        check that ok2 is true
+
+        run together:
+            remember sa3 as tls_accept_ignore_err(vsrv)
+            remember cf3 as tls_connect_expect_fail(vport, {"verify": true, "sni": "wrong.example", "ca_file": cert_path, "timeout_ms": 5000})
+        check that cf3 is true
+    on error as err:
+        tls_close(vsrv)
+        fail err
+    check that tls_close(vsrv) is true
+
+    # 3. Real localhost HTTPS via http_server_start_tls + tls_connect
+    remember hsrv as http_server_new()
+    http_route(hsrv, "GET", "/secure", secure_http_handler)
+    remember hport as http_server_start_tls(hsrv, 0, cert_path, key_path)
+    check that hport > 0
+    check that http_server_port(hsrv) is hport
+    try:
+        remember hc as tls_connect("127.0.0.1", hport, {"verify": false, "sni": "localhost", "timeout_ms": 5000})
+        try:
+            tls_send(hc, "GET /secure HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            remember resp as ""
+            repeat 64 times:
+                remember chunk as tls_recv(hc, 4096)
+                when bytes_len(chunk) is 0:
+                    stop
+                resp = resp + bytes_to_text(chunk)
+            check that contains(resp, "200 OK") is true
+            check that contains(resp, "hello-tls-https:/secure") is true
+        on error as err:
+            tls_close(hc)
+            fail err
+        tls_close(hc)
+    on error as err:
+        http_server_stop(hsrv)
+        fail err
+    check that http_server_stop(hsrv) is true
+
+test "missing, corrupt, and mismatched PEM certificate errors":
+    remember info as tls_info()
+    when info["server"]:
+        verify_bad_pem_errors()
+
+test "localhost TLS 1.3/1.2 roundtrip, verification, and HTTPS server":
+    remember info as tls_info()
+    when info["server"]:
+        verify_localhost_tls_and_https()

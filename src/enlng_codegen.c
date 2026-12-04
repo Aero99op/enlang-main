@@ -1364,6 +1364,8 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     } else {
       if (!cg_in_main)
         emit(cg, "enlng_trace_restore(_fn_trace_base); enlng_native_roots = _gc_frame.prev; ");
+      else
+        emit(cg, "enlng_trace_restore(_fn_trace_base); enlng_native_roots = _gc_frame.prev; enlng_native_thread_leave(); ");
       emit(cg, "return %s; }\n", cg_in_main ? "0" : "_ret");
     }
     break;
@@ -1998,10 +2000,14 @@ static void emit_defer_epilogue(CodeGen *cg, bool is_main) {
   emit(cg, "    if (_defer_throwing) {\n");
   emit(cg, "        enlng_trace_restore(_fn_trace_base);\n");
   emit(cg, "        enlng_native_roots = _gc_frame.prev;\n");
+  if (is_main)
+    emit(cg, "        enlng_native_thread_leave();\n");
   emit(cg, "        enlng_throw(enlng_try_stack.eg_msg);\n");
   emit(cg, "    }\n");
   emit(cg, "    enlng_trace_restore(_fn_trace_base);\n");
   emit(cg, "    enlng_native_roots = _gc_frame.prev;\n");
+  if (is_main)
+    emit(cg, "    enlng_native_thread_leave();\n");
   emit(cg, "    return %s;\n", is_main ? "0" : "_defer_ret");
 }
 
@@ -3251,6 +3257,8 @@ static bool cg_try_emit_fast_for_range(CodeGen *cg, ASTNode *n, int ogc, int igc
     emit(cg, "_fast_cont%d: ;\n", lid);
   }
   emit_indent(cg);
+  emit(cg, "enlng_gc_safepoint();\n");
+  emit_indent(cg);
   emit(cg, "int64_t _fnext%d; if (!enlng_u_add(_fit%d, _step, &_fnext%d)) break; _fit%d = _fnext%d;\n",
        lid, lid, lid, lid, lid);
 
@@ -3646,6 +3654,7 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
     emit(cg, "    enlng_native_globals = _enlng_g_roots;\n");
     emit(cg, "    enlng_native_global_count = %d;\n", g_count);
   }
+  emit(cg, "    enlng_native_thread_enter();\n");
   emit(cg, "    EnlngVal *_gc_slots[%d];\n", main_slots ? main_slots : 1);
   emit(cg, "    EnlngRootFrame _gc_frame = { enlng_native_roots, _gc_slots, 0 };\n");
   emit(cg, "    enlng_native_roots = &_gc_frame;\n");
@@ -3692,6 +3701,8 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
     emit(cg, "enlng_trace_restore(_fn_trace_base);\n");
     emit_indent(cg);
     emit(cg, "enlng_native_roots = _gc_frame.prev;\n");
+    emit_indent(cg);
+    emit(cg, "enlng_native_thread_leave();\n");
     emit_indent(cg);
     emit(cg, "return 0;\n");
   }

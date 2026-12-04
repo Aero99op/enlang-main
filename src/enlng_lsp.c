@@ -348,13 +348,22 @@ static int lsp_defs(const char *text, LspDef *out, int max) {
     int i = 0;
     while (i < len && (l[i] == ' ' || l[i] == '\t')) i++;
     int indent = i;
+    int scan_i = i;
+    bool is_async = false;
+    if (scan_i + 6 < len && strncmp(l + scan_i, "async", 5) == 0 &&
+        (l[scan_i + 5] == ' ' || l[scan_i + 5] == '\t')) {
+      is_async = true;
+      scan_i += 5;
+      while (scan_i < len && (l[scan_i] == ' ' || l[scan_i] == '\t')) scan_i++;
+    }
     static const struct { const char *w; int kind; } heads[] = {
         {"function", 12}, {"define", 12}, {"action", 12}, {"method", 6},
         {"blueprint", 5}, {"class", 5}, {"remember", 13}, {"freeze", 14}};
     for (size_t h = 0; h < sizeof(heads) / sizeof(heads[0]); h++) {
+      if (is_async && heads[h].kind != 12) continue;
       size_t wl = strlen(heads[h].w);
-      if (i + (int)wl >= len || strncmp(l + i, heads[h].w, wl) != 0 || l[i + wl] != ' ') continue;
-      int j = i + (int)wl;
+      if (scan_i + (int)wl >= len || strncmp(l + scan_i, heads[h].w, wl) != 0 || l[scan_i + wl] != ' ') continue;
+      int j = scan_i + (int)wl;
       for (;;) { /* skip spaces and the silent words */
         while (j < len && l[j] == ' ') j++;
         if (!strncmp(l + j, "the ", 4)) j += 4;
@@ -450,6 +459,17 @@ static const struct { const char *word; const char *doc; } LSP_DOCS[] = {
     {"parse_toml", "`parse_toml(text)`\nParses TOML text into an Enlang map."},
     {"to_toml", "`to_toml(map)`\nSerializes an Enlang map to deterministic TOML text."},
     {"parse_yaml", "`parse_yaml(text)`\nParses practical YAML text into Enlang values."},
+    {"async", "`async function name with params:` / `async action name(params):`\nDefines a concurrent task function that spawns its body via `spawn_task` and returns a task handle."},
+    {"await", "`await task`\nWaits for a task handle to complete and returns its result (re-raising any task error)."},
+    {"wait", "`wait for task`\nPlain-English form of `await task`: waits for a task handle and returns its result."},
+    {"wait for", "`wait for task`\nPlain-English form of `await task`: waits for a task handle and returns its result."},
+    {"net_set_nonblocking", "`net_set_nonblocking(conn, enabled)`\nSets or clears non-blocking mode (`O_NONBLOCK` / `FIONBIO`) on a socket handle."},
+    {"reactor_new", "`reactor_new()`\nCreates a native OS event-loop reactor (`epoll` on Linux, `kqueue` on macOS/BSD, `WSAPoll` on Windows)."},
+    {"reactor_add", "`reactor_add(reactor, conn, events)`\nRegisters `conn` on `reactor` for `\"read\"`, `\"write\"`, or `\"readwrite\"` events."},
+    {"reactor_mod", "`reactor_mod(reactor, conn, events)`\nUpdates event interest (`\"read\"`, `\"write\"`, or `\"readwrite\"`) for `conn` on `reactor`."},
+    {"reactor_remove", "`reactor_remove(reactor, conn)`\nUnregisters `conn` from `reactor`."},
+    {"reactor_wait", "`reactor_wait(reactor, timeout_ms)`\nWaits up to `timeout_ms` ms and returns a list of `{\"conn\", \"readable\", \"writable\", \"closed\"}` event maps."},
+    {"reactor_close", "`reactor_close(reactor)`\nCloses a reactor handle and releases its OS resources."},
 };
 
 /* A few built-in functions, to offer when finishing a word. */
@@ -479,13 +499,26 @@ static const char *LSP_BUILTINS[] = {
     "zip_create", "zip_list", "zip_read",
     "parse_toml", "to_toml", "parse_yaml",
     "on_signal", "poll_signals",
-    "tty_is_terminal", "tty_size", "tty_raw_begin", "tty_raw_end", "tty_read_key"};
+    "tty_is_terminal", "tty_size", "tty_raw_begin", "tty_raw_end", "tty_read_key",
+    /* Wave 2 Concurrency, Reactor, HTTP/WS & TLS builtins */
+    "channel", "channel_send", "channel_recv", "channel_try_recv", "channel_close", "channel_select",
+    "mutex_new", "mutex_lock", "mutex_unlock",
+    "atomic_new", "atomic_load", "atomic_store", "atomic_add", "atomic_cas",
+    "spawn_task", "task_join", "task_done", "run_pool", "cpu_count", "await_all", "await_any",
+    "net_set_nonblocking", "reactor_new", "reactor_add", "reactor_mod",
+    "reactor_remove", "reactor_wait", "reactor_close",
+    "sha1", "http_server_new", "http_route", "http_use", "http_serve_static",
+    "http_server_start", "http_server_start_tls", "http_server_stop", "http_server_port",
+    "parse_multipart", "http_sse_format",
+    "ws_upgrade", "ws_connect", "ws_send_text", "ws_send_bytes", "ws_recv", "ws_ping", "ws_close",
+    "tls_available", "tls_info", "tls_connect", "tls_listen", "tls_server_port",
+    "tls_accept", "tls_send", "tls_recv", "tls_close", "tls_peer_info"};
 
 static const char *LSP_KEYWORDS[] = {
     "remember", "freeze", "show", "display", "when", "otherwise", "for each", "for", "repeat",
     "function", "from", "give", "check that", "test", "try", "on error as", "fail", "use", "stop the program",
     "run together:", "ask", "swap", "sort", "serve", "blueprint", "class", "method", "global",
-    "defer", "always do:",
+    "defer", "always do:", "async", "await", "wait for",
     "is a number", "is a whole number", "is a small number", "is a small float",
     "is an unsigned whole number", "is a boolean", "is a bytes",
     "is a text", "is a list", "is a map", "is a pointer",
@@ -1363,6 +1396,66 @@ static bool lsp_builtin_sig(const char *callee, char params_out[16][64],
       {"tty_raw_begin", {NULL}, 0},
       {"tty_raw_end", {NULL}, 0},
       {"tty_read_key", {"timeout_ms"}, 1},
+      /* Wave 2 Concurrency builtins */
+      {"channel", {"capacity"}, 1},
+      {"channel_send", {"ch", "value"}, 2},
+      {"channel_recv", {"ch"}, 1},
+      {"channel_try_recv", {"ch"}, 1},
+      {"channel_close", {"ch"}, 1},
+      {"channel_select", {"channels", "timeout_ms"}, 2},
+      {"mutex_new", {NULL}, 0},
+      {"mutex_lock", {"mutex"}, 1},
+      {"mutex_unlock", {"mutex"}, 1},
+      {"atomic_new", {"initial"}, 1},
+      {"atomic_load", {"atomic"}, 1},
+      {"atomic_store", {"atomic", "value"}, 2},
+      {"atomic_add", {"atomic", "delta"}, 2},
+      {"atomic_cas", {"atomic", "expected", "desired"}, 3},
+      {"spawn_task", {"fn"}, 1},
+      {"task_join", {"task"}, 1},
+      {"task_done", {"task"}, 1},
+      {"run_pool", {"fns", "max_workers"}, 2},
+      {"cpu_count", {NULL}, 0},
+      {"await_all", {"tasks"}, 1},
+      {"await_any", {"tasks"}, 1},
+      /* Wave 2 Native Reactor builtins */
+      {"net_set_nonblocking", {"conn", "enabled"}, 2},
+      {"reactor_new", {NULL}, 0},
+      {"reactor_add", {"reactor", "conn", "events"}, 3},
+      {"reactor_mod", {"reactor", "conn", "events"}, 3},
+      {"reactor_remove", {"reactor", "conn"}, 2},
+      {"reactor_wait", {"reactor", "timeout_ms"}, 2},
+      {"reactor_close", {"reactor"}, 1},
+      /* Wave 2 HTTP/1.1 & WebSocket builtins */
+      {"sha1", {"data"}, 1},
+      {"http_server_new", {NULL}, 0},
+      {"http_route", {"server", "method", "pattern", "handler"}, 4},
+      {"http_use", {"server", "middleware"}, 2},
+      {"http_serve_static", {"server", "prefix", "dir"}, 3},
+      {"http_server_start", {"server", "port"}, 2},
+      {"http_server_start_tls", {"server", "port", "cert_pem", "key_pem"}, 4},
+      {"http_server_stop", {"server"}, 1},
+      {"http_server_port", {"server"}, 1},
+      {"parse_multipart", {"content_type", "body"}, 2},
+      {"http_sse_format", {"event", "data", "id"}, 3},
+      {"ws_upgrade", {"conn", "headers"}, 2},
+      {"ws_connect", {"url", "headers"}, 2},
+      {"ws_send_text", {"ws", "text"}, 2},
+      {"ws_send_bytes", {"ws", "bytes"}, 2},
+      {"ws_recv", {"ws"}, 1},
+      {"ws_ping", {"ws", "payload"}, 2},
+      {"ws_close", {"ws", "code", "reason"}, 3},
+      /* Wave 2 TLS builtins */
+      {"tls_available", {NULL}, 0},
+      {"tls_info", {NULL}, 0},
+      {"tls_connect", {"host", "port", "options"}, 3},
+      {"tls_listen", {"port", "cert_pem", "key_pem"}, 3},
+      {"tls_server_port", {"server"}, 1},
+      {"tls_accept", {"server"}, 1},
+      {"tls_send", {"conn", "data"}, 2},
+      {"tls_recv", {"conn", "max_bytes"}, 2},
+      {"tls_close", {"conn"}, 1},
+      {"tls_peer_info", {"conn"}, 1},
   };
   for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
     if (strcmp(tbl[i].name, callee) == 0) {

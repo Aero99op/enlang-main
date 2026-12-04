@@ -928,6 +928,55 @@ static ASTNode *parse_expression(Parser *p);
 static ASTNode *parse_expression(Parser *p);
 static ASTNode *parse_additive(Parser *p);
 static ASTNode *parse_unary(Parser *p);
+static const char *kind_check_of(ASTNode *st, ASTNode *fn, int *param);
+
+/* Desugar an async function/action/define/lambda into an outer function that
+ * preserves parameter defaults and leading `check that` guards, and returns
+ * `spawn_task(inner_zero_arg_lambda)`. */
+static void async_desugar_fn(ASTNode *fn, int line) {
+  int nd = fn->as.func_def.has_defaults
+               ? fn->as.func_def.param_count - fn->as.func_def.min_count
+               : 0;
+  int split = nd;
+  while (split < fn->as.func_def.body_count) {
+    int dummy_at = -1;
+    if (!kind_check_of(fn->as.func_def.body[split], fn, &dummy_at))
+      break;
+    split++;
+  }
+
+  int inner_count = fn->as.func_def.body_count - split;
+  ASTNode **inner_body = NULL;
+  if (inner_count > 0) {
+    inner_body = (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)inner_count);
+    for (int i = 0; i < inner_count; i++)
+      inner_body[i] = fn->as.func_def.body[split + i];
+  }
+
+  ASTNode *inner_fn = ast_new(AST_FUNCTION, line);
+  inner_fn->as.func_def.params = (char **)malloc(sizeof(char *));
+  inner_fn->as.func_def.param_count = 0;
+  inner_fn->as.func_def.body = inner_body;
+  inner_fn->as.func_def.body_count = inner_count;
+
+  ASTNode *lam = ast_new(AST_EXPR_LAMBDA, line);
+  lam->as.lambda_expr.fn = inner_fn;
+
+  ASTNode *spawn_call = call1("spawn_task", lam, line);
+  spawn_call->as.call_expr.builtin_only = true;
+
+  ASTNode *give = ast_new(AST_GIVE, line);
+  give->as.give_stmt.expr = spawn_call;
+
+  ASTNode **outer_body =
+      (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)(split + 1));
+  for (int i = 0; i < split; i++)
+    outer_body[i] = fn->as.func_def.body[i];
+  outer_body[split] = give;
+  free(fn->as.func_def.body);
+  fn->as.func_def.body = outer_body;
+  fn->as.func_def.body_count = split + 1;
+}
 
 static ASTNode *ast_new(ASTNodeType type, int line) {
   ASTNode *node = (ASTNode *)calloc(1, sizeof(ASTNode));
@@ -947,6 +996,13 @@ typedef struct {
   bool has_defaults;
   int min_count;
 } ParamList;
+
+static void free_param_list(ParamList *pl) {
+  for (int i = 0; i < pl->count; i++)
+    free(pl->names[i]);
+  free(pl->names);
+  free(pl->defaults);
+}
 
 static void parse_param_list(Parser *p, ParamList *pl, bool paren, int line) {
   int cap = 4;
@@ -1110,9 +1166,17 @@ static ASTNode *parse_atom(Parser *p, bool allow_with) {
   if (oop_starts_new(p))
     return parse_oop_new(p);
 
-  /* function with x, y: x plus y -- a function made where it is used. With
-   * nothing after the colon, the steps follow on indented lines. */
-  if (match(p, ENLNG_TOKEN_FUNCTION)) {
+  /* [async] function with x, y: x plus y -- a function made where it is used.
+   * With nothing after the colon, the steps follow on indented lines. */
+  if (match(p, ENLNG_TOKEN_FUNCTION) ||
+      (tok_is(t, "async") && !t->from_at &&
+       peek(p, 1)->type == ENLNG_TOKEN_FUNCTION)) {
+    bool is_async = false;
+    if (t->type != ENLNG_TOKEN_FUNCTION) {
+      is_async = true;
+      advance(p); /* async */
+      advance(p); /* function / define / action */
+    }
     ParamList pl = {0};
     bool paren = false;
     if (match(p, ENLNG_TOKEN_WITH) || (paren = match(p, ENLNG_TOKEN_LPAREN))) {
@@ -1125,6 +1189,7 @@ static ASTNode *parse_atom(Parser *p, bool allow_with) {
       parse_block(p, &fn->as.func_def.body, &fn->as.func_def.body_count);
     } else {
       if (!match(p, ENLNG_TOKEN_COLON)) {
+        free_param_list(&pl);
         set_error(p,
                   "Expected ':' and then what the function gives, as in: "
                   "function with x: x times 2",
@@ -1138,6 +1203,8 @@ static ASTNode *parse_atom(Parser *p, bool allow_with) {
       fn->as.func_def.body_count = 1;
     }
     apply_params(fn, &pl);
+    if (is_async && !p->has_error)
+      async_desugar_fn(fn, t->line);
     ASTNode *lam = ast_new(AST_EXPR_LAMBDA, t->line);
     lam->as.lambda_expr.fn = fn;
     return lam;
@@ -1764,14 +1831,46 @@ static ASTNode *parse_primary_internal(Parser *p, bool allow_with) {
   return node;
 }
 
+static bool is_await_operand_start(Token *await_tok, Token *next) {
+  if (!next || await_tok->from_at)
+    return false;
+  EnlngTokenType tt = next->type;
+  if (is_operator_or_closing(tt))
+    return false;
+  if (tt == ENLNG_TOKEN_INDENT || tt == ENLNG_TOKEN_DEDENT ||
+      tt == ENLNG_TOKEN_AS || tt == ENLNG_TOKEN_TO || tt == ENLNG_TOKEN_FROM ||
+      tt == ENLNG_TOKEN_BY || tt == ENLNG_TOKEN_IN || tt == ENLNG_TOKEN_AT ||
+      tt == ENLNG_TOKEN_OF || tt == ENLNG_TOKEN_ON || tt == ENLNG_TOKEN_WITH ||
+      tt == ENLNG_TOKEN_WHEN || tt == ENLNG_TOKEN_OTHERWISE ||
+      tt == ENLNG_TOKEN_WHERE || tt == ENLNG_TOKEN_TIMES ||
+      tt == ENLNG_TOKEN_LBRACKET)
+    return false;
+  if (tt == ENLNG_TOKEN_LPAREN) {
+    /* Tight await(x) preserves calls to a user function named `await`;
+     * spaced `await (x)` parses as unary await on `(x)`. */
+    if (next->line == await_tok->line &&
+        next->col == await_tok->col + (int)strlen(await_tok->text))
+      return false;
+  }
+  if (tt == ENLNG_TOKEN_IDENTIFIER && next->text) {
+    if (strcmp(next->text, "squared") == 0 ||
+        strcmp(next->text, "at_last") == 0 ||
+        strcmp(next->text, "at_first") == 0 ||
+        strcmp(next->text, "else") == 0)
+      return false;
+  }
+  return true;
+}
+
 static ASTNode *parse_unary(Parser *p) {
   if (p->has_error)
     return ast_new(AST_EXPR_LITERAL_NULL, peek(p, 0)->line);
+  Token *t = peek(p, 0);
   if (check(p, ENLNG_TOKEN_NOT) || check(p, ENLNG_TOKEN_SUB)) {
     if (p->c_depth >= ENLNG_MAX_PARSE_C_DEPTH ||
         p->ast_depth >= ENLNG_MAX_AST_DEPTH) {
-      set_error(p, "Expression is nested too deeply", peek(p, 0)->line);
-      return ast_new(AST_EXPR_LITERAL_NULL, peek(p, 0)->line);
+      set_error(p, "Expression is nested too deeply", t->line);
+      return ast_new(AST_EXPR_LITERAL_NULL, t->line);
     }
     p->c_depth++;
     p->ast_depth++;
@@ -1782,6 +1881,29 @@ static ASTNode *parse_unary(Parser *p) {
     p->ast_depth--;
     p->c_depth--;
     return n;
+  }
+  if ((tok_is(t, "await") && is_await_operand_start(t, peek(p, 1))) ||
+      (tok_is(t, "wait") && !t->from_at &&
+       peek(p, 1)->type == ENLNG_TOKEN_FOR)) {
+    if (p->c_depth >= ENLNG_MAX_PARSE_C_DEPTH ||
+        p->ast_depth >= ENLNG_MAX_AST_DEPTH) {
+      set_error(p, "Expression is nested too deeply", t->line);
+      return ast_new(AST_EXPR_LITERAL_NULL, t->line);
+    }
+    p->c_depth++;
+    p->ast_depth++;
+    int line = t->line;
+    bool is_wait_for =
+        (tok_is(t, "wait") && peek(p, 1)->type == ENLNG_TOKEN_FOR);
+    advance(p); /* await or wait */
+    if (is_wait_for)
+      advance(p); /* for */
+    ASTNode *operand = parse_unary(p);
+    p->ast_depth--;
+    p->c_depth--;
+    ASTNode *c = call1("task_join", operand, line);
+    c->as.call_expr.builtin_only = true;
+    return c;
   }
   return parse_primary(p);
 }
@@ -3839,8 +3961,16 @@ static ASTNode *parse_statement_inner(Parser *p) {
     return n;
   }
 
-  /* 6. Functions: function name with params: block */
-  if (match(p, ENLNG_TOKEN_FUNCTION)) {
+  /* 6. Functions: [async] function/define/action name with params: block */
+  if (match(p, ENLNG_TOKEN_FUNCTION) ||
+      (tok_is(t, "async") && !t->from_at &&
+       peek(p, 1)->type == ENLNG_TOKEN_FUNCTION)) {
+    bool is_async = false;
+    if (t->type != ENLNG_TOKEN_FUNCTION) {
+      is_async = true;
+      advance(p); /* async */
+      advance(p); /* function / define / action */
+    }
     Token *name_tok = peek(p, 0);
     if (!match(p, ENLNG_TOKEN_IDENTIFIER)) {
       name_error(p, "Expected function name", t->line);
@@ -3859,6 +3989,12 @@ static ASTNode *parse_statement_inner(Parser *p) {
     }
 
     if (match(p, ENLNG_TOKEN_FROM)) {
+      if (is_async) {
+        free(name);
+        free_param_list(&pl);
+        set_error(p, "C library functions cannot be marked async.", t->line);
+        return NULL;
+      }
       return parse_ffi_function(p, name, &pl, t->line);
     }
 
@@ -3866,6 +4002,8 @@ static ASTNode *parse_statement_inner(Parser *p) {
     n->as.func_def.name = name;
     parse_block(p, &n->as.func_def.body, &n->as.func_def.body_count);
     apply_params(n, &pl);
+    if (is_async && !p->has_error)
+      async_desugar_fn(n, t->line);
     return n;
   }
 

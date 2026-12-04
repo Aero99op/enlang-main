@@ -423,24 +423,7 @@ typedef struct VM {
   EnlngVal tmp;
 } VM;
 
-/* --- Live VM Registry & Garbage Collector --- */
-static VM *g_live_vms[256];
-static int g_nlive_vms = 0;
-
-static void vm_live_add(VM *vm) {
-  if (g_nlive_vms < (int)(sizeof(g_live_vms) / sizeof(g_live_vms[0])))
-    g_live_vms[g_nlive_vms++] = vm;
-}
-
-static void vm_live_remove(VM *vm) {
-  for (int i = 0; i < g_nlive_vms; i++) {
-    if (g_live_vms[i] == vm) {
-      g_live_vms[i] = g_live_vms[--g_nlive_vms];
-      return;
-    }
-  }
-}
-
+/* --- STW Safepoint Thread Registry & Garbage Collector --- */
 static void vm_gc_mark_val(EnlngVal v) {
   if (v.type == ENLNG_VAL_UNINIT)
     return;
@@ -464,16 +447,15 @@ static void vm_gc_mark_one(VM *vm) {
   vm_gc_mark_val(vm->tmp);
 }
 
+static void vm_mark_thread_roots(void *ctx) {
+  VM *vm = (VM *)ctx;
+  if (vm)
+    vm_gc_mark_one(vm);
+}
+
 static void vm_gc(VM *vm) {
-  vm_gc_mark_one(vm);
-  for (int i = 0; i < g_nlive_vms; i++) {
-    if (g_live_vms[i] != vm)
-      vm_gc_mark_one(g_live_vms[i]);
-  }
-  for (int i = 0; i < enlng_gc_nextra; i++)
-    vm_gc_mark_val(enlng_gc_extra[i]);
-  enlng_gc_mark_runtime_roots();
-  enlng_gc_sweep();
+  (void)vm;
+  enlng_gc_collect_stw();
 }
 
 /* --- Error Reporting (byte-for-byte identical to interp_report) --- */
@@ -2891,8 +2873,10 @@ static void vm_exec(VM *vm, int entry_fp) {
     return;
   }
   int jb_idx = enlng_try_stack.eg_depth++;
+  EnlngRootFrame * volatile saved_roots = enlng_native_roots;
 
   if (setjmp(enlng_try_stack.eg_jb[jb_idx]) != 0) {
+    enlng_native_roots = saved_roots;
     if (!vm_unwind_try(vm, enlng_try_stack.eg_msg)) {
       enlng_try_stack.eg_depth = jb_idx;
       vm->try_base = saved_try_base;
@@ -3580,6 +3564,7 @@ static void vm_exec(VM *vm, int entry_fp) {
     DISPATCH_NEXT();
 
   TARGET(OP_GC_CHECK)
+    enlng_gc_safepoint();
     if (__builtin_expect(enlng_gc_due(), 0)) {
       VM_SAVE_IP();
       vm_gc(vm);
@@ -3620,6 +3605,7 @@ static void vm_exec(VM *vm, int entry_fp) {
   }
 
   TARGET(OP_FOR_RANGE_STEP) {
+    enlng_gc_safepoint();
     if (__builtin_expect(enlng_gc_due(), 0)) {
       VM_SAVE_IP();
       vm_gc(vm);
@@ -3662,6 +3648,7 @@ static void vm_exec(VM *vm, int entry_fp) {
     DISPATCH_NEXT();
 
   TARGET(OP_CALL_DIRECT) {
+    enlng_gc_safepoint();
     if (__builtin_expect(enlng_gc_due(), 0)) {
       VM_SAVE_IP();
       vm_gc(vm);
@@ -3731,10 +3718,12 @@ static void vm_exec(VM *vm, int entry_fp) {
     uint16_t bid = code[ip].u.r.b;
     uint16_t arg_base = code[ip].u.r.c;
     regs[dst] = vm_call_builtin_id(bid, &regs[arg_base]);
+    enlng_gc_safepoint();
     DISPATCH_NEXT();
   }
 
   TARGET(OP_CALL_VAL) {
+    enlng_gc_safepoint();
     if (__builtin_expect(enlng_gc_due(), 0)) {
       VM_SAVE_IP();
       vm_gc(vm);
@@ -3838,6 +3827,7 @@ static void vm_exec(VM *vm, int entry_fp) {
   }
 
   TARGET(OP_CALL_GLOBAL_BI) {
+    enlng_gc_safepoint();
     if (__builtin_expect(enlng_gc_due(), 0)) {
       VM_SAVE_IP();
       vm_gc(vm);
@@ -4447,14 +4437,15 @@ static EnlngVal vm_thread_call_hook(EnlngVal f, char *err, size_t errsz, int *fa
   t->sp = 0;
   t->cur_line = m->cur_line;
   t->ret = enlng_make_null();
-  t->tmp = enlng_make_null();
+  t->tmp = f;
 
   VM *prev_hook = g_hook_vm;
   g_hook_vm = t;
-  vm_live_add(t);
+  EnlngThread *th = enlng_thread_register(vm_mark_thread_roots, t);
 
   int saved_eg = enlng_try_stack.eg_depth;
   int saved_trace = enlng_trace_depth();
+  EnlngRootFrame * volatile saved_roots = enlng_native_roots;
   enlng_trace_restore(0);
   EnlngVal r = enlng_make_null();
   if (saved_eg >= ENLNG_MAX_TRY) {
@@ -4464,10 +4455,12 @@ static EnlngVal vm_thread_call_hook(EnlngVal f, char *err, size_t errsz, int *fa
     if (setjmp(enlng_try_stack.eg_jb[saved_eg]) == 0) {
       r = vm_call_value(t, f.as.fn, NULL, 0, t->cur_line);
     } else {
+      enlng_native_roots = saved_roots;
       vm_set_err(t, t->cur_line, "%s", enlng_try_stack.eg_msg);
     }
     enlng_try_stack.eg_depth = saved_eg;
   }
+  enlng_native_roots = saved_roots;
   enlng_trace_restore(saved_trace);
 
   if (t->failed) {
@@ -4475,7 +4468,9 @@ static EnlngVal vm_thread_call_hook(EnlngVal f, char *err, size_t errsz, int *fa
     snprintf(err, errsz, "%s", t->err);
     r = enlng_make_null();
   }
-  vm_live_remove(t);
+  t->ret = r;
+  enlng_thread_publish_ret(r);
+  enlng_thread_unregister(th);
   g_hook_vm = prev_hook;
   free(t->defer_stack);
   free(t->stack);
@@ -4497,6 +4492,7 @@ static EnlngVal vm_call_hook(EnlngVal f, int argc, EnlngVal *a) {
   int saved_unwind_sp = vm->unwind_sp;
   int saved_line = vm->cur_line;
   int saved_trace = enlng_trace_depth();
+  EnlngRootFrame * volatile saved_roots = enlng_native_roots;
   int base = enlng_try_stack.eg_depth;
   if (base < ENLNG_MAX_TRY) {
     enlng_try_stack.eg_depth = base + 1;
@@ -4514,6 +4510,7 @@ static EnlngVal vm_call_hook(EnlngVal f, int argc, EnlngVal *a) {
         vm->defer_sp = saved_defer_sp;
         vm->unwind_sp = saved_unwind_sp;
         vm->cur_line = saved_line;
+        enlng_native_roots = saved_roots;
         enlng_trace_restore(saved_trace);
         enlng_throw(msg);
       }
@@ -4528,6 +4525,7 @@ static EnlngVal vm_call_hook(EnlngVal f, int argc, EnlngVal *a) {
     vm->defer_sp = saved_defer_sp;
     vm->unwind_sp = saved_unwind_sp;
     vm->cur_line = saved_line;
+    enlng_native_roots = saved_roots;
     enlng_trace_restore(saved_trace);
     enlng_throw(enlng_try_stack.eg_msg);
   }
@@ -4602,13 +4600,13 @@ int enlng_vm_run(ASTNode *prog, const char *file, const char *source) {
 
   g_hook_vm = vm;
   g_main_vm = vm;
-  vm_live_add(vm);
+  EnlngThread *th = enlng_thread_register(vm_mark_thread_roots, vm);
   enlng_call_hook = vm_call_hook;
   enlng_thread_call_hook = vm_thread_call_hook;
 
   vm_exec(vm, 0);
 
-  vm_live_remove(vm);
+  enlng_thread_unregister(th);
   g_hook_vm = NULL;
   g_main_vm = NULL;
   enlng_try_stack.eg_depth = 0;

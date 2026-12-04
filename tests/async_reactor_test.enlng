@@ -1,0 +1,225 @@
+type enlng
+
+# Wave 2 Milestone 2 Verification Suite:
+# Contextual async/await/wait for + Native OS Reactor (epoll/kqueue/WSAPoll)
+
+# 1. Contextual non-reservation check: `async` and `wait` remain valid variable names,
+# and a user function named `await(x)` continues to work!
+function await with v:
+    give v times 10
+
+async function compute_english with x, scale as 2:
+    check that x is a number
+    give x times scale
+
+async action compute_compact(a, b = 5):
+    return a + b
+
+async define compute_defined with name:
+    give "hi-" + name
+
+async function might_fail with flag:
+    when flag:
+        fail "async_boom"
+    give "ok"
+
+function listen_free_port with start_port:
+    remember p as start_port
+    repeat 100 times:
+        try:
+            remember s as net_listen(p)
+            give [s, p]
+        on error as err:
+            p increases by 1
+    fail "Could not find a free TCP port"
+
+test "contextual async/await/wait variables do not break existing code":
+    remember async as 7
+    remember wait as 3
+    check that async + wait is 10
+    check that await(4) is 40
+
+test "async function, async action, async define, and async lambdas":
+    remember t1 as compute_english(6)
+    remember t2 as compute_english(6, 3)
+    remember t3 as compute_compact(10)
+    remember t4 as compute_compact(10, 20)
+    remember t5 as compute_defined("enlng")
+
+    check that await t1 is 12
+    check that wait for t2 is 18
+    check that await t3 is 15
+    check that wait for t4 is 30
+    check that await t5 is "hi-enlng"
+
+    remember lam1 as async function with x: x times 4
+    remember lam2 as async action(x, y):
+        return x + y
+    remember t_lam1 as lam1(9)
+    remember t_lam2 as lam2(11, 13)
+    check that await t_lam1 + wait for t_lam2 is 60
+
+test "async parameter kind checks and await_all / await_any":
+    remember bad_vals as ["not-a-number", 5]
+    remember bad_kind as false
+    try:
+        remember bad_t as compute_english(bad_vals[0])
+        remember _v as await bad_t
+    on error as err:
+        bad_kind = true
+    check that bad_kind is true
+
+    remember tasks as [compute_compact(1, 2), compute_compact(3, 4), compute_compact(5, 6)]
+    remember all_res as await_all(tasks)
+    check that all_res is [3, 7, 11]
+
+    remember any_tasks as [compute_english(21, 2)]
+    remember any_res as await_any(any_tasks)
+    check that any_res is a map
+    check that any_res["index"] is 0
+    check that any_res["value"] is 42
+
+test "error propagation from async function through await and wait for into try/on error":
+    remember caught_await as ""
+    try:
+        remember tf1 as might_fail(true)
+        remember _r1 as await tf1
+    on error as err:
+        caught_await = err
+    check that contains(caught_await, "async_boom") is true
+
+    remember caught_wait as ""
+    try:
+        remember tf2 as might_fail(true)
+        remember _r2 as wait for tf2
+    on error as err:
+        caught_wait = err
+    check that contains(caught_wait, "async_boom") is true
+
+    remember ok_t as might_fail(false)
+    check that await ok_t is "ok"
+
+test "reactor lifecycle, empty wait, and 64 concurrent reactors":
+    remember reactors as []
+    for i from 1 to 64:
+        remember r as reactor_new()
+        check that reactor_wait(r, 0) is []
+        append(reactors, r)
+    check that len(reactors) is 64
+    for each r in reactors:
+        check that reactor_close(r) is true
+        check that reactor_close(r) is false
+
+    remember r_bad as reactor_new()
+    check that reactor_wait(r_bad, 10) is []
+    check that reactor_close(r_bad) is true
+    remember threw_closed as false
+    try:
+        remember _ev as reactor_wait(r_bad, 0)
+    on error as err:
+        threw_closed = true
+    check that threw_closed is true
+
+test "single-loop OS reactor multiplexes 24 simultaneous loopback TCP connections":
+    remember lp as listen_free_port(19600)
+    remember srv as lp[0]
+    remember port as lp[1]
+    check that net_set_nonblocking(srv, true) is true
+
+    remember r as reactor_new()
+    check that reactor_add(r, srv, "read") is true
+    check that reactor_add(r, srv, "read") is false
+
+    remember num_conns as 24
+    remember clients as []
+    remember client_idx_by_fd as {}
+    remember client_bufs as {}
+    remember client_sent as {}
+    remember client_got as {}
+    remember accepted_by_fd as {}
+    remember srv_inbuf as {}
+    remember srv_outbuf as {}
+
+    try:
+        for i from 0 to num_conns - 1:
+            remember c as net_connect("127.0.0.1", port)
+            check that net_set_nonblocking(c, true) is true
+            append(clients, c)
+            remember ck as to_text(c)
+            client_idx_by_fd[ck] = i
+            client_bufs[ck] = ""
+            client_sent[ck] = false
+            check that reactor_add(r, c, "write") is true
+
+        remember accepted_count as 0
+        remember completed_count as 0
+        remember ticks as 0
+
+        repeat while completed_count < num_conns and ticks < 400:
+            ticks increases by 1
+            remember evs as reactor_wait(r, 100)
+            for each ev in evs:
+                remember fd as ev["conn"]
+                remember k as to_text(fd)
+                when fd is srv:
+                    repeat 24 times:
+                        try:
+                            remember acc as net_accept(srv)
+                            check that net_set_nonblocking(acc, true) is true
+                            remember ak as to_text(acc)
+                            accepted_by_fd[ak] = true
+                            srv_inbuf[ak] = ""
+                            srv_outbuf[ak] = ""
+                            accepted_count increases by 1
+                            check that reactor_add(r, acc, "read") is true
+                        on error as _acc_err:
+                            stop
+                otherwise when has_key(client_idx_by_fd, k):
+                    when ev["writable"] and not client_sent[k]:
+                        remember cidx as client_idx_by_fd[k]
+                        net_send("msg-" + to_text(cidx) + "\n", fd)
+                        client_sent[k] = true
+                        check that reactor_mod(r, fd, "read") is true
+                    when ev["readable"]:
+                        remember chunk as net_receive(fd)
+                        when len(chunk) > 0:
+                            client_bufs[k] = client_bufs[k] + chunk
+                            when contains(client_bufs[k], "\n"):
+                                remember didx as client_idx_by_fd[k]
+                                client_got[to_text(didx)] = client_bufs[k]
+                                completed_count increases by 1
+                                check that reactor_remove(r, fd) is true
+                                check that reactor_remove(r, fd) is false
+                                net_close(fd)
+                otherwise when has_key(accepted_by_fd, k):
+                    when ev["readable"]:
+                        remember schunk as net_receive(fd)
+                        when len(schunk) > 0:
+                            srv_inbuf[k] = srv_inbuf[k] + schunk
+                            when contains(srv_inbuf[k], "\n"):
+                                srv_outbuf[k] = "echo:" + srv_inbuf[k]
+                                check that reactor_mod(r, fd, "readwrite") is true
+                    when ev["writable"] and len(srv_outbuf[k]) > 0:
+                        net_send(srv_outbuf[k], fd)
+                        srv_outbuf[k] = ""
+                        check that reactor_mod(r, fd, "read") is true
+                    when ev["closed"] and len(srv_outbuf[k]) is 0:
+                        reactor_remove(r, fd)
+                        net_close(fd)
+                        remove_key(accepted_by_fd, k)
+
+        check that accepted_count is num_conns
+        check that completed_count is num_conns
+        for i from 0 to num_conns - 1:
+            check that client_got[to_text(i)] is "echo:msg-" + to_text(i) + "\n"
+    on error as test_err:
+        reactor_close(r)
+        net_close(srv)
+        fail test_err
+
+    for each ak in keys(accepted_by_fd):
+        reactor_remove(r, to_number(ak))
+        net_close(to_number(ak))
+    reactor_remove(r, srv)
+    net_close(srv)
+    check that reactor_close(r) is true
