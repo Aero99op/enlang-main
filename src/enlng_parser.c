@@ -348,6 +348,9 @@ static void ast_each_child(ASTNode *n, AstSlotFn fn, void *ctx) {
   case AST_DEFER:
     ast_body_slots(n->as.defer_stmt.body, n->as.defer_stmt.body_count, fn, ctx);
     break;
+  case AST_YIELD:
+    fn(&n->as.yield_stmt.expr, ctx);
+    break;
   default:
     break;
   }
@@ -439,6 +442,579 @@ static void global_slot(ASTNode **slot, void *ctx) {
   ast_each_child(n, global_slot, ctx);
 }
 
+/* Forward declarations for closure cell & generator lowering */
+static ASTNode *ast_new(ASTNodeType type, int line);
+static ASTNode *call1(const char *fname, ASTNode *a, int line);
+static ASTNode *call2(const char *fname, ASTNode *a, ASTNode *b, int line);
+static ASTNode *call3(const char *fname, ASTNode *a, ASTNode *b, ASTNode *c, int line);
+static ASTNode *var_node(const char *name, int line);
+static ASTNode *str_node(const char *s, int line);
+static ASTNode *int_node(int64_t v, int line);
+static ASTNode *bool_node(bool v, int line);
+static ASTNode *binary_node(EnlngTokenType op, ASTNode *l, ASTNode *r, int line);
+static ASTNode *not_node(ASTNode *e, int line);
+static ASTNode *decl_node(const char *name, ASTNode *init, bool frozen, int line);
+static ASTNode *expr_stmt_node(ASTNode *e, int line);
+static ASTNode *slc_call(ASTNode **args, int line);
+static char *hidden_name(const char *what);
+static bool tok_is(Token *t, const char *word);
+
+/* ---------------------------------------------------------------------
+ * Mutable Closure Upvalue Cells (EnlngCell) & Direct Self-Recursion
+ * ------------------------------------------------------------------ */
+typedef struct {
+  NameSet *out;
+  const NameSet *scope;
+} CellScanCtx;
+
+static void cell_collect_inner_mentions(ASTNode **slot, void *ctx);
+static void cell_collect_mutations(ASTNode **slot, void *ctx);
+
+static void cell_inner_fn_scan(ASTNode *fn, const NameSet *outer_scope,
+                                 NameSet *captures, NameSet *mutated) {
+  if (!fn || fn->type != AST_FUNCTION)
+    return;
+  NameSet shadow = {0};
+  for (int i = 0; i < fn->as.func_def.param_count; i++)
+    ns_add(&shadow, fn->as.func_def.params[i]);
+  ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count, global_slot, &shadow);
+  for (int i = 0; i < fn->as.func_def.body_count; i++) {
+    ASTNode *st = fn->as.func_def.body[i];
+    if (st && st->type == AST_DECLARATION)
+      ns_add(&shadow, st->as.decl.name);
+    else if (st && st->type == AST_FUNCTION && st->as.func_def.name)
+      ns_add(&shadow, st->as.func_def.name);
+  }
+  NameSet sub = {0};
+  for (int i = 0; i < outer_scope->n; i++) {
+    if (!ns_has(&shadow, outer_scope->v[i]))
+      ns_add(&sub, outer_scope->v[i]);
+  }
+  if (sub.n > 0) {
+    CellScanCtx mc = {captures, &sub};
+    ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count,
+                   cell_collect_inner_mentions, &mc);
+    CellScanCtx muc = {mutated, &sub};
+    ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count,
+                   cell_collect_mutations, &muc);
+  }
+  free(shadow.v);
+  free(sub.v);
+}
+
+static void cell_collect_inner_mentions_rec(ASTNode **slot, void *ctx) {
+  ASTNode *n = *slot;
+  CellScanCtx *c = (CellScanCtx *)ctx;
+  if (!n)
+    return;
+  if (n->type == AST_EXPR_LAMBDA) {
+    ASTNode *fn = n->as.lambda_expr.fn;
+    if (!fn || fn->as.func_def.name)
+      return;
+    NameSet shadow = {0};
+    for (int i = 0; i < fn->as.func_def.param_count; i++)
+      ns_add(&shadow, fn->as.func_def.params[i]);
+    ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count, global_slot, &shadow);
+    for (int i = 0; i < fn->as.func_def.body_count; i++) {
+      ASTNode *st = fn->as.func_def.body[i];
+      if (st && st->type == AST_DECLARATION)
+        ns_add(&shadow, st->as.decl.name);
+    }
+    NameSet sub = {0};
+    for (int i = 0; i < c->scope->n; i++)
+      if (!ns_has(&shadow, c->scope->v[i]))
+        ns_add(&sub, c->scope->v[i]);
+    if (sub.n > 0) {
+      CellScanCtx sc = {c->out, &sub};
+      ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count,
+                     cell_collect_inner_mentions_rec, &sc);
+    }
+    free(shadow.v);
+    free(sub.v);
+    return;
+  }
+  if (n->type == AST_FUNCTION) {
+    NameSet dummy = {0};
+    cell_inner_fn_scan(n, c->scope, c->out, &dummy);
+    free(dummy.v);
+    return;
+  }
+  NameSet names = {0};
+  ast_each_name(n, ns_add_name, &names);
+  for (int i = 0; i < names.n; i++) {
+    if (ns_has(c->scope, names.v[i]))
+      ns_add(c->out, names.v[i]);
+  }
+  free(names.v);
+  ast_each_child(n, cell_collect_inner_mentions_rec, ctx);
+}
+
+static void cell_collect_inner_mentions(ASTNode **slot, void *ctx) {
+  cell_collect_inner_mentions_rec(slot, ctx);
+}
+
+static void cell_find_captures_in_outer(ASTNode **slot, void *ctx) {
+  ASTNode *n = *slot;
+  if (!n)
+    return;
+  if (n->type == AST_EXPR_LAMBDA) {
+    if (!n->as.lambda_expr.fn || n->as.lambda_expr.fn->as.func_def.name)
+      return;
+    cell_collect_inner_mentions_rec(slot, ctx);
+    return;
+  }
+  if (n->type == AST_FUNCTION) {
+    cell_collect_inner_mentions_rec(slot, ctx);
+    return;
+  }
+  ast_each_child(n, cell_find_captures_in_outer, ctx);
+}
+
+static void cell_collect_mutations(ASTNode **slot, void *ctx) {
+  ASTNode *n = *slot;
+  CellScanCtx *c = (CellScanCtx *)ctx;
+  if (!n)
+    return;
+  if (n->type == AST_FUNCTION) {
+    NameSet dummy_cap = {0};
+    cell_inner_fn_scan(n, c->scope, &dummy_cap, c->out);
+    free(dummy_cap.v);
+    return;
+  }
+  if (n->type == AST_EXPR_LAMBDA) {
+    if (!n->as.lambda_expr.fn || n->as.lambda_expr.fn->as.func_def.name)
+      return;
+    NameSet dummy_cap = {0};
+    cell_inner_fn_scan(n->as.lambda_expr.fn, c->scope, &dummy_cap, c->out);
+    free(dummy_cap.v);
+    return;
+  }
+  if (n->type == AST_MUTATION && ns_has(c->scope, n->as.mutation.name)) {
+    ns_add(c->out, n->as.mutation.name);
+  } else if (n->type == AST_ASK && ns_has(c->scope, n->as.ask_stmt.var_name)) {
+    ns_add(c->out, n->as.ask_stmt.var_name);
+  } else if (n->type == AST_SWAP && !n->as.swap_stmt.is_pair) {
+    if (n->as.swap_stmt.left && n->as.swap_stmt.left->type == AST_EXPR_VARIABLE &&
+        ns_has(c->scope, n->as.swap_stmt.left->as.variable.name))
+      ns_add(c->out, n->as.swap_stmt.left->as.variable.name);
+    if (n->as.swap_stmt.right && n->as.swap_stmt.right->type == AST_EXPR_VARIABLE &&
+        ns_has(c->scope, n->as.swap_stmt.right->as.variable.name))
+      ns_add(c->out, n->as.swap_stmt.right->as.variable.name);
+  }
+  ast_each_child(n, cell_collect_mutations, ctx);
+}
+
+static ASTNode *call1_bi(const char *fn, ASTNode *a, int line) {
+  ASTNode *c = call1(fn, a, line);
+  c->as.call_expr.builtin_only = true;
+  return c;
+}
+static ASTNode *call2_bi(const char *fn, ASTNode *a, ASTNode *b, int line) {
+  ASTNode *c = call2(fn, a, b, line);
+  c->as.call_expr.builtin_only = true;
+  return c;
+}
+
+static void cell_rewrite_slot(ASTNode **slot, void *ctx) {
+  ASTNode *n = *slot;
+  const NameSet *boxed = (const NameSet *)ctx;
+  if (!n || boxed->n == 0)
+    return;
+
+  if (n->type == AST_FUNCTION || n->type == AST_EXPR_LAMBDA) {
+    ASTNode *fn = (n->type == AST_FUNCTION) ? n : n->as.lambda_expr.fn;
+    if (!fn || (n->type == AST_EXPR_LAMBDA && fn->as.func_def.name))
+      return;
+    NameSet shadow = {0};
+    for (int i = 0; i < fn->as.func_def.param_count; i++)
+      ns_add(&shadow, fn->as.func_def.params[i]);
+    ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count, global_slot, &shadow);
+    for (int i = 0; i < fn->as.func_def.body_count; i++) {
+      ASTNode *st = fn->as.func_def.body[i];
+      if (st && st->type == AST_DECLARATION)
+        ns_add(&shadow, st->as.decl.name);
+      else if (st && st->type == AST_FUNCTION && st->as.func_def.name)
+        ns_add(&shadow, st->as.func_def.name);
+    }
+    NameSet sub = {0};
+    for (int i = 0; i < boxed->n; i++)
+      if (!ns_has(&shadow, boxed->v[i]))
+        ns_add(&sub, boxed->v[i]);
+    if (sub.n > 0)
+      ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count, cell_rewrite_slot, &sub);
+    free(shadow.v);
+    free(sub.v);
+    return;
+  }
+
+  /* Leave already-lowered __cell_* raw handle arguments untouched */
+  if (n->type == AST_EXPR_CALL && n->as.call_expr.builtin_only &&
+      n->as.call_expr.func_name &&
+      (strcmp(n->as.call_expr.func_name, "__cell_get") == 0 ||
+       strcmp(n->as.call_expr.func_name, "__cell_set") == 0 ||
+       strcmp(n->as.call_expr.func_name, "__cell_new") == 0)) {
+    return;
+  }
+
+  /* Desugar `swap a and b` when either side is a boxed variable before unwrapping reads */
+  if (n->type == AST_SWAP && !n->as.swap_stmt.is_pair) {
+    ASTNode *l = n->as.swap_stmt.left;
+    ASTNode *r = n->as.swap_stmt.right;
+    bool l_box = l && l->type == AST_EXPR_VARIABLE && ns_has(boxed, l->as.variable.name);
+    bool r_box = r && r->type == AST_EXPR_VARIABLE && ns_has(boxed, r->as.variable.name);
+    if (l_box && r_box) {
+      char *tmp = hidden_name("swap_tmp");
+      char *ln = l->as.variable.name;
+      char *rn = r->as.variable.name;
+      ASTNode *w = ast_new(AST_WHEN, n->line);
+      w->as.when_stmt.condition = bool_node(true, n->line);
+      w->as.when_stmt.then_body = (ASTNode **)malloc(sizeof(ASTNode *) * 3);
+      w->as.when_stmt.then_body[0] = decl_node(tmp, call1_bi("__cell_get", var_node(ln, n->line), n->line), false, n->line);
+      w->as.when_stmt.then_body[1] = expr_stmt_node(call2_bi("__cell_set", var_node(ln, n->line), call1_bi("__cell_get", var_node(rn, n->line), n->line), n->line), n->line);
+      w->as.when_stmt.then_body[2] = expr_stmt_node(call2_bi("__cell_set", var_node(rn, n->line), var_node(tmp, n->line), n->line), n->line);
+      w->as.when_stmt.then_count = 3;
+      *slot = w;
+      return;
+    }
+  }
+
+  ast_each_child(n, cell_rewrite_slot, ctx);
+
+  switch (n->type) {
+  case AST_DECLARATION:
+    if (ns_has(boxed, n->as.decl.name)) {
+      ASTNode *init = n->as.decl.init_expr ? n->as.decl.init_expr
+                                           : ast_new(AST_EXPR_LITERAL_NULL, n->line);
+      n->as.decl.init_expr = call1_bi("__cell_new", init, n->line);
+    }
+    break;
+  case AST_MUTATION:
+    if (ns_has(boxed, n->as.mutation.name)) {
+      char *vn = n->as.mutation.name;
+      ASTNode *rhs = n->as.mutation.val_expr;
+      ASTNode *nv = rhs;
+      if (n->as.mutation.op == ENLNG_TOKEN_INC_BY) {
+        nv = binary_node(ENLNG_TOKEN_ADD,
+                         call1_bi("__cell_get", var_node(vn, n->line), n->line),
+                         rhs, n->line);
+      } else if (n->as.mutation.op == ENLNG_TOKEN_DEC_BY) {
+        nv = binary_node(ENLNG_TOKEN_SUB,
+                         call1_bi("__cell_get", var_node(vn, n->line), n->line),
+                         rhs, n->line);
+      }
+      *slot = expr_stmt_node(call2_bi("__cell_set", var_node(vn, n->line), nv, n->line), n->line);
+    }
+    break;
+  case AST_EXPR_VARIABLE:
+    if (ns_has(boxed, n->as.variable.name)) {
+      *slot = call1_bi("__cell_get", var_node(n->as.variable.name, n->line), n->line);
+    }
+    break;
+  case AST_EXPR_INDEX:
+    if (!n->as.index_expr.target && n->as.index_expr.arr_name &&
+        ns_has(boxed, n->as.index_expr.arr_name)) {
+      n->as.index_expr.target =
+          call1_bi("__cell_get", var_node(n->as.index_expr.arr_name, n->line), n->line);
+      n->as.index_expr.arr_name = NULL;
+    }
+    break;
+  case AST_EXPR_FIELD:
+    if (!n->as.field_expr.target && n->as.field_expr.obj_name &&
+        ns_has(boxed, n->as.field_expr.obj_name)) {
+      n->as.field_expr.target =
+          call1_bi("__cell_get", var_node(n->as.field_expr.obj_name, n->line), n->line);
+      n->as.field_expr.obj_name = NULL;
+    }
+    break;
+  case AST_INDEX_MUTATION:
+    if (!n->as.index_mutation.target_expr && n->as.index_mutation.arr_name &&
+        ns_has(boxed, n->as.index_mutation.arr_name)) {
+      n->as.index_mutation.target_expr =
+          call1_bi("__cell_get", var_node(n->as.index_mutation.arr_name, n->line), n->line);
+      n->as.index_mutation.arr_name = NULL;
+    }
+    break;
+  case AST_FOR_EACH:
+    if (!n->as.for_each.list_expr && n->as.for_each.list_name &&
+        ns_has(boxed, n->as.for_each.list_name)) {
+      n->as.for_each.list_expr =
+          call1_bi("__cell_get", var_node(n->as.for_each.list_name, n->line), n->line);
+      n->as.for_each.list_name = enlng_strdup("_each_coll");
+    }
+    break;
+  case AST_EXPR_CALL:
+    if (!n->as.call_expr.builtin_only && n->as.call_expr.func_name &&
+        ns_has(boxed, n->as.call_expr.func_name)) {
+      ASTNode *arglist = ast_new(AST_EXPR_LIST_LITERAL, n->line);
+      arglist->as.list_literal.elements = n->as.call_expr.args;
+      arglist->as.list_literal.count = n->as.call_expr.arg_count;
+      *slot = call2_bi("__call_val",
+                       call1_bi("__cell_get", var_node(n->as.call_expr.func_name, n->line), n->line),
+                       arglist, n->line);
+    }
+    break;
+  case AST_SORT:
+    /* in-place mutation of boxed list reads the list value */
+    break;
+  default:
+    break;
+  }
+}
+
+static void collect_declared_names(ASTNode **slot, void *ctx) {
+  ASTNode *n = *slot;
+  NameSet *s = (NameSet *)ctx;
+  if (!n || n->type == AST_FUNCTION || n->type == AST_EXPR_LAMBDA)
+    return;
+  if (n->type == AST_DECLARATION)
+    ns_add(s, n->as.decl.name);
+  ast_each_child(n, collect_declared_names, ctx);
+}
+
+static void box_cells_in_body(ASTNode ***body_ptr, int *body_count_ptr,
+                                char **params, int own, bool has_defaults,
+                                int min_count, const NameSet *extra_globals,
+                                int line) {
+  ASTNode **body = *body_ptr;
+  int bc = *body_count_ptr;
+  NameSet scope = {0}, globs = {0}, decls = {0};
+  for (int i = 0; i < own; i++)
+    ns_add(&scope, params[i]);
+  if (extra_globals)
+    for (int i = 0; i < extra_globals->n; i++)
+      ns_add(&globs, extra_globals->v[i]);
+  ast_body_slots(body, bc, global_slot, &globs);
+  ast_body_slots(body, bc, assigned_slot, &scope);
+  ast_body_slots(body, bc, collect_declared_names, &decls);
+  /* Exclude globals */
+  NameSet clean_scope = {0};
+  for (int i = 0; i < scope.n; i++) {
+    if (!ns_has(&globs, scope.v[i]))
+      ns_add(&clean_scope, scope.v[i]);
+  }
+  int insert_at = 0;
+  if (has_defaults) {
+    int max_nd = own - min_count;
+    while (insert_at < bc && insert_at < max_nd &&
+           body[insert_at] && body[insert_at]->type == AST_WHEN)
+      insert_at++;
+  }
+  NameSet captures = {0}, mutated = {0}, boxed = {0};
+  CellScanCtx cctx = {&captures, &clean_scope};
+  ast_body_slots(body, bc, cell_find_captures_in_outer, &cctx);
+  if (captures.n > 0 && insert_at < bc) {
+    CellScanCtx mctx = {&mutated, &clean_scope};
+    ast_body_slots(body + insert_at, bc - insert_at, cell_collect_mutations, &mctx);
+    for (int i = 0; i < captures.n; i++) {
+      if (ns_has(&mutated, captures.v[i]))
+        ns_add(&boxed, captures.v[i]);
+    }
+  }
+  if (boxed.n > 0) {
+    if (insert_at < bc)
+      ast_body_slots(body + insert_at, bc - insert_at, cell_rewrite_slot, &boxed);
+    NameSet to_wrap = {0}, to_decl_null = {0};
+    for (int i = 0; i < boxed.n; i++) {
+      const char *v = boxed.v[i];
+      bool is_param = false;
+      for (int p = 0; p < own; p++) {
+        if (strcmp(params[p], v) == 0) {
+          is_param = true;
+          break;
+        }
+      }
+      if (is_param)
+        ns_add(&to_wrap, v);
+      else if (!ns_has(&decls, v))
+        ns_add(&to_decl_null, v);
+    }
+    if (to_wrap.n > 0 || to_decl_null.n > 0) {
+      int extra = to_wrap.n + to_decl_null.n;
+      ASTNode **nb = (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)(bc + extra));
+      for (int i = 0; i < insert_at; i++)
+        nb[i] = body[i];
+      int k = insert_at;
+      for (int i = 0; i < to_wrap.n; i++) {
+        ASTNode *m = ast_new(AST_MUTATION, line);
+        m->as.mutation.name = enlng_strdup(to_wrap.v[i]);
+        m->as.mutation.op = ENLNG_TOKEN_ASSIGN;
+        m->as.mutation.val_expr =
+            call1_bi("__cell_new", var_node(to_wrap.v[i], line), line);
+        nb[k++] = m;
+      }
+      for (int i = 0; i < to_decl_null.n; i++) {
+        nb[k++] = decl_node(to_decl_null.v[i],
+                            call1_bi("__cell_new", ast_new(AST_EXPR_LITERAL_NULL, line), line),
+                            false, line);
+      }
+      for (int i = insert_at; i < bc; i++)
+        nb[k++] = body[i];
+      free(body);
+      *body_ptr = nb;
+      *body_count_ptr = bc + extra;
+    }
+    free(to_wrap.v);
+    free(to_decl_null.v);
+  }
+  free(scope.v);
+  free(globs.v);
+  free(decls.v);
+  free(clean_scope.v);
+  free(captures.v);
+  free(mutated.v);
+  free(boxed.v);
+}
+
+static void box_cells_in_fn(ASTNode *fn) {
+  if (!fn || fn->type != AST_FUNCTION || fn->as.func_def.is_ffi)
+    return;
+  int own = fn->as.func_def.param_count - fn->as.func_def.hidden_count;
+  box_cells_in_body(&fn->as.func_def.body, &fn->as.func_def.body_count,
+                    fn->as.func_def.params, own, fn->as.func_def.has_defaults,
+                    fn->as.func_def.min_count, NULL, fn->line);
+}
+
+typedef struct {
+  const char *self_name;
+  const char *target_name;
+  char **caps;
+  int ncap;
+  int own_argc;
+  bool can_direct;
+} SelfRecCtx;
+
+static void self_rec_check_slot(ASTNode **slot, void *ctx) {
+  ASTNode *n = *slot;
+  SelfRecCtx *c = (SelfRecCtx *)ctx;
+  if (!n || !c->can_direct)
+    return;
+  if (n->type == AST_FUNCTION || n->type == AST_EXPR_LAMBDA) {
+    /* If any deeper inner function mentions self_name, keep self closure! */
+    NameSet used = {0};
+    mention_slot(slot, &used);
+    if (ns_has(&used, c->self_name))
+      c->can_direct = false;
+    free(used.v);
+    return;
+  }
+  if (n->type == AST_EXPR_VARIABLE && n->as.variable.name &&
+      strcmp(n->as.variable.name, c->self_name) == 0) {
+    c->can_direct = false;
+    return;
+  }
+  if (n->type == AST_MUTATION && n->as.mutation.name &&
+      strcmp(n->as.mutation.name, c->self_name) == 0) {
+    c->can_direct = false;
+    return;
+  }
+  if (n->type == AST_DECLARATION && n->as.decl.name &&
+      strcmp(n->as.decl.name, c->self_name) == 0) {
+    c->can_direct = false;
+    return;
+  }
+  if (n->type == AST_EXPR_CALL && !n->as.call_expr.builtin_only &&
+      n->as.call_expr.func_name &&
+      strcmp(n->as.call_expr.func_name, c->self_name) == 0 &&
+      n->as.call_expr.arg_count != c->own_argc) {
+    /* Mismatched call arity should preserve existing arity/default checks */
+    c->can_direct = false;
+    return;
+  }
+  ast_each_child(n, self_rec_check_slot, ctx);
+}
+
+static void self_rec_rewrite_slot(ASTNode **slot, void *ctx) {
+  ASTNode *n = *slot;
+  SelfRecCtx *c = (SelfRecCtx *)ctx;
+  if (!n || n->type == AST_FUNCTION || n->type == AST_EXPR_LAMBDA)
+    return;
+  ast_each_child(n, self_rec_rewrite_slot, ctx);
+  if (n->type == AST_EXPR_CALL && !n->as.call_expr.builtin_only &&
+      n->as.call_expr.func_name &&
+      strcmp(n->as.call_expr.func_name, c->self_name) == 0) {
+    n->as.call_expr.func_name = enlng_strdup(c->target_name);
+    n->as.call_expr.direct_full_args = true;
+    int oldc = n->as.call_expr.arg_count;
+    n->as.call_expr.args = (ASTNode **)realloc(
+        n->as.call_expr.args, sizeof(ASTNode *) * (size_t)(oldc + c->ncap + 1));
+    for (int i = 0; i < c->ncap; i++)
+      n->as.call_expr.args[oldc + i] = var_node(c->caps[i], n->line);
+    n->as.call_expr.arg_count = oldc + c->ncap;
+  }
+}
+
+typedef struct {
+  const NameSet *top_decls;
+} TopMutCtx;
+
+static void inject_top_decl_globals(ASTNode *fn, const NameSet *top_decls) {
+  if (!fn || fn->type != AST_FUNCTION)
+    return;
+  NameSet shadow = {0};
+  for (int i = 0; i < fn->as.func_def.param_count; i++)
+    ns_add(&shadow, fn->as.func_def.params[i]);
+  ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count, global_slot, &shadow);
+  for (int i = 0; i < fn->as.func_def.body_count; i++) {
+    ASTNode *st = fn->as.func_def.body[i];
+    if (st && st->type == AST_DECLARATION)
+      ns_add(&shadow, st->as.decl.name);
+    else if (st && st->type == AST_FUNCTION && st->as.func_def.name)
+      ns_add(&shadow, st->as.func_def.name);
+  }
+  NameSet scope = {0}, mutated = {0}, need_gl = {0};
+  for (int i = 0; i < top_decls->n; i++)
+    if (!ns_has(&shadow, top_decls->v[i]))
+      ns_add(&scope, top_decls->v[i]);
+  if (scope.n > 0) {
+    CellScanCtx mctx = {&mutated, &scope};
+    ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count,
+                   cell_collect_mutations, &mctx);
+    for (int i = 0; i < mutated.n; i++)
+      ns_add(&need_gl, mutated.v[i]);
+  }
+  if (need_gl.n > 0) {
+    ASTNode *gl = ast_new(AST_GLOBAL, fn->line);
+    gl->as.global_stmt.count = need_gl.n;
+    gl->as.global_stmt.names = (char **)malloc(sizeof(char *) * (size_t)need_gl.n);
+    for (int i = 0; i < need_gl.n; i++)
+      gl->as.global_stmt.names[i] = enlng_strdup(need_gl.v[i]);
+    int bc = fn->as.func_def.body_count;
+    ASTNode **nb = (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)(bc + 1));
+    nb[0] = gl;
+    for (int i = 0; i < bc; i++)
+      nb[i + 1] = fn->as.func_def.body[i];
+    free(fn->as.func_def.body);
+    fn->as.func_def.body = nb;
+    fn->as.func_def.body_count = bc + 1;
+  }
+  free(shadow.v);
+  free(scope.v);
+  free(mutated.v);
+  free(need_gl.v);
+}
+
+/* Recursively propagate top-level `global` declarations to lambdas nested in top-level statements */
+static void top_lambda_globals_slot(ASTNode **slot, void *ctx) {
+  ASTNode *n = *slot;
+  const NameSet *top_decls = (const NameSet *)ctx;
+  if (!n)
+    return;
+  if (n->type == AST_EXPR_LAMBDA) {
+    inject_top_decl_globals(n->as.lambda_expr.fn, top_decls);
+    ast_body_slots(n->as.lambda_expr.fn->as.func_def.body,
+                   n->as.lambda_expr.fn->as.func_def.body_count,
+                   top_lambda_globals_slot, ctx);
+    return;
+  }
+  if (n->type == AST_FUNCTION) {
+    inject_top_decl_globals(n, top_decls);
+    ast_body_slots(n->as.func_def.body, n->as.func_def.body_count,
+                   top_lambda_globals_slot, ctx);
+    return;
+  }
+  ast_each_child(n, top_lambda_globals_slot, ctx);
+}
+
 /* ---------------------------------------------------------------------
  * Inner functions and `function with x: ...`
  *
@@ -495,7 +1071,24 @@ static void lift_one(ASTNode *lam, const char *self, LiftCtx *c) {
   lam->as.lambda_expr.caps = caps;
   lam->as.lambda_expr.ncap = ncap;
 
-  if (self) { /* inner = the function itself, so it can call itself */
+  bool did_direct_self = false;
+  if (self) {
+    SelfRecCtx sctx = {self, fn->as.func_def.name, caps, ncap, pc, true};
+    if (!fn->as.func_def.has_defaults && fn->as.func_def.vararg_idx < 0 &&
+        fn->as.func_def.kwarg_idx < 0) {
+      ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count,
+                     self_rec_check_slot, &sctx);
+      if (sctx.can_direct) {
+        ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count,
+                       self_rec_rewrite_slot, &sctx);
+        did_direct_self = true;
+      }
+    }
+  }
+
+  box_cells_in_fn(fn);
+
+  if (self && !did_direct_self) { /* inner = the function itself, so it can call itself */
     ASTNode *again = ast_new(AST_EXPR_LAMBDA, lam->line);
     again->as.lambda_expr.fn = fn;
     again->as.lambda_expr.caps = caps;
@@ -505,7 +1098,7 @@ static void lift_one(ASTNode *lam, const char *self, LiftCtx *c) {
     set->as.mutation.op = ENLNG_TOKEN_ASSIGN;
     set->as.mutation.val_expr = again;
     int bc = fn->as.func_def.body_count;
-    ASTNode **nb = (ASTNode **)malloc(sizeof(ASTNode *) * (bc + 1));
+    ASTNode **nb = (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)(bc + 1));
     nb[0] = set;
     for (int i = 0; i < bc; i++)
       nb[i + 1] = fn->as.func_def.body[i];
@@ -524,6 +1117,7 @@ static void lift_one(ASTNode *lam, const char *self, LiftCtx *c) {
   free(own.v);
   free(used.v);
   free(globals.v);
+  free(inner.v);
 }
 
 static void lift_slot(ASTNode **slot, void *ctx) {
@@ -571,11 +1165,20 @@ static void lift_program(ASTNode *prog) {
     if (!ns_has(&decls, top.v[i]))
       ns_add(&main_vis, top.v[i]);
 
+  /* Propagate `global <top_decl>` for lambdas created at top level */
+  for (int i = 0; i < count; i++) {
+    ASTNode *s = prog->as.program.statements[i];
+    if (!s || s->type == AST_FUNCTION)
+      continue;
+    top_lambda_globals_slot(&prog->as.program.statements[i], &decls);
+  }
+
   for (int i = 0; i < count; i++) {
     ASTNode *s = prog->as.program.statements[i];
     if (!s)
       continue;
     if (s->type == AST_FUNCTION) {
+      box_cells_in_fn(s);
       NameSet vis = {0}, glob = {0}, all = {0};
       for (int k = 0; k < s->as.func_def.param_count; k++)
         ns_add(&all, s->as.func_def.params[k]);
@@ -585,6 +1188,14 @@ static void lift_program(ASTNode *prog) {
         if (!ns_has(&glob, all.v[k]))
           ns_add(&vis, all.v[k]);
       lift_body(s->as.func_def.body, s->as.func_def.body_count, s->as.func_def.name, &vis);
+    } else if (s->type == AST_TRY) {
+      box_cells_in_body(&s->as.try_stmt.body, &s->as.try_stmt.body_count,
+                        NULL, 0, false, 0, &decls, s->line);
+      if (s->as.try_stmt.handler_count > 0)
+        box_cells_in_body(&s->as.try_stmt.handler, &s->as.try_stmt.handler_count,
+                          NULL, 0, false, 0, &decls, s->line);
+      LiftCtx c = {"main", &main_vis};
+      lift_slot(&prog->as.program.statements[i], &c);
     } else {
       LiftCtx c = {"main", &main_vis};
       lift_slot(&prog->as.program.statements[i], &c);
@@ -617,7 +1228,23 @@ typedef struct {
   int nmethods;
   int mro[32];
   int nmro;
+  char **contracts;
+  int ncontracts;
+  char **type_params;
+  int type_param_count;
 } OopClass;
+
+typedef struct {
+  char *name;
+  char **methods;
+  int *margc;
+  char ***mparam_types;
+  char **mret_types;
+  int nmethods;
+  char **type_params;
+  int type_param_count;
+  int line;
+} OopContract;
 
 typedef struct {
   char *name;
@@ -627,6 +1254,8 @@ typedef struct {
 
 static OopClass *g_cls = NULL;
 static int g_ncls = 0, g_capcls = 0;
+static OopContract *g_contracts = NULL;
+static int g_ncontracts = 0, g_capcontracts = 0;
 static OopDisp *g_disp = NULL;
 static int g_ndisp = 0, g_capdisp = 0;
 static char **g_isnames = NULL;
@@ -642,10 +1271,18 @@ static int g_ngen = 0, g_capgen = 0;
 static void oop_reset(void) {
   g_block_depth = 0;
   g_ncls = 0;
+  g_ncontracts = 0;
   g_ndisp = 0;
   g_nis = 0;
   g_nextra = 0;
   g_ngen = 0;
+}
+
+static int oop_find_contract(const char *name) {
+  for (int i = 0; i < g_ncontracts; i++)
+    if (strcmp(g_contracts[i].name, name) == 0)
+      return i;
+  return -1;
 }
 
 static int oop_find_class(const char *name) {
@@ -653,6 +1290,18 @@ static int oop_find_class(const char *name) {
     if (strcmp(g_cls[i].name, name) == 0)
       return i;
   return -1;
+}
+
+static bool oop_has_contract(int ci, const char *cname) {
+  if (ci < 0 || ci >= g_ncls || !cname)
+    return false;
+  for (int m = 0; m < g_cls[ci].nmro; m++) {
+    int mc = g_cls[ci].mro[m];
+    for (int k = 0; k < g_cls[mc].ncontracts; k++)
+      if (strcmp(g_cls[mc].contracts[k], cname) == 0)
+        return true;
+  }
+  return false;
 }
 
 static bool oop_is_ident(Token *t, const char *word) {
@@ -982,38 +1631,247 @@ static ASTNode *ast_new(ASTNodeType type, int line) {
   ASTNode *node = (ASTNode *)calloc(1, sizeof(ASTNode));
   node->type = type;
   node->line = line;
+  if (type == AST_FUNCTION) {
+    node->as.func_def.vararg_idx = -1;
+    node->as.func_def.kwarg_idx = -1;
+  }
   return node;
 }
 
 /* Expression parsing with Precedence */
+/* Type annotations and generic parameter lists (M2) */
+static bool skip_type_expr_tokens(Parser *p, int idx, int *next_idx) {
+  Token *t0 = peek(p, idx);
+  if (t0->type == ENLNG_TOKEN_LT) {
+    int inner = 0;
+    if (!skip_type_expr_tokens(p, idx + 1, &inner))
+      return false;
+    if (peek(p, inner)->type != ENLNG_TOKEN_GT)
+      return false;
+    *next_idx = inner + 1;
+    return true;
+  }
+  int cur = idx;
+  if (tok_is(t0, "unsigned") && tok_is(peek(p, idx + 1), "whole") &&
+      tok_is(peek(p, idx + 2), "number")) {
+    cur += 3;
+  } else if ((tok_is(t0, "whole") && tok_is(peek(p, idx + 1), "number")) ||
+             (tok_is(t0, "small") && tok_is(peek(p, idx + 1), "number")) ||
+             (tok_is(t0, "small") && tok_is(peek(p, idx + 1), "float"))) {
+    cur += 2;
+  } else if (t0->type == ENLNG_TOKEN_FUNCTION || t0->type == ENLNG_TOKEN_NULL ||
+             t0->type == ENLNG_TOKEN_IDENTIFIER) {
+    cur += 1;
+  } else {
+    return false;
+  }
+  if (peek(p, cur)->type == ENLNG_TOKEN_LT) {
+    cur++;
+    for (;;) {
+      int sub_next = cur;
+      if (!skip_type_expr_tokens(p, cur, &sub_next))
+        return false;
+      cur = sub_next;
+      if (peek(p, cur)->type == ENLNG_TOKEN_COMMA) {
+        cur++;
+        continue;
+      }
+      if (peek(p, cur)->type == ENLNG_TOKEN_GT) {
+        cur++;
+        break;
+      }
+      return false;
+    }
+  }
+  *next_idx = cur;
+  return true;
+}
+
+static bool is_with_param_type_colon(Parser *p) {
+  if (!check(p, ENLNG_TOKEN_COLON))
+    return false;
+  Token *t1 = peek(p, 1);
+  if (t1->type == ENLNG_TOKEN_NEWLINE || t1->type == ENLNG_TOKEN_INDENT ||
+      t1->type == ENLNG_TOKEN_DEDENT || t1->type == ENLNG_TOKEN_EOF)
+    return false;
+  int after = 1;
+  if (!skip_type_expr_tokens(p, 1, &after))
+    return false;
+  Token *ta = peek(p, after);
+  if (ta->type == ENLNG_TOKEN_COMMA || ta->type == ENLNG_TOKEN_AS ||
+      ta->type == ENLNG_TOKEN_ASSIGN || ta->type == ENLNG_TOKEN_COLON ||
+      ta->type == ENLNG_TOKEN_FROM || tok_is(ta, "gives") ||
+      tok_is(ta, "giving") ||
+      (ta->type == ENLNG_TOKEN_SUB && peek(p, after + 1)->type == ENLNG_TOKEN_GT))
+    return true;
+  return false;
+}
+
+static char *parse_type_expr(Parser *p, int line) {
+  if (match(p, ENLNG_TOKEN_LT)) {
+    char *inner = parse_type_expr(p, line);
+    if (!match(p, ENLNG_TOKEN_GT))
+      set_error(p, "Expected '>' after generic type expression", line);
+    return inner;
+  }
+  const char *base = NULL;
+  char *allocated_base = NULL;
+  Token *t0 = peek(p, 0);
+  if (tok_is(t0, "unsigned") && tok_is(peek(p, 1), "whole") &&
+      tok_is(peek(p, 2), "number")) {
+    advance(p); advance(p); advance(p);
+    base = "unsigned whole number";
+  } else if (tok_is(t0, "whole") && tok_is(peek(p, 1), "number")) {
+    advance(p); advance(p);
+    base = "whole number";
+  } else if (tok_is(t0, "small") && tok_is(peek(p, 1), "number")) {
+    advance(p); advance(p);
+    base = "small number";
+  } else if (tok_is(t0, "small") && tok_is(peek(p, 1), "float")) {
+    advance(p); advance(p);
+    base = "small float";
+  } else if (match(p, ENLNG_TOKEN_FUNCTION)) {
+    base = "function";
+  } else if (match(p, ENLNG_TOKEN_NULL)) {
+    base = "null";
+  } else if (match(p, ENLNG_TOKEN_IDENTIFIER)) {
+    allocated_base = enlng_strdup(t0->text);
+    base = allocated_base;
+  } else {
+    set_error(p, "Expected a type name", line);
+    return enlng_strdup("any");
+  }
+
+  if (!match(p, ENLNG_TOKEN_LT)) {
+    return allocated_base ? allocated_base : enlng_strdup(base);
+  }
+  size_t cap = strlen(base) + 64, len = strlen(base);
+  char *out = (char *)malloc(cap);
+  strcpy(out, base);
+  if (allocated_base) free(allocated_base);
+  out[len++] = '<';
+  out[len] = '\0';
+  bool first = true;
+  do {
+    if (!first) {
+      if (len + 2 >= cap) { cap *= 2; out = (char *)realloc(out, cap); }
+      out[len++] = ',';
+      out[len] = '\0';
+    }
+    first = false;
+    char *sub = parse_type_expr(p, line);
+    size_t sl = strlen(sub);
+    while (len + sl + 4 >= cap) { cap *= 2; out = (char *)realloc(out, cap); }
+    memcpy(out + len, sub, sl);
+    len += sl;
+    out[len] = '\0';
+    free(sub);
+  } while (!p->has_error && match(p, ENLNG_TOKEN_COMMA));
+  if (!match(p, ENLNG_TOKEN_GT))
+    set_error(p, "Expected '>' after generic type arguments", line);
+  out[len++] = '>';
+  out[len] = '\0';
+  return out;
+}
+
+static void parse_type_param_list(Parser *p, char ***out_tp, int *out_cnt, int line) {
+  *out_tp = NULL;
+  *out_cnt = 0;
+  if (!match(p, ENLNG_TOKEN_LT))
+    return;
+  int cap = 4, cnt = 0;
+  char **tps = (char **)malloc(sizeof(char *) * (size_t)cap);
+  do {
+    Token *tp = peek(p, 0);
+    if (!match(p, ENLNG_TOKEN_IDENTIFIER)) {
+      name_error(p, "Expected generic type parameter name inside '<...>'", line);
+      break;
+    }
+    if (cnt >= cap) {
+      cap *= 2;
+      tps = (char **)realloc(tps, sizeof(char *) * (size_t)cap);
+    }
+    tps[cnt++] = enlng_strdup(tp->text);
+  } while (!p->has_error && match(p, ENLNG_TOKEN_COMMA));
+  if (!match(p, ENLNG_TOKEN_GT))
+    set_error(p, "Expected '>' after generic type parameter list", line);
+  *out_tp = tps;
+  *out_cnt = cnt;
+}
+
+static char *parse_optional_ret_type(Parser *p, int line) {
+  if (peek(p, 0)->type == ENLNG_TOKEN_SUB && peek(p, 1)->type == ENLNG_TOKEN_GT) {
+    advance(p);
+    advance(p);
+    return parse_type_expr(p, line);
+  }
+  if (tok_is(peek(p, 0), "gives") || tok_is(peek(p, 0), "giving")) {
+    advance(p);
+    return parse_type_expr(p, line);
+  }
+  return NULL;
+}
+
 /* The inputs of a function: "with a, b as 5" or "(a, b = 5)". An input may
  * have a default, which is used when the call leaves it out (or gives null).
  * Inputs with a default come last. */
 typedef struct {
   char **names;
   ASTNode **defaults;
+  char **types;
   int count;
   bool has_defaults;
   int min_count;
+  int vararg_idx;
+  int kwarg_idx;
 } ParamList;
 
 static void free_param_list(ParamList *pl) {
-  for (int i = 0; i < pl->count; i++)
+  for (int i = 0; i < pl->count; i++) {
     free(pl->names[i]);
+    if (pl->types)
+      free(pl->types[i]);
+  }
   free(pl->names);
   free(pl->defaults);
+  free(pl->types);
+}
+
+static bool match_ellipsis(Parser *p) {
+  if (peek(p, 0)->type == ENLNG_TOKEN_DOT &&
+      peek(p, 1)->type == ENLNG_TOKEN_DOT &&
+      peek(p, 2)->type == ENLNG_TOKEN_DOT) {
+    advance(p);
+    advance(p);
+    advance(p);
+    return true;
+  }
+  return false;
 }
 
 static void parse_param_list(Parser *p, ParamList *pl, bool paren, int line) {
   int cap = 4;
   pl->names = (char **)malloc(sizeof(char *) * cap);
   pl->defaults = (ASTNode **)calloc((size_t)cap, sizeof(ASTNode *));
+  pl->types = (char **)calloc((size_t)cap, sizeof(char *));
   pl->count = 0;
   pl->has_defaults = false;
   pl->min_count = 0;
+  pl->vararg_idx = -1;
+  pl->kwarg_idx = -1;
   if (paren && check(p, ENLNG_TOKEN_RPAREN))
     return;
   do {
+    bool is_va = false, is_kw = false;
+    if (match_ellipsis(p)) {
+      is_va = true;
+    } else if (peek(p, 0)->type == ENLNG_TOKEN_MUL && peek(p, 1)->type == ENLNG_TOKEN_MUL) {
+      advance(p);
+      advance(p);
+      is_kw = true;
+    } else if (match(p, ENLNG_TOKEN_MUL)) {
+      is_va = true;
+    }
     Token *pt = peek(p, 0);
     if (!match(p, ENLNG_TOKEN_IDENTIFIER)) {
       name_error(p, paren ? "Expected a name for an input of the function"
@@ -1021,14 +1879,53 @@ static void parse_param_list(Parser *p, ParamList *pl, bool paren, int line) {
                  line);
       return;
     }
+    if (!is_va && !is_kw && match_ellipsis(p)) {
+      is_kw = true;
+    }
+    if (pl->kwarg_idx >= 0) {
+      set_error(p, "Keyword-options parameter (**opts / opts...) must be the last parameter.", line);
+      return;
+    }
+    if (is_va && pl->vararg_idx >= 0) {
+      set_error(p, "A function can have at most one variadic (...items / *items) parameter.", line);
+      return;
+    }
+    if (!is_va && !is_kw && pl->vararg_idx >= 0) {
+      set_error(p, "Normal parameters cannot appear after a variadic (...items) parameter.", line);
+      return;
+    }
     if (pl->count >= cap) {
       cap *= 2;
       pl->names = (char **)realloc(pl->names, sizeof(char *) * cap);
       pl->defaults = (ASTNode **)realloc(pl->defaults, sizeof(ASTNode *) * cap);
+      pl->types = (char **)realloc(pl->types, sizeof(char *) * cap);
     }
     pl->names[pl->count] = enlng_strdup(pt->text);
     pl->defaults[pl->count] = NULL;
-    if (match(p, ENLNG_TOKEN_AS) || match(p, ENLNG_TOKEN_ASSIGN)) {
+    pl->types[pl->count] = NULL;
+    if (paren && match(p, ENLNG_TOKEN_COLON)) {
+      pl->types[pl->count] = parse_type_expr(p, line);
+    } else if (!paren && is_with_param_type_colon(p) && match(p, ENLNG_TOKEN_COLON)) {
+      pl->types[pl->count] = parse_type_expr(p, line);
+    }
+    if (is_va) {
+      pl->vararg_idx = pl->count;
+    } else if (is_kw) {
+      pl->kwarg_idx = pl->count;
+    } else if (!paren && check(p, ENLNG_TOKEN_AS) && peek(p, 1)->type == ENLNG_TOKEN_LT) {
+      advance(p); /* as */
+      pl->types[pl->count] = parse_type_expr(p, line);
+      if (match(p, ENLNG_TOKEN_AS) || match(p, ENLNG_TOKEN_ASSIGN)) {
+        pl->defaults[pl->count] = parse_expression(p);
+        pl->has_defaults = true;
+      } else if (pl->has_defaults) {
+        set_error(p, "Inputs with a default value must come last. Move this one "
+                     "before the inputs that have a default.", line);
+        return;
+      } else {
+        pl->min_count = pl->count + 1;
+      }
+    } else if (match(p, ENLNG_TOKEN_AS) || match(p, ENLNG_TOKEN_ASSIGN)) {
       pl->defaults[pl->count] = parse_expression(p);
       pl->has_defaults = true;
     } else if (pl->has_defaults) {
@@ -1046,16 +1943,26 @@ static void parse_param_list(Parser *p, ParamList *pl, bool paren, int line) {
  * "when name is null: name = default" for each input with a default. */
 static void apply_params(ASTNode *fn, ParamList *pl) {
   fn->as.func_def.params = pl->names;
+  fn->as.func_def.param_types = pl->types;
   fn->as.func_def.param_count = pl->count;
   fn->as.func_def.has_defaults = pl->has_defaults;
   fn->as.func_def.min_count = pl->min_count;
+  fn->as.func_def.vararg_idx = (pl->count > 0 && pl->vararg_idx >= 0) ? pl->vararg_idx : -1;
+  fn->as.func_def.kwarg_idx = (pl->count > 0 && pl->kwarg_idx >= 0) ? pl->kwarg_idx : -1;
   if (!pl->has_defaults)
     return;
-  int nd = pl->count - pl->min_count;
+  int nd = 0;
+  for (int i = 0; i < pl->count; i++)
+    if (pl->defaults[i])
+      nd++;
+  if (nd == 0)
+    return;
   int bc = fn->as.func_def.body_count;
   ASTNode **nb = (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)(bc + nd));
-  for (int k = 0; k < nd; k++) {
-    int i = pl->min_count + k;
+  int k = 0;
+  for (int i = 0; i < pl->count; i++) {
+    if (!pl->defaults[i])
+      continue;
     int line = pl->defaults[i]->line;
     ASTNode *var = ast_new(AST_EXPR_VARIABLE, line);
     var->as.variable.name = enlng_strdup(pl->names[i]);
@@ -1072,7 +1979,7 @@ static void apply_params(ASTNode *fn, ParamList *pl) {
     w->as.when_stmt.then_body = (ASTNode **)malloc(sizeof(ASTNode *));
     w->as.when_stmt.then_body[0] = set;
     w->as.when_stmt.then_count = 1;
-    nb[k] = w;
+    nb[k++] = w;
   }
   for (int i = 0; i < bc; i++)
     nb[nd + i] = fn->as.func_def.body[i];
@@ -1177,7 +2084,7 @@ static ASTNode *parse_atom(Parser *p, bool allow_with) {
       advance(p); /* async */
       advance(p); /* function / define / action */
     }
-    ParamList pl = {0};
+    ParamList pl = {.vararg_idx = -1, .kwarg_idx = -1};
     bool paren = false;
     if (match(p, ENLNG_TOKEN_WITH) || (paren = match(p, ENLNG_TOKEN_LPAREN))) {
       parse_param_list(p, &pl, paren, t->line);
@@ -1185,6 +2092,8 @@ static ASTNode *parse_atom(Parser *p, bool allow_with) {
         set_error(p, "Expected ')' after the inputs of the function", t->line);
     }
     ASTNode *fn = ast_new(AST_FUNCTION, t->line);
+    char *lam_ret = parse_optional_ret_type(p, t->line);
+    fn->as.func_def.ret_type = lam_ret;
     if (check(p, ENLNG_TOKEN_COLON) && peek(p, 1)->type == ENLNG_TOKEN_NEWLINE) {
       parse_block(p, &fn->as.func_def.body, &fn->as.func_def.body_count);
     } else {
@@ -1764,10 +2673,21 @@ static ASTNode *parse_primary_internal(Parser *p, bool allow_with) {
     return node;
 
   int chain_added = 0;
-  /* Universal Postfix Chaining: node[index], node.field, node at index, node at_first/at_last */
+  /* Universal Postfix Chaining: node[index], node.field, node at index, node at_first/at_last, node(args) */
   while (!p->has_error) {
+    bool is_postfix_call = false;
+    if (check(p, ENLNG_TOKEN_LPAREN) &&
+        (node->type == AST_EXPR_INDEX || node->type == AST_EXPR_FIELD ||
+         node->type == AST_EXPR_CALL || node->type == AST_EXPR_LAMBDA) &&
+        p->cursor > 0) {
+      Token *prev_tok = &p->tokens[p->cursor - 1];
+      Token *lp_tok = peek(p, 0);
+      int prev_len = prev_tok->text ? (int)strlen(prev_tok->text) : 1;
+      if (lp_tok->line == prev_tok->line && lp_tok->col == prev_tok->col + prev_len)
+        is_postfix_call = true;
+    }
     if (check(p, ENLNG_TOKEN_LBRACKET) || check(p, ENLNG_TOKEN_DOT) ||
-        check(p, ENLNG_TOKEN_AT) ||
+        check(p, ENLNG_TOKEN_AT) || is_postfix_call ||
         (check(p, ENLNG_TOKEN_IDENTIFIER) &&
          (strcmp(peek(p, 0)->text, "at_last") == 0 ||
           strcmp(peek(p, 0)->text, "at_first") == 0))) {
@@ -1778,7 +2698,29 @@ static ASTNode *parse_primary_internal(Parser *p, bool allow_with) {
       p->ast_depth++;
       chain_added++;
     }
-    if (match(p, ENLNG_TOKEN_LBRACKET)) {
+    if (is_postfix_call && match(p, ENLNG_TOKEN_LPAREN)) {
+      int cap = 4;
+      int count = 0;
+      ASTNode **args = (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)cap);
+      if (!check(p, ENLNG_TOKEN_RPAREN)) {
+        do {
+          if (count >= cap) {
+            cap *= 2;
+            args = (ASTNode **)realloc(args, sizeof(ASTNode *) * (size_t)cap);
+          }
+          args[count++] = parse_expression(p);
+        } while (!p->has_error && match(p, ENLNG_TOKEN_COMMA));
+      }
+      if (!match(p, ENLNG_TOKEN_RPAREN)) {
+        set_error(p, "Expected ')' after call arguments", node->line);
+        free(args);
+        break;
+      }
+      ASTNode *arglist = ast_new(AST_EXPR_LIST_LITERAL, node->line);
+      arglist->as.list_literal.elements = args;
+      arglist->as.list_literal.count = count;
+      node = call2_bi("__call_val", node, arglist, node->line);
+    } else if (match(p, ENLNG_TOKEN_LBRACKET)) {
       node = parse_index_or_slice(
           p, node,
           node->type == AST_EXPR_VARIABLE ? node->as.variable.name : NULL,
@@ -2045,7 +2987,8 @@ static ASTNode *parse_comparison(Parser *p) {
       } else if (tok_is(k1, "number") || tok_is(k1, "decimal") ||
                  tok_is(k1, "list") || tok_is(k1, "map") ||
                  tok_is(k1, "pointer") || tok_is(k1, "boolean") ||
-                 tok_is(k1, "bytes") ||
+                 tok_is(k1, "bytes") || tok_is(k1, "generator") ||
+                 tok_is(k1, "tensor") ||
                  k1->type == ENLNG_TOKEN_FUNCTION ||
                  (k1->text && strcmp(k1->text, "text") == 0)) {
         kind = k1->type == ENLNG_TOKEN_FUNCTION ? "function" : k1->text;
@@ -2060,16 +3003,18 @@ static ASTNode *parse_comparison(Parser *p) {
         continue;
       }
     }
-    /* "x is a Dog" / "x is not a Dog": skip a / an when a known class follows */
+    /* "x is a Dog" / "x is not a Dog" / "x is a Contract": skip a / an when a known class or contract follows */
     if ((op->type == ENLNG_TOKEN_EQ || negated) &&
         (oop_is_ident(peek(p, 0), "a") || oop_is_ident(peek(p, 0), "an")) &&
         peek(p, 1)->type == ENLNG_TOKEN_IDENTIFIER &&
-        oop_find_class(peek(p, 1)->text) >= 0)
+        (oop_find_class(peek(p, 1)->text) >= 0 ||
+         oop_find_contract(peek(p, 1)->text) >= 0))
       advance(p);
     ASTNode *right = parse_additive(p);
     if ((op->type == ENLNG_TOKEN_EQ || negated) && right &&
         right->type == AST_EXPR_VARIABLE &&
-        oop_find_class(right->as.variable.name) >= 0) {
+        (oop_find_class(right->as.variable.name) >= 0 ||
+         oop_find_contract(right->as.variable.name) >= 0)) {
       char fname[300];
       oop_note_is(right->as.variable.name, op->line);
       snprintf(fname, sizeof(fname), "oop_is_%s", right->as.variable.name);
@@ -2320,8 +3265,19 @@ static bool oop_starts_class(Parser *p) {
   if (peek(p, 1)->type != ENLNG_TOKEN_IDENTIFIER)
     return false;
   Token *t2 = peek(p, 2);
-  return t2->type == ENLNG_TOKEN_COLON || oop_is_ident(t2, "inherits") ||
-         oop_is_ident(t2, "extends");
+  return t2->type == ENLNG_TOKEN_COLON || t2->type == ENLNG_TOKEN_LT ||
+         oop_is_ident(t2, "inherits") || oop_is_ident(t2, "extends") ||
+         oop_is_ident(t2, "follows") || oop_is_ident(t2, "implements");
+}
+
+static bool oop_starts_contract(Parser *p) {
+  Token *t = peek(p, 0);
+  if (!(oop_is_ident(t, "contract") || oop_is_ident(t, "interface")))
+    return false;
+  if (peek(p, 1)->type != ENLNG_TOKEN_IDENTIFIER)
+    return false;
+  Token *t2 = peek(p, 2);
+  return t2->type == ENLNG_TOKEN_COLON || t2->type == ENLNG_TOKEN_LT;
 }
 
 static bool oop_starts_call(Parser *p) {
@@ -2451,6 +3407,18 @@ static ASTNode *parse_oop_new(Parser *p) {
   Token *nw = advance(p);
   Token *ct = advance(p);
   int line = nw->line;
+  if (check(p, ENLNG_TOKEN_LT)) {
+    int dummy_after = 0;
+    if (skip_type_expr_tokens(p, 0, &dummy_after)) {
+      for (int q = 0; q < dummy_after; q++)
+        advance(p);
+    } else {
+      advance(p);
+      while (!check(p, ENLNG_TOKEN_GT) && !check(p, ENLNG_TOKEN_NEWLINE) && !check(p, ENLNG_TOKEN_EOF))
+        advance(p);
+      match(p, ENLNG_TOKEN_GT);
+    }
+  }
   int ci = oop_find_class(ct->text);
   OopClass *c = &g_cls[ci];
 
@@ -2529,9 +3497,11 @@ static ASTNode *parse_oop_new(Parser *p) {
   return m;
 }
 
-static void oop_parse_params(Parser *p, char ***out, int *count, int line) {
+static void oop_parse_params(Parser *p, char ***out, char ***out_types,
+                             int *count, int line) {
   int cap = 6, n = 0;
   char **params = (char **)malloc(sizeof(char *) * cap);
+  char **ptypes = (char **)calloc((size_t)cap, sizeof(char *));
   params[n++] = enlng_strdup("self");
   if (check(p, ENLNG_TOKEN_WITH) || check(p, ENLNG_TOKEN_LPAREN)) {
     bool paren = check(p, ENLNG_TOKEN_LPAREN);
@@ -2543,6 +3513,16 @@ static void oop_parse_params(Parser *p, char ***out, int *count, int line) {
           if (n >= cap) {
             cap *= 2;
             params = (char **)realloc(params, sizeof(char *) * cap);
+            ptypes = (char **)realloc(ptypes, sizeof(char *) * cap);
+          }
+          ptypes[n] = NULL;
+          if (paren && match(p, ENLNG_TOKEN_COLON)) {
+            ptypes[n] = parse_type_expr(p, line);
+          } else if (!paren && is_with_param_type_colon(p) && match(p, ENLNG_TOKEN_COLON)) {
+            ptypes[n] = parse_type_expr(p, line);
+          } else if (!paren && check(p, ENLNG_TOKEN_AS) && peek(p, 1)->type == ENLNG_TOKEN_LT) {
+            advance(p);
+            ptypes[n] = parse_type_expr(p, line);
           }
           params[n++] = enlng_strdup(pt->text);
         }
@@ -2552,7 +3532,87 @@ static void oop_parse_params(Parser *p, char ***out, int *count, int line) {
       set_error(p, "Expected ')' after method parameters", line);
   }
   *out = params;
+  if (out_types) *out_types = ptypes;
+  else {
+    for (int i = 0; i < n; i++) free(ptypes[i]);
+    free(ptypes);
+  }
   *count = n;
+}
+
+static ASTNode *parse_contract_def(Parser *p) {
+  Token *kw = advance(p);
+  Token *nt = advance(p);
+  int line = kw->line;
+  if (g_block_depth > 0) {
+    set_error(p, "A contract must be written at the top level of the file, not inside a function or block", line);
+    return ast_new(AST_GLOBAL, line);
+  }
+  if (oop_find_contract(nt->text) >= 0 || oop_find_class(nt->text) >= 0) {
+    char err[256];
+    snprintf(err, sizeof(err), "A contract or class named '%s' already exists", nt->text);
+    set_error(p, err, line);
+    return ast_new(AST_GLOBAL, line);
+  }
+  if (g_ncontracts >= g_capcontracts) {
+    g_capcontracts = g_capcontracts ? g_capcontracts * 2 : 8;
+    g_contracts = (OopContract *)realloc(g_contracts, sizeof(OopContract) * (size_t)g_capcontracts);
+  }
+  int cid = g_ncontracts++;
+  memset(&g_contracts[cid], 0, sizeof(OopContract));
+  g_contracts[cid].name = enlng_strdup(nt->text);
+  g_contracts[cid].line = line;
+  parse_type_param_list(p, &g_contracts[cid].type_params,
+                        &g_contracts[cid].type_param_count, line);
+  if (!match(p, ENLNG_TOKEN_COLON)) {
+    set_error(p, "Expected ':' after contract name", line);
+    return ast_new(AST_GLOBAL, line);
+  }
+  skip_newlines(p);
+  if (match(p, ENLNG_TOKEN_INDENT)) {
+    skip_newlines(p);
+    while (!check(p, ENLNG_TOKEN_DEDENT) && !check(p, ENLNG_TOKEN_EOF) && !p->has_error) {
+      Token *t = peek(p, 0);
+      if (oop_is_ident(t, "method")) {
+        advance(p);
+        Token *mt = peek(p, 0);
+        if (!match(p, ENLNG_TOKEN_IDENTIFIER)) {
+          name_error(p, "Expected a method name after 'method' in contract", t->line);
+          break;
+        }
+        char **params = NULL, **ptypes = NULL;
+        int pc = 0;
+        oop_parse_params(p, &params, &ptypes, &pc, t->line);
+        char *ret_t = parse_optional_ret_type(p, t->line);
+        if (match(p, ENLNG_TOKEN_COLON)) {
+          skip_newlines(p);
+          if (check(p, ENLNG_TOKEN_INDENT)) {
+            ASTNode **db = NULL; int dc = 0;
+            parse_block(p, &db, &dc);
+            free(db);
+          }
+        }
+        OopContract *ct = &g_contracts[cid];
+        int at = ct->nmethods++;
+        ct->methods = (char **)realloc(ct->methods, sizeof(char *) * (size_t)ct->nmethods);
+        ct->margc = (int *)realloc(ct->margc, sizeof(int) * (size_t)ct->nmethods);
+        ct->mparam_types = (char ***)realloc(ct->mparam_types, sizeof(char **) * (size_t)ct->nmethods);
+        ct->mret_types = (char **)realloc(ct->mret_types, sizeof(char *) * (size_t)ct->nmethods);
+        ct->methods[at] = enlng_strdup(mt->text);
+        ct->margc[at] = pc - 1;
+        ct->mparam_types[at] = ptypes;
+        ct->mret_types[at] = ret_t;
+        for (int i = 0; i < pc; i++) free(params[i]);
+        free(params);
+      } else {
+        set_error(p, "Inside a contract/interface, declare methods with 'method name...'", t->line);
+        break;
+      }
+      skip_newlines(p);
+    }
+    match(p, ENLNG_TOKEN_DEDENT);
+  }
+  return ast_new(AST_GLOBAL, line);
 }
 
 static ASTNode *parse_class_def(Parser *p) {
@@ -2576,6 +3636,7 @@ static ASTNode *parse_class_def(Parser *p) {
   int ci = g_ncls++;
   memset(&g_cls[ci], 0, sizeof(OopClass));
   g_cls[ci].name = enlng_strdup(nt->text);
+  parse_type_param_list(p, &g_cls[ci].type_params, &g_cls[ci].type_param_count, line);
 
   if (oop_is_ident(peek(p, 0), "inherits") ||
       oop_is_ident(peek(p, 0), "extends")) {
@@ -2609,6 +3670,30 @@ static ASTNode *parse_class_def(Parser *p) {
     return NULL;
   }
 
+  if (oop_is_ident(peek(p, 0), "follows") ||
+      oop_is_ident(peek(p, 0), "implements")) {
+    advance(p);
+    do {
+      Token *ct = peek(p, 0);
+      if (!match(p, ENLNG_TOKEN_IDENTIFIER)) {
+        set_error(p, "Expected a contract name after 'follows'/'implements'", line);
+        return NULL;
+      }
+      if (oop_find_contract(ct->text) < 0) {
+        char err[256];
+        snprintf(err, sizeof(err),
+                 "I don't know a contract named '%s'. Define it before '%s'.",
+                 ct->text, nt->text);
+        set_error(p, err, line);
+        return NULL;
+      }
+      int k = g_cls[ci].ncontracts++;
+      g_cls[ci].contracts = (char **)realloc(g_cls[ci].contracts,
+                                             sizeof(char *) * (size_t)g_cls[ci].ncontracts);
+      g_cls[ci].contracts[k] = enlng_strdup(ct->text);
+    } while (match(p, ENLNG_TOKEN_COMMA));
+  }
+
   if (!match(p, ENLNG_TOKEN_COLON)) {
     set_error(p, "Expected ':' after the class name", line);
     return NULL;
@@ -2628,6 +3713,10 @@ static ASTNode *parse_class_def(Parser *p) {
           name_error(p, "Expected a field name after 'remember' in a class",
                     t->line);
           return NULL;
+        }
+        if (match(p, ENLNG_TOKEN_COLON)) {
+          char *ftype = parse_type_expr(p, t->line);
+          free(ftype);
         }
         if (!match(p, ENLNG_TOKEN_AS) && !match(p, ENLNG_TOKEN_ASSIGN)) {
           set_error(p, "Expected 'as' and a default value for the field",
@@ -2655,9 +3744,10 @@ static ASTNode *parse_class_def(Parser *p) {
           name_error(p, "Expected a method name after 'method'", t->line);
           return NULL;
         }
-        char **params = NULL;
+        char **params = NULL, **ptypes = NULL;
         int pc = 0;
-        oop_parse_params(p, &params, &pc, t->line);
+        oop_parse_params(p, &params, &ptypes, &pc, t->line);
+        char *mret = parse_optional_ret_type(p, t->line);
         OopClass *c = &g_cls[ci];
         int at = -1;
         for (int q = 0; q < c->nmethods; q++)
@@ -2676,6 +3766,8 @@ static ASTNode *parse_class_def(Parser *p) {
         snprintf(fname, sizeof(fname), "%s__%s", c->name, mt->text);
         fn->as.func_def.name = enlng_strdup(fname);
         fn->as.func_def.params = params;
+        fn->as.func_def.param_types = ptypes;
+        fn->as.func_def.ret_type = mret;
         fn->as.func_def.param_count = pc;
         parse_block(p, &fn->as.func_def.body, &fn->as.func_def.body_count);
         fns = (ASTNode **)realloc(fns, sizeof(ASTNode *) * (nfns + 1));
@@ -2782,10 +3874,42 @@ static void oop_parse_generated(char *buf, int line) {
   lexer_free(&lx);
 }
 
+static const char *oop_canon_op(const char *m) {
+  if (!m) return NULL;
+  if (strcmp(m, "__add__") == 0 || strcmp(m, "add_op") == 0) return "__add__";
+  if (strcmp(m, "__sub__") == 0 || strcmp(m, "sub_op") == 0) return "__sub__";
+  if (strcmp(m, "__mul__") == 0 || strcmp(m, "mul_op") == 0) return "__mul__";
+  if (strcmp(m, "__div__") == 0 || strcmp(m, "div_op") == 0) return "__div__";
+  if (strcmp(m, "__mod__") == 0 || strcmp(m, "mod_op") == 0) return "__mod__";
+  if (strcmp(m, "__eq__")  == 0 || strcmp(m, "eq_op")  == 0) return "__eq__";
+  if (strcmp(m, "__lt__")  == 0 || strcmp(m, "lt_op")  == 0) return "__lt__";
+  if (strcmp(m, "__le__")  == 0 || strcmp(m, "le_op")  == 0) return "__le__";
+  if (strcmp(m, "__gt__")  == 0 || strcmp(m, "gt_op")  == 0) return "__gt__";
+  if (strcmp(m, "__ge__")  == 0 || strcmp(m, "ge_op")  == 0) return "__ge__";
+  if (strcmp(m, "__text__") == 0 || strcmp(m, "text_op") == 0) return "__text__";
+  if (strcmp(m, "__neg__") == 0 || strcmp(m, "neg_op") == 0) return "__neg__";
+  return NULL;
+}
+
 /* Build the dispatcher and "is a" helpers as plain Enlng source, parse them,
    and put them in front of the program. */
 static void oop_generate_helpers(ASTNode *prog) {
-  if (g_ndisp == 0 && g_nis == 0)
+  static const char *const CANON_OPS[12][2] = {
+    {"__add__", "add_op"}, {"__sub__", "sub_op"}, {"__mul__", "mul_op"},
+    {"__div__", "div_op"}, {"__mod__", "mod_op"}, {"__eq__",  "eq_op"},
+    {"__lt__",  "lt_op"},  {"__le__",  "le_op"},  {"__gt__",  "gt_op"},
+    {"__ge__",  "ge_op"},  {"__text__", "text_op"}, {"__neg__", "neg_op"}
+  };
+  bool has_ops = false;
+  for (int ci = 0; ci < g_ncls && !has_ops; ci++) {
+    for (int m = 0; m < g_cls[ci].nmethods; m++) {
+      if (oop_canon_op(g_cls[ci].methods[m])) {
+        has_ops = true;
+        break;
+      }
+    }
+  }
+  if (g_ndisp == 0 && g_nis == 0 && !has_ops)
     return;
   for (int d = 0; d < g_ndisp; d++) {
     char *buf = NULL;
@@ -2829,6 +3953,7 @@ static void oop_generate_helpers(ASTNode *prog) {
   }
   for (int k = 0; k < g_nis; k++) {
     int target = oop_find_class(g_isnames[k]);
+    int ctarget = target < 0 ? oop_find_contract(g_isnames[k]) : -1;
     char *buf = NULL;
     size_t len = 0, cap = 0;
     oop_append(&buf, &len, &cap,
@@ -2837,9 +3962,13 @@ static void oop_generate_helpers(ASTNode *prog) {
                g_isnames[k]);
     for (int ci = 0; ci < g_ncls; ci++) {
       bool is_sub = false;
-      for (int m = 0; m < g_cls[ci].nmro; m++)
-        if (g_cls[ci].mro[m] == target)
-          is_sub = true;
+      if (target >= 0) {
+        for (int m = 0; m < g_cls[ci].nmro; m++)
+          if (g_cls[ci].mro[m] == target)
+            is_sub = true;
+      } else if (ctarget >= 0) {
+        is_sub = oop_has_contract(ci, g_isnames[k]);
+      }
       if (is_sub)
         oop_append(&buf, &len, &cap,
                    "    when oop_c == \"%s\":\n        give true\n",
@@ -2847,6 +3976,35 @@ static void oop_generate_helpers(ASTNode *prog) {
     }
     oop_append(&buf, &len, &cap, "    give false\n");
     oop_parse_generated(buf, g_isline[k]);
+    free(buf);
+  }
+  if (has_ops) {
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    oop_append(&buf, &len, &cap, "type enlng\n");
+    for (int ci = 0; ci < g_ncls; ci++) {
+      for (int oi = 0; oi < 12; oi++) {
+        int margc = 0, owner = 0;
+        const char *mname = NULL;
+        int owner_canon = -1, owner_alias = -1;
+        if (oop_find_method(ci, CANON_OPS[oi][0], &margc, &owner))
+          owner_canon = owner;
+        int margc_a = 0, owner_a = 0;
+        if (oop_find_method(ci, CANON_OPS[oi][1], &margc_a, &owner_a))
+          owner_alias = owner_a;
+        /* Pick closest in MRO between canon and alias */
+        for (int mi = 0; mi < g_cls[ci].nmro; mi++) {
+          int mc = g_cls[ci].mro[mi];
+          if (mc == owner_canon) { mname = CANON_OPS[oi][0]; owner = mc; break; }
+          if (mc == owner_alias) { mname = CANON_OPS[oi][1]; owner = mc; break; }
+        }
+        if (mname) {
+          oop_append(&buf, &len, &cap, "__oop_reg_op(\"%s\", \"%s\", %s__%s)\n",
+                     g_cls[ci].name, CANON_OPS[oi][0], g_cls[owner].name, mname);
+        }
+      }
+    }
+    oop_parse_generated(buf, 1);
     free(buf);
   }
   int total = prog->as.program.count + g_ngen;
@@ -2863,8 +4021,345 @@ static void oop_generate_helpers(ASTNode *prog) {
   g_ngen = 0;
 }
 
-/* when the color is: then one line per value. Written as a `when` for each
- * value, so the interpreter and the C generator need nothing new. */
+/* when the color is: / structural pattern matching (`when <expr> is:`) */
+typedef struct {
+  bool is_key;
+  bool from_end;
+  int64_t idx;
+  char *key;
+} PatStep;
+
+typedef struct {
+  const char *base_var;
+  PatStep steps[16];
+  int depth;
+} PatPath;
+
+static ASTNode *pat_build_subj(const PatPath *path, int line) {
+  ASTNode *cur = var_node(path->base_var, line);
+  for (int i = 0; i < path->depth; i++) {
+    ASTNode *idx = ast_new(AST_EXPR_INDEX, line);
+    idx->as.index_expr.target = cur;
+    if (path->steps[i].is_key) {
+      idx->as.index_expr.index_expr = str_node(path->steps[i].key, line);
+    } else if (path->steps[i].from_end) {
+      idx->as.index_expr.index_expr = int_node(path->steps[i].idx, line);
+    } else {
+      idx->as.index_expr.index_expr = int_node(path->steps[i].idx, line);
+    }
+    cur = idx;
+  }
+  return cur;
+}
+
+static bool tok_is_name(const char *s, const char *w) {
+  return s && strcmp(s, w) == 0;
+}
+
+static void pat_add_bind(ASTNode ***binds, int *nb, int *cap, ASTNode *st) {
+  if (*nb >= *cap) {
+    *cap = *cap ? *cap * 2 : 4;
+    *binds = (ASTNode **)realloc(*binds, sizeof(ASTNode *) * (size_t)(*cap));
+  }
+  (*binds)[(*nb)++] = st;
+}
+
+typedef struct {
+  int after_cnt;
+} PatNegCtx;
+
+static void pat_neg_fix_slot(ASTNode **slot, void *ctx) {
+  ASTNode *n = *slot;
+  PatNegCtx *c = (PatNegCtx *)ctx;
+  if (!n)
+    return;
+  if (n->type == AST_EXPR_INDEX && n->as.index_expr.index_expr &&
+      n->as.index_expr.index_expr->type == AST_EXPR_LITERAL_INT &&
+      n->as.index_expr.index_expr->as.literal.int_val <= -100000LL) {
+    int64_t after_pos = -n->as.index_expr.index_expr->as.literal.int_val - 100000LL;
+    n->as.index_expr.index_expr->as.literal.int_val = -(int64_t)(c->after_cnt - after_pos + 1);
+  }
+  ast_each_child(n, pat_neg_fix_slot, ctx);
+}
+
+static const char *pat_parse_kind_or_class(Parser *p, bool *is_class_out) {
+  *is_class_out = false;
+  if (oop_is_ident(peek(p, 0), "a") || oop_is_ident(peek(p, 0), "an"))
+    advance(p);
+  Token *k1 = peek(p, 0);
+  if (tok_is(k1, "whole") && tok_is(peek(p, 1), "number")) {
+    advance(p); advance(p); return "whole number";
+  }
+  if (tok_is(k1, "small") && tok_is(peek(p, 1), "number")) {
+    advance(p); advance(p); return "small number";
+  }
+  if (tok_is(k1, "small") && tok_is(peek(p, 1), "float")) {
+    advance(p); advance(p); return "small float";
+  }
+  if (tok_is(k1, "unsigned") && tok_is(peek(p, 1), "whole") &&
+      tok_is(peek(p, 2), "number")) {
+    advance(p); advance(p); advance(p); return "unsigned whole number";
+  }
+  if (tok_is(k1, "number") || tok_is(k1, "decimal") ||
+      tok_is(k1, "list") || tok_is(k1, "map") ||
+      tok_is(k1, "pointer") || tok_is(k1, "boolean") ||
+      tok_is(k1, "bytes") || tok_is(k1, "generator") ||
+      tok_is(k1, "tensor") ||
+      k1->type == ENLNG_TOKEN_FUNCTION ||
+      (k1->type == ENLNG_TOKEN_IDENTIFIER && k1->text && strcmp(k1->text, "text") == 0)) {
+    const char *res = (k1->type == ENLNG_TOKEN_FUNCTION) ? "function" : k1->text;
+    advance(p);
+    return res;
+  }
+  if (k1->type == ENLNG_TOKEN_IDENTIFIER && k1->text &&
+      oop_find_class(k1->text) >= 0) {
+    *is_class_out = true;
+    advance(p);
+    return k1->text;
+  }
+  return NULL;
+}
+
+static bool pat_starts_arm_pat(Parser *p) {
+  Token *t = peek(p, 0);
+  if (t->type == ENLNG_TOKEN_EQ || t->type == ENLNG_TOKEN_LBRACKET ||
+      t->type == ENLNG_TOKEN_LBRACE || tok_is(t, "_"))
+    return true;
+  return false;
+}
+
+static ASTNode *parse_match_pat_single(Parser *p, const PatPath *path, bool in_nested,
+                                       int line, ASTNode ***binds, int *nb, int *bcap) {
+  /* Wildcard: _ */
+  if (tok_is(peek(p, 0), "_")) {
+    advance(p);
+    return bool_node(true, line);
+  }
+  /* Type / Class pattern: is [a|an] <KindOrClass> [as <ident>] */
+  if (match(p, ENLNG_TOKEN_EQ)) {
+    bool is_cls = false;
+    const char *kname = pat_parse_kind_or_class(p, &is_cls);
+    if (!kname) {
+      set_error(p, "Expected a type or class name after 'is' in pattern, as in: is a whole number as n:", line);
+      return bool_node(false, line);
+    }
+    ASTNode *cond;
+    if (is_cls) {
+      oop_note_is(kname, line);
+      char fn[300];
+      snprintf(fn, sizeof(fn), "oop_is_%s", kname);
+      cond = call1(fn, pat_build_subj(path, line), line);
+    } else {
+      cond = call2("is_kind", pat_build_subj(path, line), str_node(kname, line), line);
+    }
+    if (match(p, ENLNG_TOKEN_AS)) {
+      Token *vt = peek(p, 0);
+      if (!match(p, ENLNG_TOKEN_IDENTIFIER)) {
+        name_error(p, "Expected variable name after 'as' in type pattern", line);
+        return cond;
+      }
+      if (!tok_is(vt, "_"))
+        pat_add_bind(binds, nb, bcap, decl_node(vt->text, pat_build_subj(path, line), false, line));
+    }
+    return cond;
+  }
+  /* List pattern: [] or [p0, p1, ..., ...rest] */
+  if (match(p, ENLNG_TOKEN_LBRACKET)) {
+    ASTNode *cond = call2("is_kind", pat_build_subj(path, line), str_node("list", line), line);
+    if (match(p, ENLNG_TOKEN_RBRACKET)) {
+      ASTNode *empty_c = binary_node(ENLNG_TOKEN_EQ,
+                                     call1("len", pat_build_subj(path, line), line),
+                                     int_node(0, line), line);
+      return binary_node(ENLNG_TOKEN_AND, cond, empty_c, line);
+    }
+    if (path->depth >= 15) {
+      set_error(p, "Pattern nesting is too deep", line);
+      return cond;
+    }
+    typedef struct {
+      bool is_rest;
+      char *rest_name;
+      ASTNode *cond;
+      ASTNode **binds;
+      int nb;
+      int cap;
+    } ListPatItem;
+    int cap = 8, count = 0, rest_idx = -1;
+    ListPatItem *items = (ListPatItem *)calloc((size_t)cap, sizeof(ListPatItem));
+    /* First parse structure (rest index + sub-patterns) using two-step pass?
+       We can parse rest or element in place, fixing negative indices after! */
+    ASTNode *elems_cond = NULL;
+    do {
+      if (count >= cap) {
+        cap *= 2;
+        items = (ListPatItem *)realloc(items, sizeof(ListPatItem) * (size_t)cap);
+        memset(items + count, 0, sizeof(ListPatItem) * (size_t)(cap - count));
+      }
+      if (match_ellipsis(p) || match(p, ENLNG_TOKEN_MUL)) {
+        Token *rt = peek(p, 0);
+        if (!match(p, ENLNG_TOKEN_IDENTIFIER)) {
+          name_error(p, "Expected variable name after '...'", line);
+          free(items);
+          return cond;
+        }
+        if (rest_idx >= 0) {
+          set_error(p, "List pattern can contain at most one rest (...rest) capture", line);
+          free(items);
+          return cond;
+        }
+        rest_idx = count;
+        items[count].is_rest = true;
+        items[count].rest_name = enlng_strdup(rt->text);
+        count++;
+      } else {
+        PatPath child = *path;
+        child.steps[child.depth].is_key = false;
+        child.steps[child.depth].from_end = (rest_idx >= 0);
+        child.steps[child.depth].idx = (rest_idx < 0) ? count : -(100000LL + (count - rest_idx));
+        child.depth++;
+        items[count].cond = parse_match_pat_single(p, &child, true, line,
+                                                   &items[count].binds, &items[count].nb,
+                                                   &items[count].cap);
+        count++;
+      }
+    } while (!p->has_error && match(p, ENLNG_TOKEN_COMMA));
+    if (!match(p, ENLNG_TOKEN_RBRACKET))
+      set_error(p, "Expected ']' to close list pattern", line);
+
+    int fixed_cnt = (rest_idx >= 0) ? (count - 1) : count;
+    int before_cnt = (rest_idx >= 0) ? rest_idx : count;
+    int after_cnt = (rest_idx >= 0) ? (count - 1 - rest_idx) : 0;
+    ASTNode *len_chk = binary_node(
+        rest_idx >= 0 ? ENLNG_TOKEN_GTE : ENLNG_TOKEN_EQ,
+        call1("len", pat_build_subj(path, line), line),
+        int_node(fixed_cnt, line), line);
+    cond = binary_node(ENLNG_TOKEN_AND, cond, len_chk, line);
+
+    if (rest_idx >= 0 && after_cnt > 0) {
+      PatNegCtx pnc = {after_cnt};
+      for (int i = rest_idx + 1; i < count; i++) {
+        pat_neg_fix_slot(&items[i].cond, &pnc);
+        for (int b = 0; b < items[i].nb; b++)
+          pat_neg_fix_slot(&items[i].binds[b], &pnc);
+      }
+    }
+    for (int i = 0; i < count; i++) {
+      if (items[i].is_rest) {
+        if (!tok_is_name(items[i].rest_name, "_")) {
+          ASTNode **sargs = (ASTNode **)malloc(sizeof(ASTNode *) * 3);
+          sargs[0] = pat_build_subj(path, line);
+          sargs[1] = int_node(before_cnt, line);
+          sargs[2] = after_cnt > 0
+                         ? binary_node(ENLNG_TOKEN_SUB,
+                                       call1("len", pat_build_subj(path, line), line),
+                                       int_node(after_cnt, line), line)
+                         : ast_new(AST_EXPR_LITERAL_NULL, line);
+          pat_add_bind(binds, nb, bcap,
+                       decl_node(items[i].rest_name, slc_call(sargs, line), false, line));
+        }
+        free(items[i].rest_name);
+      } else {
+        if (items[i].cond &&
+            !(items[i].cond->type == AST_EXPR_LITERAL_BOOL && items[i].cond->as.literal.bool_val)) {
+          elems_cond = elems_cond ? binary_node(ENLNG_TOKEN_AND, elems_cond, items[i].cond, line)
+                                  : items[i].cond;
+        }
+        for (int b = 0; b < items[i].nb; b++)
+          pat_add_bind(binds, nb, bcap, items[i].binds[b]);
+        free(items[i].binds);
+      }
+    }
+    free(items);
+    if (elems_cond)
+      cond = binary_node(ENLNG_TOKEN_AND, cond, elems_cond, line);
+    return cond;
+  }
+  /* Map pattern: {} or {"role": "admin", name} or {x: 1, "y": y} */
+  if (match(p, ENLNG_TOKEN_LBRACE)) {
+    ASTNode *cond = call2("is_kind", pat_build_subj(path, line), str_node("map", line), line);
+    if (match(p, ENLNG_TOKEN_RBRACE))
+      return cond;
+    if (path->depth >= 15) {
+      set_error(p, "Pattern nesting is too deep", line);
+      return cond;
+    }
+    do {
+      char *key = NULL;
+      bool has_sub = false;
+      if (check(p, ENLNG_TOKEN_STRING_LITERAL)) {
+        key = enlng_strdup(advance(p)->text);
+        if (!match(p, ENLNG_TOKEN_COLON)) {
+          set_error(p, "Expected ':' after string key in map pattern", line);
+          free(key);
+          return cond;
+        }
+        has_sub = true;
+      } else if (check(p, ENLNG_TOKEN_IDENTIFIER)) {
+        key = enlng_strdup(advance(p)->text);
+        if (match(p, ENLNG_TOKEN_COLON))
+          has_sub = true;
+      } else {
+        set_error(p, "Expected key name or string in map pattern", line);
+        return cond;
+      }
+      ASTNode *hkey = call2("has_key", pat_build_subj(path, line), str_node(key, line), line);
+      cond = binary_node(ENLNG_TOKEN_AND, cond, hkey, line);
+      PatPath child = *path;
+      child.steps[child.depth].is_key = true;
+      child.steps[child.depth].key = key;
+      child.depth++;
+      if (!has_sub) {
+        if (strcmp(key, "_") != 0)
+          pat_add_bind(binds, nb, bcap, decl_node(key, pat_build_subj(&child, line), false, line));
+      } else {
+        ASTNode *sub_c = parse_match_pat_single(p, &child, true, line, binds, nb, bcap);
+        if (sub_c && !(sub_c->type == AST_EXPR_LITERAL_BOOL && sub_c->as.literal.bool_val))
+          cond = binary_node(ENLNG_TOKEN_AND, cond, sub_c, line);
+      }
+      free(key);
+    } while (!p->has_error && match(p, ENLNG_TOKEN_COMMA));
+    if (!match(p, ENLNG_TOKEN_RBRACE))
+      set_error(p, "Expected '}' to close map pattern", line);
+    return cond;
+  }
+  /* Nested bare lowercase/ident variable binding: `[a, b]` binds `a` and `b` */
+  if (in_nested && check(p, ENLNG_TOKEN_IDENTIFIER) &&
+      peek(p, 1)->type != ENLNG_TOKEN_TO &&
+      peek(p, 1)->type != ENLNG_TOKEN_LPAREN &&
+      peek(p, 1)->type != ENLNG_TOKEN_DOT &&
+      peek(p, 1)->type != ENLNG_TOKEN_LBRACKET &&
+      peek(p, 1)->type != ENLNG_TOKEN_ADD &&
+      peek(p, 1)->type != ENLNG_TOKEN_SUB &&
+      peek(p, 1)->type != ENLNG_TOKEN_MUL &&
+      peek(p, 1)->type != ENLNG_TOKEN_DIV &&
+      peek(p, 1)->type != ENLNG_TOKEN_MOD) {
+    Token *bt = advance(p);
+    if (!tok_is(bt, "_"))
+      pat_add_bind(binds, nb, bcap, decl_node(bt->text, pat_build_subj(path, line), false, line));
+    return bool_node(true, line);
+  }
+  /* Range pattern `<lo> to <hi> [as <ident>]` or value pattern */
+  ASTNode *val = parse_additive(p);
+  if (match(p, ENLNG_TOKEN_TO)) {
+    ASTNode *hi = parse_additive(p);
+    ASTNode *isnum = call2("is_kind", pat_build_subj(path, line), str_node("number", line), line);
+    ASTNode *ge = binary_node(ENLNG_TOKEN_GTE, pat_build_subj(path, line), val, line);
+    ASTNode *le = binary_node(ENLNG_TOKEN_LTE, pat_build_subj(path, line), hi, line);
+    ASTNode *cond = binary_node(ENLNG_TOKEN_AND, isnum, binary_node(ENLNG_TOKEN_AND, ge, le, line), line);
+    if (match(p, ENLNG_TOKEN_AS)) {
+      Token *vt = peek(p, 0);
+      if (!match(p, ENLNG_TOKEN_IDENTIFIER)) {
+        name_error(p, "Expected variable name after 'as' in range pattern", line);
+        return cond;
+      }
+      if (!tok_is(vt, "_"))
+        pat_add_bind(binds, nb, bcap, decl_node(vt->text, pat_build_subj(path, line), false, line));
+    }
+    return cond;
+  }
+  return binary_node(ENLNG_TOKEN_EQ, pat_build_subj(path, line), val, line);
+}
+
 static ASTNode *parse_choose_by_value(Parser *p) {
   Token *t = advance(p); /* when */
   ASTNode *subject = parse_additive(p);
@@ -2872,51 +4367,154 @@ static ASTNode *parse_choose_by_value(Parser *p) {
   match(p, ENLNG_TOKEN_COLON);
   skip_newlines(p);
   if (!match(p, ENLNG_TOKEN_INDENT)) {
-    set_error(p, "After 'when ... is:' write one value per line, indented, as in:  \"red\": show \"stop\"",
+    set_error(p, "After 'when ... is:' write one value or pattern per line, indented, as in:  \"red\": show \"stop\"",
               t->line);
     return NULL;
   }
   char *tmp = hidden_name("value");
   ASTNode *first = decl_node(tmp, subject, false, t->line);
-  ASTNode *head = NULL, *last = NULL;
+  typedef struct {
+    bool is_otherwise;
+    ASTNode *cond;
+    ASTNode *guard;
+    ASTNode **binds;
+    int nb;
+    ASTNode **body;
+    int bc;
+    int line;
+  } MatchArm;
+  MatchArm *arms = NULL;
+  int narms = 0, cap_arms = 0;
+  bool any_guard = false;
+
   for (;;) {
     skip_newlines(p);
     if (match(p, ENLNG_TOKEN_DEDENT) || check(p, ENLNG_TOKEN_EOF))
       break;
     Token *ct = peek(p, 0);
+    if (narms >= cap_arms) {
+      cap_arms = cap_arms ? cap_arms * 2 : 8;
+      arms = (MatchArm *)realloc(arms, sizeof(MatchArm) * (size_t)cap_arms);
+    }
+    MatchArm *arm = &arms[narms++];
+    memset(arm, 0, sizeof(MatchArm));
+    arm->line = ct->line;
     if (match(p, ENLNG_TOKEN_OTHERWISE)) {
-      ASTNode **body = NULL;
-      int count = 0;
-      parse_block(p, &body, &count);
-      if (!last) {
+      if (narms == 1) {
+        free(arms);
         set_error(p, "'otherwise' comes after the values, as the last line", ct->line);
         return NULL;
       }
-      last->as.when_stmt.else_body = body;
-      last->as.when_stmt.else_count = count;
+      arm->is_otherwise = true;
+      parse_block(p, &arm->body, &arm->bc);
       continue;
     }
-    ASTNode *cond = NULL;
+    PatPath root_path;
+    memset(&root_path, 0, sizeof(root_path));
+    root_path.base_var = tmp;
+    int bcap = 0;
     do {
-      ASTNode *eq = binary_node(ENLNG_TOKEN_EQ, var_node(tmp, ct->line), parse_additive(p), ct->line);
-      cond = cond ? binary_node(ENLNG_TOKEN_OR, cond, eq, ct->line) : eq;
+      ASTNode *pcond = parse_match_pat_single(p, &root_path, false, ct->line,
+                                              &arm->binds, &arm->nb, &bcap);
+      arm->cond = arm->cond ? binary_node(ENLNG_TOKEN_OR, arm->cond, pcond, ct->line) : pcond;
     } while (!p->has_error && (match(p, ENLNG_TOKEN_OR) || match(p, ENLNG_TOKEN_COMMA)));
-    ASTNode *w = ast_new(AST_WHEN, ct->line);
-    w->as.when_stmt.condition = cond;
-    parse_block(p, &w->as.when_stmt.then_body, &w->as.when_stmt.then_count);
-    if (p->has_error)
-      return NULL;
-    if (!head) {
-      head = w;
-    } else {
-      last->as.when_stmt.else_body = (ASTNode **)malloc(sizeof(ASTNode *));
-      last->as.when_stmt.else_body[0] = w;
-      last->as.when_stmt.else_count = 1;
+    if (!p->has_error && match(p, ENLNG_TOKEN_WHERE)) {
+      arm->guard = parse_expression(p);
+      any_guard = true;
     }
-    last = w;
+    parse_block(p, &arm->body, &arm->bc);
+    if (p->has_error) {
+      free(arms);
+      return NULL;
+    }
   }
-  if (head)
-    oop_queue_extra(head);
+
+  if (!any_guard) {
+    ASTNode *head = NULL, *last = NULL;
+    for (int i = 0; i < narms; i++) {
+      MatchArm *arm = &arms[i];
+      if (arm->is_otherwise) {
+        if (last) {
+          last->as.when_stmt.else_body = arm->body;
+          last->as.when_stmt.else_count = arm->bc;
+        }
+        continue;
+      }
+      ASTNode *w = ast_new(AST_WHEN, arm->line);
+      w->as.when_stmt.condition = arm->cond;
+      if (arm->nb > 0) {
+        int tot = arm->nb + arm->bc;
+        ASTNode **nb = (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)tot);
+        for (int k = 0; k < arm->nb; k++) nb[k] = arm->binds[k];
+        for (int k = 0; k < arm->bc; k++) nb[arm->nb + k] = arm->body[k];
+        free(arm->binds);
+        free(arm->body);
+        w->as.when_stmt.then_body = nb;
+        w->as.when_stmt.then_count = tot;
+      } else {
+        w->as.when_stmt.then_body = arm->body;
+        w->as.when_stmt.then_count = arm->bc;
+      }
+      if (!head) {
+        head = w;
+      } else {
+        last->as.when_stmt.else_body = (ASTNode **)malloc(sizeof(ASTNode *));
+        last->as.when_stmt.else_body[0] = w;
+        last->as.when_stmt.else_count = 1;
+      }
+      last = w;
+    }
+    if (head)
+      oop_queue_extra(head);
+  } else {
+    char *done_name = hidden_name("mdone");
+    oop_queue_extra(decl_node(done_name, bool_node(false, t->line), false, t->line));
+    for (int i = 0; i < narms; i++) {
+      MatchArm *arm = &arms[i];
+      ASTNode *w = ast_new(AST_WHEN, arm->line);
+      ASTNode *not_done = not_node(var_node(done_name, arm->line), arm->line);
+      if (arm->is_otherwise) {
+        w->as.when_stmt.condition = not_done;
+        w->as.when_stmt.then_body = arm->body;
+        w->as.when_stmt.then_count = arm->bc;
+        oop_queue_extra(w);
+        continue;
+      }
+      w->as.when_stmt.condition = binary_node(ENLNG_TOKEN_AND, not_done, arm->cond, arm->line);
+      ASTNode *set_done = ast_new(AST_MUTATION, arm->line);
+      set_done->as.mutation.name = enlng_strdup(done_name);
+      set_done->as.mutation.op = ENLNG_TOKEN_ASSIGN;
+      set_done->as.mutation.val_expr = bool_node(true, arm->line);
+      if (arm->guard) {
+        ASTNode *gw = ast_new(AST_WHEN, arm->line);
+        gw->as.when_stmt.condition = arm->guard;
+        gw->as.when_stmt.then_body = (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)(1 + arm->bc));
+        gw->as.when_stmt.then_body[0] = set_done;
+        for (int k = 0; k < arm->bc; k++) gw->as.when_stmt.then_body[1 + k] = arm->body[k];
+        gw->as.when_stmt.then_count = 1 + arm->bc;
+        free(arm->body);
+        int tot = arm->nb + 1;
+        ASTNode **tb = (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)tot);
+        for (int k = 0; k < arm->nb; k++) tb[k] = arm->binds[k];
+        tb[arm->nb] = gw;
+        free(arm->binds);
+        w->as.when_stmt.then_body = tb;
+        w->as.when_stmt.then_count = tot;
+      } else {
+        int tot = arm->nb + 1 + arm->bc;
+        ASTNode **tb = (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)tot);
+        for (int k = 0; k < arm->nb; k++) tb[k] = arm->binds[k];
+        tb[arm->nb] = set_done;
+        for (int k = 0; k < arm->bc; k++) tb[arm->nb + 1 + k] = arm->body[k];
+        free(arm->binds);
+        free(arm->body);
+        w->as.when_stmt.then_body = tb;
+        w->as.when_stmt.then_count = tot;
+      }
+      oop_queue_extra(w);
+    }
+  }
+  free(arms);
   return first;
 }
 
@@ -3291,6 +4889,10 @@ static ASTNode *parse_statement_inner(Parser *p) {
   skip_newlines(p);
   Token *t = peek(p, 0);
 
+  /* contract / interface Name: method signatures */
+  if (oop_starts_contract(p))
+    return parse_contract_def(p);
+
   /* class Name [inherits from A, B]: fields and methods */
   if (oop_starts_class(p))
     return parse_class_def(p);
@@ -3584,6 +5186,7 @@ static ASTNode *parse_statement_inner(Parser *p) {
     bool is_frozen = (t->type == ENLNG_TOKEN_FREEZE);
     advance(p);
 
+    bool first_rest = match_ellipsis(p) || match(p, ENLNG_TOKEN_MUL);
     Token *id_tok = peek(p, 0);
     if (!match(p, ENLNG_TOKEN_IDENTIFIER)) {
       name_error(p, "Expected variable name after remember/freeze", t->line);
@@ -3591,20 +5194,48 @@ static ASTNode *parse_statement_inner(Parser *p) {
     }
     char *name = enlng_strdup(id_tok->text);
 
-    /* remember the name and the age from the person */
-    if ((check(p, ENLNG_TOKEN_AND) || check(p, ENLNG_TOKEN_COMMA)) &&
-        peek(p, 1)->type == ENLNG_TOKEN_IDENTIFIER) {
+    /* remember the name and the age from the person / remember first, ...rest from xs */
+    if (first_rest ||
+        ((check(p, ENLNG_TOKEN_AND) || check(p, ENLNG_TOKEN_COMMA)) &&
+         (peek(p, 1)->type == ENLNG_TOKEN_IDENTIFIER ||
+          peek(p, 1)->type == ENLNG_TOKEN_MUL ||
+          (peek(p, 1)->type == ENLNG_TOKEN_DOT && peek(p, 2)->type == ENLNG_TOKEN_DOT &&
+           peek(p, 3)->type == ENLNG_TOKEN_DOT)))) {
       int cap = 4, count = 1;
       char **names = (char **)malloc(sizeof(char *) * cap);
+      bool *is_rest = (bool *)calloc((size_t)cap, sizeof(bool));
+      int rest_idx = first_rest ? 0 : -1;
       names[0] = name;
-      while ((check(p, ENLNG_TOKEN_AND) || check(p, ENLNG_TOKEN_COMMA)) &&
-             peek(p, 1)->type == ENLNG_TOKEN_IDENTIFIER) {
-        advance(p);
+      is_rest[0] = first_rest;
+      while ((check(p, ENLNG_TOKEN_AND) || check(p, ENLNG_TOKEN_COMMA))) {
+        bool nxt_is_rest = (peek(p, 1)->type == ENLNG_TOKEN_MUL ||
+                            (peek(p, 1)->type == ENLNG_TOKEN_DOT &&
+                             peek(p, 2)->type == ENLNG_TOKEN_DOT &&
+                             peek(p, 3)->type == ENLNG_TOKEN_DOT));
+        if (!nxt_is_rest && peek(p, 1)->type != ENLNG_TOKEN_IDENTIFIER)
+          break;
+        advance(p); /* and / , */
+        bool ir = match_ellipsis(p) || match(p, ENLNG_TOKEN_MUL);
+        Token *nt = peek(p, 0);
+        if (!match(p, ENLNG_TOKEN_IDENTIFIER)) {
+          name_error(p, "Expected variable name in destructuring", t->line);
+          return NULL;
+        }
+        if (ir) {
+          if (rest_idx >= 0) {
+            set_error(p, "At most one rest (...rest / *rest) name is allowed in destructuring.", t->line);
+            return NULL;
+          }
+          rest_idx = count;
+        }
         if (count >= cap) {
           cap *= 2;
           names = (char **)realloc(names, sizeof(char *) * cap);
+          is_rest = (bool *)realloc(is_rest, sizeof(bool) * cap);
         }
-        names[count++] = enlng_strdup(advance(p)->text);
+        names[count] = enlng_strdup(nt->text);
+        is_rest[count] = ir;
+        count++;
       }
       if (!match(p, ENLNG_TOKEN_FROM) && !match(p, ENLNG_TOKEN_AS) &&
           !match(p, ENLNG_TOKEN_ASSIGN)) {
@@ -3614,13 +5245,58 @@ static ASTNode *parse_statement_inner(Parser *p) {
       }
       char *whole = hidden_name("parts");
       ASTNode *first = decl_node(whole, parse_expression(p), false, t->line);
-      for (int i = 0; i < count; i++)
-        oop_queue_extra(decl_node(names[i],
-                                  call3("take_part", var_node(whole, t->line),
-                                        int_node(i, t->line), str_node(names[i], t->line), t->line),
-                                  is_frozen, t->line));
+      if (rest_idx < 0) {
+        for (int i = 0; i < count; i++)
+          oop_queue_extra(decl_node(names[i],
+                                    call3("take_part", var_node(whole, t->line),
+                                          int_node(i, t->line), str_node(names[i], t->line), t->line),
+                                    is_frozen, t->line));
+      } else {
+        int before_cnt = rest_idx;
+        int after_cnt = count - 1 - rest_idx;
+        int need_min = before_cnt + after_cnt;
+        ASTNode *chk = ast_new(AST_WHEN, t->line);
+        chk->as.when_stmt.condition = binary_node(
+            ENLNG_TOKEN_OR,
+            not_node(call2("is_kind", var_node(whole, t->line), str_node("list", t->line), t->line), t->line),
+            binary_node(ENLNG_TOKEN_LT, call1("len", var_node(whole, t->line), t->line),
+                        int_node(need_min, t->line), t->line),
+            t->line);
+        ASTNode *f = ast_new(AST_FAIL, t->line);
+        f->as.fail_stmt.message = str_node("List does not have enough items for rest destructuring.", t->line);
+        chk->as.when_stmt.then_body = (ASTNode **)malloc(sizeof(ASTNode *));
+        chk->as.when_stmt.then_body[0] = f;
+        chk->as.when_stmt.then_count = 1;
+        oop_queue_extra(chk);
+        for (int i = 0; i < before_cnt; i++) {
+          oop_queue_extra(decl_node(names[i],
+                                    call3("take_part", var_node(whole, t->line),
+                                          int_node(i, t->line), str_node(names[i], t->line), t->line),
+                                    is_frozen, t->line));
+        }
+        ASTNode **sargs = (ASTNode **)malloc(sizeof(ASTNode *) * 3);
+        sargs[0] = var_node(whole, t->line);
+        sargs[1] = int_node(before_cnt, t->line);
+        sargs[2] = after_cnt > 0
+                       ? binary_node(ENLNG_TOKEN_SUB,
+                                     call1("len", var_node(whole, t->line), t->line),
+                                     int_node(after_cnt, t->line), t->line)
+                       : ast_new(AST_EXPR_LITERAL_NULL, t->line);
+        oop_queue_extra(decl_node(names[rest_idx], slc_call(sargs, t->line), is_frozen, t->line));
+        for (int j = 0; j < after_cnt; j++) {
+          ASTNode *idx = ast_new(AST_EXPR_INDEX, t->line);
+          idx->as.index_expr.arr_name = enlng_strdup(whole);
+          idx->as.index_expr.index_expr = int_node(-(after_cnt - j), t->line);
+          oop_queue_extra(decl_node(names[rest_idx + 1 + j], idx, is_frozen, t->line));
+        }
+      }
+      free(is_rest);
       return first;
     }
+
+    char *decl_type = NULL;
+    if (match(p, ENLNG_TOKEN_COLON))
+      decl_type = parse_type_expr(p, t->line);
 
     if (!match(p, ENLNG_TOKEN_AS) && !match(p, ENLNG_TOKEN_ASSIGN)) {
       set_error(p, "Expected 'as' or '=' in declaration", t->line);
@@ -3630,6 +5306,7 @@ static ASTNode *parse_statement_inner(Parser *p) {
     ASTNode *n = ast_new(AST_DECLARATION, t->line);
     n->as.decl.name = name;
     n->as.decl.is_frozen = is_frozen;
+    n->as.decl.type_ann = decl_type;
     n->as.decl.init_expr = init_expr;
     return n;
   }
@@ -3687,40 +5364,174 @@ static ASTNode *parse_statement_inner(Parser *p) {
     return n;
   }
 
-  /* try: block, then `on error [as name]:` block. `try` and `error` are read
-     as words only here, so they stay usable as names elsewhere. */
+  /* try: block, then 1+ `on error [Type [or Type2]] [as name]:` blocks. */
   if (t->type == ENLNG_TOKEN_IDENTIFIER && t->text &&
       strcmp(t->text, "try") == 0 && peek(p, 1)->type == ENLNG_TOKEN_COLON) {
     advance(p); /* try */
-    ASTNode *n = ast_new(AST_TRY, t->line);
-    parse_block(p, &n->as.try_stmt.body, &n->as.try_stmt.body_count);
-    skip_newlines(p);
-    Token *on_tok = peek(p, 0);
-    Token *err_tok = peek(p, 1);
-    if (on_tok->type != ENLNG_TOKEN_ON ||
-        err_tok->type != ENLNG_TOKEN_IDENTIFIER || !err_tok->text ||
-        strcmp(err_tok->text, "error") != 0) {
+    ASTNode **try_body = NULL;
+    int try_count = 0;
+    parse_block(p, &try_body, &try_count);
+    typedef struct {
+      char **types;
+      int ntypes;
+      char *err_name;
+      ASTNode **body;
+      int body_count;
+      int line;
+    } OnErrClause;
+    OnErrClause *clauses = NULL;
+    int nclauses = 0, cap_cl = 0;
+    for (;;) {
+      skip_newlines(p);
+      Token *on_tok = peek(p, 0);
+      Token *err_tok = peek(p, 1);
+      if (on_tok->type != ENLNG_TOKEN_ON ||
+          err_tok->type != ENLNG_TOKEN_IDENTIFIER || !err_tok->text ||
+          strcmp(err_tok->text, "error") != 0)
+        break;
+      if (nclauses >= cap_cl) {
+        cap_cl = cap_cl ? cap_cl * 2 : 4;
+        clauses = (OnErrClause *)realloc(clauses, sizeof(OnErrClause) * (size_t)cap_cl);
+      }
+      OnErrClause *cl = &clauses[nclauses++];
+      memset(cl, 0, sizeof(OnErrClause));
+      cl->line = on_tok->line;
+      advance(p); /* on */
+      advance(p); /* error */
+      if (check(p, ENLNG_TOKEN_IDENTIFIER)) {
+        int tcap = 4;
+        cl->types = (char **)malloc(sizeof(char *) * (size_t)tcap);
+        do {
+          Token *tt = peek(p, 0);
+          if (!match(p, ENLNG_TOKEN_IDENTIFIER)) {
+            name_error(p, "Expected an error type name after 'on error'", cl->line);
+            return NULL;
+          }
+          if (cl->ntypes >= tcap) {
+            tcap *= 2;
+            cl->types = (char **)realloc(cl->types, sizeof(char *) * (size_t)tcap);
+          }
+          cl->types[cl->ntypes++] = enlng_strdup(tt->text);
+          /* Expand inheritance subclasses if tt is a declared class */
+          int base_ci = oop_find_class(tt->text);
+          if (base_ci >= 0) {
+            for (int ci = 0; ci < g_ncls; ci++) {
+              bool is_sub = false;
+              for (int m = 0; m < g_cls[ci].nmro; m++)
+                if (g_cls[ci].mro[m] == base_ci)
+                  is_sub = true;
+              if (is_sub) {
+                if (cl->ntypes >= tcap) {
+                  tcap *= 2;
+                  cl->types = (char **)realloc(cl->types, sizeof(char *) * (size_t)tcap);
+                }
+                cl->types[cl->ntypes++] = enlng_strdup(g_cls[ci].name);
+              }
+            }
+          }
+        } while (match(p, ENLNG_TOKEN_OR) || match(p, ENLNG_TOKEN_COMMA));
+      }
+      cl->err_name = enlng_strdup("error");
+      if (match(p, ENLNG_TOKEN_AS)) {
+        Token *name_tok = peek(p, 0);
+        if (!match(p, ENLNG_TOKEN_IDENTIFIER)) {
+          name_error(p, "Expected a name after 'on error as'", cl->line);
+          return NULL;
+        }
+        free(cl->err_name);
+        cl->err_name = enlng_strdup(name_tok->text);
+      }
+      parse_block(p, &cl->body, &cl->body_count);
+    }
+    if (nclauses == 0) {
       set_error(p, "A 'try' block needs an 'on error:' block right after it, for example:  on error as problem:",
                 t->line);
       return NULL;
     }
-    advance(p); /* on */
-    advance(p); /* error */
-    n->as.try_stmt.err_name = enlng_strdup("error");
-    if (match(p, ENLNG_TOKEN_AS)) {
-      Token *name_tok = peek(p, 0);
-      if (!match(p, ENLNG_TOKEN_IDENTIFIER)) {
-        name_error(p, "Expected a name after 'on error as'", t->line);
-        return NULL;
-      }
-      free(n->as.try_stmt.err_name);
-      n->as.try_stmt.err_name = enlng_strdup(name_tok->text);
+    ASTNode *n = ast_new(AST_TRY, t->line);
+    n->as.try_stmt.body = try_body;
+    n->as.try_stmt.body_count = try_count;
+    if (nclauses == 1 && clauses[0].ntypes == 0) {
+      n->as.try_stmt.err_name = clauses[0].err_name;
+      n->as.try_stmt.handler = clauses[0].body;
+      n->as.try_stmt.handler_count = clauses[0].body_count;
+      free(clauses);
+      return n;
     }
-    parse_block(p, &n->as.try_stmt.handler, &n->as.try_stmt.handler_count);
+    char *em = hidden_name("err_msg");
+    char *et = hidden_name("err_type");
+    n->as.try_stmt.err_name = em;
+    ASTNode *tail = NULL;
+    bool has_catchall = false;
+    for (int i = nclauses - 1; i >= 0; i--) {
+      OnErrClause *cl = &clauses[i];
+      ASTNode **cb = (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)(cl->body_count + 1));
+      cb[0] = decl_node(cl->err_name, var_node(em, cl->line), false, cl->line);
+      for (int k = 0; k < cl->body_count; k++)
+        cb[1 + k] = cl->body[k];
+      if (cl->ntypes == 0) {
+        has_catchall = true;
+        ASTNode *w = ast_new(AST_WHEN, cl->line);
+        w->as.when_stmt.condition = bool_node(true, cl->line);
+        w->as.when_stmt.then_body = cb;
+        w->as.when_stmt.then_count = cl->body_count + 1;
+        tail = w;
+      } else {
+        ASTNode *cond = NULL;
+        for (int j = 0; j < cl->ntypes; j++) {
+          ASTNode *eq = binary_node(ENLNG_TOKEN_EQ, var_node(et, cl->line),
+                                    str_node(cl->types[j], cl->line), cl->line);
+          cond = cond ? binary_node(ENLNG_TOKEN_OR, cond, eq, cl->line) : eq;
+        }
+        ASTNode *w = ast_new(AST_WHEN, cl->line);
+        w->as.when_stmt.condition = cond;
+        w->as.when_stmt.then_body = cb;
+        w->as.when_stmt.then_count = cl->body_count + 1;
+        if (tail) {
+          w->as.when_stmt.else_body = (ASTNode **)malloc(sizeof(ASTNode *));
+          w->as.when_stmt.else_body[0] = tail;
+          w->as.when_stmt.else_count = 1;
+        } else if (!has_catchall) {
+          w->as.when_stmt.else_body = (ASTNode **)malloc(sizeof(ASTNode *));
+          w->as.when_stmt.else_body[0] = expr_stmt_node(
+              call2_bi("__rethrow", var_node(et, cl->line), var_node(em, cl->line), cl->line),
+              cl->line);
+          w->as.when_stmt.else_count = 1;
+        }
+        tail = w;
+      }
+      free(cl->types);
+    }
+    n->as.try_stmt.handler = (ASTNode **)malloc(sizeof(ASTNode *) * 2);
+    n->as.try_stmt.handler[0] = decl_node(et, oop_call_node("error_type", NULL, 0, t->line), false, t->line);
+    n->as.try_stmt.handler[1] = tail;
+    n->as.try_stmt.handler_count = 2;
+    free(clauses);
     return n;
   }
 
-  /* fail "message": stop the current try block (or the program) with an error */
+  /* yield / produce <expr>: emit value from a generator */
+  if ((tok_is(t, "yield") || tok_is(t, "produce")) && !t->from_at &&
+      peek(p, 1)->type != ENLNG_TOKEN_ASSIGN &&
+      peek(p, 1)->type != ENLNG_TOKEN_INC_BY &&
+      peek(p, 1)->type != ENLNG_TOKEN_DEC_BY &&
+      peek(p, 1)->type != ENLNG_TOKEN_AS &&
+      peek(p, 1)->type != ENLNG_TOKEN_DOT &&
+      peek(p, 1)->type != ENLNG_TOKEN_LBRACKET) {
+    bool is_call = (peek(p, 1)->type == ENLNG_TOKEN_LPAREN &&
+                    peek(p, 1)->col == t->col + (int)strlen(t->text));
+    if (!is_call) {
+      advance(p);
+      ASTNode *yn = ast_new(AST_YIELD, t->line);
+      if (!check(p, ENLNG_TOKEN_NEWLINE) && !check(p, ENLNG_TOKEN_DEDENT) &&
+          !check(p, ENLNG_TOKEN_EOF)) {
+        yn->as.yield_stmt.expr = parse_expression(p);
+      }
+      return yn;
+    }
+  }
+
+  /* fail "message" / fail Type("msg") / fail Type with "msg" / fail "msg" as Type */
   if (t->type == ENLNG_TOKEN_IDENTIFIER && !t->from_at && t->text &&
       strcmp(t->text, "fail") == 0) {
     Token *n1 = peek(p, 1);
@@ -3746,8 +5557,31 @@ static ASTNode *parse_statement_inner(Parser *p) {
     }
     if (is_fail_stmt) {
       advance(p); /* fail */
+      Token *t1 = peek(p, 0);
+      if (t1->type == ENLNG_TOKEN_IDENTIFIER && t1->text &&
+          ((t1->text[0] >= 'A' && t1->text[0] <= 'Z') || oop_find_class(t1->text) >= 0) &&
+          (peek(p, 1)->type == ENLNG_TOKEN_LPAREN || peek(p, 1)->type == ENLNG_TOKEN_WITH)) {
+        char *etype = enlng_strdup(advance(p)->text);
+        ASTNode *msg = NULL;
+        if (match(p, ENLNG_TOKEN_LPAREN)) {
+          if (!check(p, ENLNG_TOKEN_RPAREN))
+            msg = parse_expression(p);
+          if (!match(p, ENLNG_TOKEN_RPAREN))
+            set_error(p, "Expected ')' after error message in fail", t->line);
+        } else if (match(p, ENLNG_TOKEN_WITH)) {
+          msg = parse_expression(p);
+        }
+        if (!msg)
+          msg = str_node(etype, t->line);
+        return expr_stmt_node(call2_bi("__fail_typed", str_node(etype, t->line), msg, t->line), t->line);
+      }
+      ASTNode *expr = parse_expression(p);
+      if (match(p, ENLNG_TOKEN_AS) && peek(p, 0)->type == ENLNG_TOKEN_IDENTIFIER) {
+        char *etype = enlng_strdup(advance(p)->text);
+        return expr_stmt_node(call2_bi("__fail_typed", str_node(etype, t->line), expr, t->line), t->line);
+      }
       ASTNode *n = ast_new(AST_FAIL, t->line);
-      n->as.fail_stmt.message = parse_expression(p);
+      n->as.fail_stmt.message = expr;
       return n;
     }
   }
@@ -3978,7 +5812,11 @@ static ASTNode *parse_statement_inner(Parser *p) {
     }
     char *name = enlng_strdup(name_tok->text);
 
-    ParamList pl = {0};
+    char **type_params = NULL;
+    int type_param_count = 0;
+    parse_type_param_list(p, &type_params, &type_param_count, t->line);
+
+    ParamList pl = {.vararg_idx = -1, .kwarg_idx = -1};
     if (match(p, ENLNG_TOKEN_WITH)) {
       parse_param_list(p, &pl, false, t->line);
     } else if (match(p, ENLNG_TOKEN_LPAREN)) {
@@ -3988,10 +5826,13 @@ static ASTNode *parse_statement_inner(Parser *p) {
       }
     }
 
+    char *ret_type = parse_optional_ret_type(p, t->line);
+
     if (match(p, ENLNG_TOKEN_FROM)) {
       if (is_async) {
         free(name);
         free_param_list(&pl);
+        free(ret_type);
         set_error(p, "C library functions cannot be marked async.", t->line);
         return NULL;
       }
@@ -4000,6 +5841,9 @@ static ASTNode *parse_statement_inner(Parser *p) {
 
     ASTNode *n = ast_new(AST_FUNCTION, t->line);
     n->as.func_def.name = name;
+    n->as.func_def.type_params = type_params;
+    n->as.func_def.type_param_count = type_param_count;
+    n->as.func_def.ret_type = ret_type;
     parse_block(p, &n->as.func_def.body, &n->as.func_def.body_count);
     apply_params(n, &pl);
     if (is_async && !p->has_error)
@@ -5151,66 +6995,120 @@ static void named_slot(ASTNode **slot, void *ctx) {
   if (!n || c->p->has_error)
     return;
   ast_each_child(n, named_slot, ctx);
-  if (n->type != AST_EXPR_CALL || !n->as.call_expr.arg_names)
+  if (n->type != AST_EXPR_CALL || n->as.call_expr.builtin_only)
     return;
   char msg[400];
   const char *fname = n->as.call_expr.func_name;
-  ASTNode *fn = find_top_function(c->prog, fname);
+  ASTNode *fn = fname ? find_top_function(c->prog, fname) : NULL;
+  bool is_varfn = fn && (fn->as.func_def.vararg_idx >= 0 || fn->as.func_def.kwarg_idx >= 0);
+  if (!n->as.call_expr.arg_names && !is_varfn)
+    return;
   if (!fn) {
     snprintf(msg, sizeof(msg),
              "Inputs by name work with functions written in the program, and '%s' is not one. "
-             "Give its inputs in order instead.", fname);
+             "Give its inputs in order instead.", fname ? fname : "");
     set_error(c->p, msg, n->line);
     return;
   }
   int own = fn->as.func_def.param_count;
-  int lo = fn->as.func_def.has_defaults ? fn->as.func_def.min_count : own;
+  int va = fn->as.func_def.vararg_idx;
+  int kwa = fn->as.func_def.kwarg_idx;
+  int fixed = (va >= 0 && va < own) ? va : ((kwa >= 0 && kwa < own) ? kwa : own);
+  int lo = fn->as.func_def.has_defaults ? fn->as.func_def.min_count : fixed;
+  if (lo > fixed)
+    lo = fixed;
   ASTNode **args = (ASTNode **)calloc((size_t)(own > 0 ? own : 1), sizeof(ASTNode *));
+  ASTNode **va_elems = NULL;
+  int nva = 0, cap_va = 0;
+  char **kw_keys = NULL;
+  ASTNode **kw_vals = NULL;
+  int nkw = 0, cap_kw = 0;
   bool seen_name = false;
   for (int i = 0; i < n->as.call_expr.arg_count; i++) {
-    const char *an = n->as.call_expr.arg_names[i];
-    int at = i;
+    const char *an = n->as.call_expr.arg_names ? n->as.call_expr.arg_names[i] : NULL;
     if (an) {
       seen_name = true;
-      at = -1;
-      for (int k = 0; k < own; k++)
+      int at = -1;
+      for (int k = 0; k < fixed; k++)
         if (strcmp(fn->as.func_def.params[k], an) == 0)
           at = k;
       if (at < 0) {
+        if (kwa >= 0) {
+          if (nkw >= cap_kw) {
+            cap_kw = cap_kw ? cap_kw * 2 : 4;
+            kw_keys = (char **)realloc(kw_keys, sizeof(char *) * (size_t)cap_kw);
+            kw_vals = (ASTNode **)realloc(kw_vals, sizeof(ASTNode *) * (size_t)cap_kw);
+          }
+          kw_keys[nkw] = enlng_strdup(an);
+          kw_vals[nkw] = n->as.call_expr.args[i];
+          nkw++;
+          continue;
+        }
         snprintf(msg, sizeof(msg), "'%s' has no input called '%s'.", fname, an);
         set_error(c->p, msg, n->line);
         return;
       }
-    } else if (seen_name) {
-      set_error(c->p, "Inputs given by name come after the ones given in order.", n->line);
-      return;
+      if (args[at]) {
+        snprintf(msg, sizeof(msg), "The input '%s' of '%s' is given twice.",
+                 fn->as.func_def.params[at], fname);
+        set_error(c->p, msg, n->line);
+        return;
+      }
+      args[at] = n->as.call_expr.args[i];
+    } else {
+      if (seen_name) {
+        set_error(c->p, "Inputs given by name come after the ones given in order.", n->line);
+        return;
+      }
+      if (i < fixed) {
+        if (args[i]) {
+          snprintf(msg, sizeof(msg), "The input '%s' of '%s' is given twice.",
+                   fn->as.func_def.params[i], fname);
+          set_error(c->p, msg, n->line);
+          return;
+        }
+        args[i] = n->as.call_expr.args[i];
+      } else if (va >= 0) {
+        if (nva >= cap_va) {
+          cap_va = cap_va ? cap_va * 2 : 4;
+          va_elems = (ASTNode **)realloc(va_elems, sizeof(ASTNode *) * (size_t)cap_va);
+        }
+        va_elems[nva++] = n->as.call_expr.args[i];
+      } else {
+        snprintf(msg, sizeof(msg), "'%s' takes %d input%s but was given more.", fname, fixed,
+                 fixed == 1 ? "" : "s");
+        set_error(c->p, msg, n->line);
+        return;
+      }
     }
-    if (at >= own) {
-      snprintf(msg, sizeof(msg), "'%s' takes %d input%s but was given more.", fname, own,
-               own == 1 ? "" : "s");
-      set_error(c->p, msg, n->line);
-      return;
-    }
-    if (args[at]) {
-      snprintf(msg, sizeof(msg), "The input '%s' of '%s' is given twice.",
-               fn->as.func_def.params[at], fname);
-      set_error(c->p, msg, n->line);
-      return;
-    }
-    args[at] = n->as.call_expr.args[i];
   }
-  int count = own;
-  while (count > lo && !args[count - 1])
-    count--;
-  for (int k = 0; k < count; k++) {
-    if (args[k])
-      continue;
-    if (k < lo) {
-      snprintf(msg, sizeof(msg), "'%s' needs its input '%s'.", fname, fn->as.func_def.params[k]);
-      set_error(c->p, msg, n->line);
-      return;
+  for (int k = 0; k < fixed; k++) {
+    if (!args[k]) {
+      if (k < lo) {
+        snprintf(msg, sizeof(msg), "'%s' needs its input '%s'.", fname, fn->as.func_def.params[k]);
+        set_error(c->p, msg, n->line);
+        return;
+      }
+      args[k] = ast_new(AST_EXPR_LITERAL_NULL, n->line);
     }
-    args[k] = ast_new(AST_EXPR_LITERAL_NULL, n->line);
+  }
+  if (va >= 0) {
+    ASTNode *vl = ast_new(AST_EXPR_LIST_LITERAL, n->line);
+    vl->as.list_literal.elements = va_elems;
+    vl->as.list_literal.count = nva;
+    args[va] = vl;
+  }
+  if (kwa >= 0) {
+    ASTNode *km = ast_new(AST_EXPR_MAP_LITERAL, n->line);
+    km->as.map_literal.keys = kw_keys;
+    km->as.map_literal.values = kw_vals;
+    km->as.map_literal.count = nkw;
+    args[kwa] = km;
+  }
+  int count = is_varfn ? own : fixed;
+  if (!is_varfn) {
+    while (count > lo && args[count - 1]->type == AST_EXPR_LITERAL_NULL)
+      count--;
   }
   n->as.call_expr.args = args;
   n->as.call_expr.arg_count = count;
@@ -5420,8 +7318,21 @@ static void kind_call_slot(ASTNode **slot, void *ctx) {
   if (!fn)
     return;
   /* the checks at the start of the function run before anything else in it,
-     after the inputs left out are given their defaults */
-  int first = fn->as.func_def.has_defaults ? fn->as.func_def.param_count - fn->as.func_def.min_count : 0;
+     after any leading default-fill checks */
+  int first = 0;
+  if (fn->as.func_def.has_defaults) {
+    int max_nd = fn->as.func_def.param_count - fn->as.func_def.hidden_count - fn->as.func_def.min_count;
+    if (max_nd < 0) max_nd = 0;
+    while (first < fn->as.func_def.body_count && first < max_nd) {
+      ASTNode *st = fn->as.func_def.body[first];
+      if (!st || st->type != AST_WHEN || st->as.when_stmt.else_count != 0 ||
+          st->as.when_stmt.then_count != 1 || !st->as.when_stmt.condition ||
+          st->as.when_stmt.condition->type != AST_EXPR_BINARY ||
+          st->as.when_stmt.condition->as.binary_expr.op != ENLNG_TOKEN_EQ)
+        break;
+      first++;
+    }
+  }
   for (int s = first; s < fn->as.func_def.body_count && !c->p->has_error; s++) {
     int at = -1;
     const char *want = kind_check_of(fn->as.func_def.body[s], fn, &at);
@@ -5468,6 +7379,741 @@ static void check_kinds(Parser *p, ASTNode *prog) {
   free((void *)k.kinds);
 }
 
+/* ---------------------------------------------------------------------
+ * Generator State-Machine Lowering (`yield` / `produce`)
+ * ------------------------------------------------------------------ */
+static void gen_has_yield_slot(ASTNode **slot, void *ctx) {
+  ASTNode *n = *slot;
+  bool *found = (bool *)ctx;
+  if (!n || *found)
+    return;
+  if (n->type == AST_FUNCTION || n->type == AST_EXPR_LAMBDA)
+    return;
+  if (n->type == AST_YIELD) {
+    *found = true;
+    return;
+  }
+  ast_each_child(n, gen_has_yield_slot, ctx);
+}
+
+static bool gen_fn_has_yield(ASTNode *fn) {
+  if (!fn || fn->type != AST_FUNCTION || fn->as.func_def.is_ffi)
+    return false;
+  bool found = false;
+  ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count, gen_has_yield_slot, &found);
+  return found;
+}
+
+typedef struct {
+  bool in_loop;
+  bool split;
+} GenNeedCtx;
+
+static void gen_need_split_slot(ASTNode **slot, void *ctx) {
+  ASTNode *n = *slot;
+  GenNeedCtx *c = (GenNeedCtx *)ctx;
+  if (!n || c->split)
+    return;
+  if (n->type == AST_FUNCTION || n->type == AST_EXPR_LAMBDA)
+    return;
+  if (n->type == AST_YIELD || n->type == AST_GIVE ||
+      (c->in_loop && (n->type == AST_STOP || n->type == AST_SKIP))) {
+    c->split = true;
+    return;
+  }
+  ast_each_child(n, gen_need_split_slot, ctx);
+}
+
+static bool gen_stmt_needs_split(ASTNode *st, bool in_loop) {
+  GenNeedCtx c = {in_loop, false};
+  gen_need_split_slot(&st, &c);
+  return c.split;
+}
+
+typedef struct {
+  ASTNode **stmts;
+  int count;
+  int cap;
+  bool terminated;
+} GenBlock;
+
+typedef struct {
+  char **slots; /* slot 0 = "__gpc" */
+  int nslots;
+  int cap_slots;
+  NameSet globals;
+  GenBlock *blocks;
+  int nblocks;
+  int cap_blocks;
+  int hidden_k;
+} GenCtx;
+
+static int gen_slot_of(GenCtx *ctx, const char *name) {
+  if (!name || ns_has(&ctx->globals, name))
+    return -1;
+  for (int i = 1; i < ctx->nslots; i++)
+    if (strcmp(ctx->slots[i], name) == 0)
+      return i;
+  return -1;
+}
+
+static int gen_alloc_slot(GenCtx *ctx, const char *name) {
+  int ex = gen_slot_of(ctx, name);
+  if (ex >= 0)
+    return ex;
+  if (ctx->nslots >= ctx->cap_slots) {
+    ctx->cap_slots = ctx->cap_slots ? ctx->cap_slots * 2 : 16;
+    ctx->slots = (char **)realloc(ctx->slots, sizeof(char *) * (size_t)ctx->cap_slots);
+  }
+  ctx->slots[ctx->nslots] = enlng_strdup(name);
+  return ctx->nslots++;
+}
+
+static int gen_alloc_hidden_slot(GenCtx *ctx, const char *prefix) {
+  char buf[64];
+  snprintf(buf, sizeof(buf), "%s_%d", prefix, ++ctx->hidden_k);
+  return gen_alloc_slot(ctx, buf);
+}
+
+static int gen_new_block(GenCtx *ctx) {
+  if (ctx->nblocks >= ctx->cap_blocks) {
+    ctx->cap_blocks = ctx->cap_blocks ? ctx->cap_blocks * 2 : 16;
+    ctx->blocks = (GenBlock *)realloc(ctx->blocks, sizeof(GenBlock) * (size_t)ctx->cap_blocks);
+  }
+  int id = ctx->nblocks++;
+  memset(&ctx->blocks[id], 0, sizeof(GenBlock));
+  return id;
+}
+
+static void gen_blk_add(GenCtx *ctx, int bid, ASTNode *st) {
+  if (!st || bid < 0)
+    return;
+  GenBlock *b = &ctx->blocks[bid];
+  if (b->terminated)
+    return;
+  if (b->count >= b->cap) {
+    b->cap = b->cap ? b->cap * 2 : 8;
+    b->stmts = (ASTNode **)realloc(b->stmts, sizeof(ASTNode *) * (size_t)b->cap);
+  }
+  b->stmts[b->count++] = st;
+}
+
+static ASTNode *gen_slot_get(int slot, int line) {
+  ASTNode *idx = ast_new(AST_EXPR_INDEX, line);
+  idx->as.index_expr.arr_name = enlng_strdup("__gstate");
+  idx->as.index_expr.index_expr = int_node(slot, line);
+  return idx;
+}
+
+static ASTNode *gen_slot_set(int slot, ASTNode *val, EnlngTokenType op, int line) {
+  ASTNode *im = ast_new(AST_INDEX_MUTATION, line);
+  im->as.index_mutation.arr_name = enlng_strdup("__gstate");
+  im->as.index_mutation.index_expr = int_node(slot, line);
+  im->as.index_mutation.op = op;
+  im->as.index_mutation.val_expr = val;
+  return im;
+}
+
+typedef struct {
+  GenCtx *g;
+  const NameSet *shadow;
+} GenRwCtx;
+
+static void gen_rewrite_slot(ASTNode **slot, void *ctx);
+
+static void gen_rewrite_with_shadow(GenCtx *g, ASTNode *fn, const NameSet *parent_shadow) {
+  if (!fn || fn->type != AST_FUNCTION)
+    return;
+  NameSet sh = {0};
+  for (int i = 0; i < parent_shadow->n; i++)
+    ns_add(&sh, parent_shadow->v[i]);
+  for (int i = 0; i < fn->as.func_def.param_count; i++)
+    ns_add(&sh, fn->as.func_def.params[i]);
+  ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count, global_slot, &sh);
+  for (int i = 0; i < fn->as.func_def.body_count; i++) {
+    ASTNode *st = fn->as.func_def.body[i];
+    if (st && st->type == AST_FUNCTION && st->as.func_def.name)
+      ns_add(&sh, st->as.func_def.name);
+  }
+  GenRwCtx rc = {g, &sh};
+  ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count, gen_rewrite_slot, &rc);
+  free(sh.v);
+}
+
+static int gen_rw_slot_of(GenRwCtx *c, const char *name) {
+  if (!name || ns_has(c->shadow, name))
+    return -1;
+  return gen_slot_of(c->g, name);
+}
+
+static void gen_rewrite_slot(ASTNode **slot, void *ctx) {
+  ASTNode *n = *slot;
+  GenRwCtx *c = (GenRwCtx *)ctx;
+  if (!n)
+    return;
+  if (n->type == AST_FUNCTION) {
+    gen_rewrite_with_shadow(c->g, n, c->shadow);
+    return;
+  }
+  if (n->type == AST_EXPR_LAMBDA) {
+    gen_rewrite_with_shadow(c->g, n->as.lambda_expr.fn, c->shadow);
+    return;
+  }
+  ast_each_child(n, gen_rewrite_slot, ctx);
+  switch (n->type) {
+  case AST_DECLARATION: {
+    int s = gen_rw_slot_of(c, n->as.decl.name);
+    if (s >= 0) {
+      ASTNode *init = n->as.decl.init_expr ? n->as.decl.init_expr
+                                           : ast_new(AST_EXPR_LITERAL_NULL, n->line);
+      if (n->as.decl.is_frozen)
+        init = call1("deep_copy", init, n->line);
+      *slot = gen_slot_set(s, init, ENLNG_TOKEN_ASSIGN, n->line);
+    }
+    break;
+  }
+  case AST_MUTATION: {
+    int s = gen_rw_slot_of(c, n->as.mutation.name);
+    if (s >= 0) {
+      *slot = gen_slot_set(s, n->as.mutation.val_expr, n->as.mutation.op, n->line);
+    }
+    break;
+  }
+  case AST_EXPR_VARIABLE: {
+    int s = gen_rw_slot_of(c, n->as.variable.name);
+    if (s >= 0)
+      *slot = gen_slot_get(s, n->line);
+    break;
+  }
+  case AST_EXPR_INDEX: {
+    int s = (!n->as.index_expr.target && n->as.index_expr.arr_name)
+                ? gen_rw_slot_of(c, n->as.index_expr.arr_name)
+                : -1;
+    if (s >= 0) {
+      n->as.index_expr.target = gen_slot_get(s, n->line);
+      n->as.index_expr.arr_name = NULL;
+    }
+    break;
+  }
+  case AST_EXPR_FIELD: {
+    int s = (!n->as.field_expr.target && n->as.field_expr.obj_name)
+                ? gen_rw_slot_of(c, n->as.field_expr.obj_name)
+                : -1;
+    if (s >= 0) {
+      n->as.field_expr.target = gen_slot_get(s, n->line);
+      n->as.field_expr.obj_name = NULL;
+    }
+    break;
+  }
+  case AST_INDEX_MUTATION: {
+    int s = (!n->as.index_mutation.target_expr && n->as.index_mutation.arr_name)
+                ? gen_rw_slot_of(c, n->as.index_mutation.arr_name)
+                : -1;
+    if (s >= 0) {
+      n->as.index_mutation.target_expr = gen_slot_get(s, n->line);
+      n->as.index_mutation.arr_name = NULL;
+    }
+    break;
+  }
+  case AST_FOR_EACH: {
+    int s = (!n->as.for_each.list_expr && n->as.for_each.list_name)
+                ? gen_rw_slot_of(c, n->as.for_each.list_name)
+                : -1;
+    if (s >= 0) {
+      n->as.for_each.list_expr = gen_slot_get(s, n->line);
+      n->as.for_each.list_name = enlng_strdup("_each_coll");
+    }
+    break;
+  }
+  case AST_EXPR_CALL: {
+    int s = (!n->as.call_expr.builtin_only && n->as.call_expr.func_name)
+                ? gen_rw_slot_of(c, n->as.call_expr.func_name)
+                : -1;
+    if (s >= 0) {
+      ASTNode *arglist = ast_new(AST_EXPR_LIST_LITERAL, n->line);
+      arglist->as.list_literal.elements = n->as.call_expr.args;
+      arglist->as.list_literal.count = n->as.call_expr.arg_count;
+      *slot = call2_bi("__call_val", gen_slot_get(s, n->line), arglist, n->line);
+    }
+    break;
+  }
+  default:
+    break;
+  }
+}
+
+static ASTNode *gen_rewrite_node(GenCtx *ctx, ASTNode *n) {
+  if (!n)
+    return NULL;
+  NameSet none = {0};
+  GenRwCtx rc = {ctx, &none};
+  gen_rewrite_slot(&n, &rc);
+  return n;
+}
+
+static void gen_finish_goto(GenCtx *ctx, int blk, int target_blk) {
+  if (blk < 0 || ctx->blocks[blk].terminated)
+    return;
+  gen_blk_add(ctx, blk, gen_slot_set(0, int_node(target_blk, 1), ENLNG_TOKEN_ASSIGN, 1));
+  ctx->blocks[blk].terminated = true;
+}
+
+static void gen_finish_branch(GenCtx *ctx, int blk, ASTNode *cond, int t_blk, int f_blk, int line) {
+  if (blk < 0 || ctx->blocks[blk].terminated)
+    return;
+  ASTNode *w = ast_new(AST_WHEN, line);
+  w->as.when_stmt.condition = cond;
+  w->as.when_stmt.then_body = (ASTNode **)malloc(sizeof(ASTNode *));
+  w->as.when_stmt.then_body[0] = gen_slot_set(0, int_node(t_blk, line), ENLNG_TOKEN_ASSIGN, line);
+  w->as.when_stmt.then_count = 1;
+  w->as.when_stmt.else_body = (ASTNode **)malloc(sizeof(ASTNode *));
+  w->as.when_stmt.else_body[0] = gen_slot_set(0, int_node(f_blk, line), ENLNG_TOKEN_ASSIGN, line);
+  w->as.when_stmt.else_count = 1;
+  gen_blk_add(ctx, blk, w);
+  ctx->blocks[blk].terminated = true;
+}
+
+static void gen_finish_ret(GenCtx *ctx, int blk, int line) {
+  if (blk < 0 || ctx->blocks[blk].terminated)
+    return;
+  gen_blk_add(ctx, blk, gen_slot_set(0, int_node(-1, line), ENLNG_TOKEN_ASSIGN, line));
+  ASTNode *pair = ast_new(AST_EXPR_LIST_LITERAL, line);
+  pair->as.list_literal.count = 2;
+  pair->as.list_literal.elements = (ASTNode **)malloc(sizeof(ASTNode *) * 2);
+  pair->as.list_literal.elements[0] = bool_node(false, line);
+  pair->as.list_literal.elements[1] = ast_new(AST_EXPR_LITERAL_NULL, line);
+  ASTNode *g = ast_new(AST_GIVE, line);
+  g->as.give_stmt.expr = pair;
+  gen_blk_add(ctx, blk, g);
+  ctx->blocks[blk].terminated = true;
+}
+
+static void gen_finish_yield(GenCtx *ctx, int blk, ASTNode *expr, int next_blk, int line) {
+  if (blk < 0 || ctx->blocks[blk].terminated)
+    return;
+  gen_blk_add(ctx, blk, gen_slot_set(0, int_node(next_blk, line), ENLNG_TOKEN_ASSIGN, line));
+  ASTNode *pair = ast_new(AST_EXPR_LIST_LITERAL, line);
+  pair->as.list_literal.count = 2;
+  pair->as.list_literal.elements = (ASTNode **)malloc(sizeof(ASTNode *) * 2);
+  pair->as.list_literal.elements[0] = bool_node(true, line);
+  pair->as.list_literal.elements[1] = expr ? expr : ast_new(AST_EXPR_LITERAL_NULL, line);
+  ASTNode *g = ast_new(AST_GIVE, line);
+  g->as.give_stmt.expr = pair;
+  gen_blk_add(ctx, blk, g);
+  ctx->blocks[blk].terminated = true;
+}
+
+static void gen_lower_stmts(GenCtx *ctx, ASTNode **stmts, int count,
+                            int cur_blk, int next_blk, int brk_blk, int cont_blk) {
+  bool in_loop = (brk_blk >= 0 || cont_blk >= 0);
+  for (int i = 0; i < count; i++) {
+    ASTNode *s = stmts[i];
+    if (!s || ctx->blocks[cur_blk].terminated)
+      continue;
+    if (!gen_stmt_needs_split(s, in_loop)) {
+      gen_blk_add(ctx, cur_blk, gen_rewrite_node(ctx, s));
+      continue;
+    }
+    int fall_blk = (i == count - 1) ? next_blk : gen_new_block(ctx);
+    switch (s->type) {
+    case AST_YIELD: {
+      ASTNode *e = s->as.yield_stmt.expr ? gen_rewrite_node(ctx, s->as.yield_stmt.expr) : NULL;
+      gen_finish_yield(ctx, cur_blk, e, fall_blk, s->line);
+      break;
+    }
+    case AST_STOP:
+      if (brk_blk >= 0)
+        gen_finish_goto(ctx, cur_blk, brk_blk);
+      else
+        gen_finish_ret(ctx, cur_blk, s->line);
+      return;
+    case AST_SKIP:
+      if (cont_blk >= 0)
+        gen_finish_goto(ctx, cur_blk, cont_blk);
+      else
+        gen_finish_ret(ctx, cur_blk, s->line);
+      return;
+    case AST_GIVE:
+      gen_finish_ret(ctx, cur_blk, s->line);
+      return;
+    case AST_WHEN: {
+      ASTNode *cond = gen_rewrite_node(ctx, s->as.when_stmt.condition);
+      int t_blk = gen_new_block(ctx);
+      int e_blk = (s->as.when_stmt.else_count > 0) ? gen_new_block(ctx) : fall_blk;
+      gen_finish_branch(ctx, cur_blk, cond, t_blk, e_blk, s->line);
+      gen_lower_stmts(ctx, s->as.when_stmt.then_body, s->as.when_stmt.then_count,
+                      t_blk, fall_blk, brk_blk, cont_blk);
+      if (s->as.when_stmt.else_count > 0) {
+        gen_lower_stmts(ctx, s->as.when_stmt.else_body, s->as.when_stmt.else_count,
+                        e_blk, fall_blk, brk_blk, cont_blk);
+      }
+      break;
+    }
+    case AST_REPEAT_WHILE:
+    case AST_REPEAT_UNTIL: {
+      int cond_blk = gen_new_block(ctx);
+      int body_blk = gen_new_block(ctx);
+      ASTNode *cond = gen_rewrite_node(ctx, s->as.repeat_loop.condition);
+      if (s->type == AST_REPEAT_UNTIL)
+        cond = not_node(cond, s->line);
+      gen_finish_goto(ctx, cur_blk, cond_blk);
+      gen_finish_branch(ctx, cond_blk, cond, body_blk, fall_blk, s->line);
+      gen_lower_stmts(ctx, s->as.repeat_loop.body, s->as.repeat_loop.body_count,
+                      body_blk, cond_blk, fall_blk, cond_blk);
+      break;
+    }
+    case AST_FOR_RANGE: {
+      int var_slot = gen_alloc_slot(ctx, s->as.for_range.var_name);
+      int end_slot = gen_alloc_hidden_slot(ctx, "__gend");
+      int step_slot = gen_alloc_hidden_slot(ctx, "__gstepv");
+      ASTNode *st = gen_rewrite_node(ctx, s->as.for_range.start_expr);
+      ASTNode *en = gen_rewrite_node(ctx, s->as.for_range.end_expr);
+      ASTNode *sp = s->as.for_range.step_expr
+                        ? gen_rewrite_node(ctx, s->as.for_range.step_expr)
+                        : int_node(1, s->line);
+      gen_blk_add(ctx, cur_blk, gen_slot_set(var_slot, st, ENLNG_TOKEN_ASSIGN, s->line));
+      gen_blk_add(ctx, cur_blk, gen_slot_set(end_slot, en, ENLNG_TOKEN_ASSIGN, s->line));
+      gen_blk_add(ctx, cur_blk, gen_slot_set(step_slot, sp, ENLNG_TOKEN_ASSIGN, s->line));
+      int cond_blk = gen_new_block(ctx);
+      int body_blk = gen_new_block(ctx);
+      int step_blk = gen_new_block(ctx);
+      gen_finish_goto(ctx, cur_blk, cond_blk);
+      ASTNode *pos_c = binary_node(
+          ENLNG_TOKEN_AND,
+          binary_node(ENLNG_TOKEN_GT, gen_slot_get(step_slot, s->line), int_node(0, s->line), s->line),
+          binary_node(ENLNG_TOKEN_LTE, gen_slot_get(var_slot, s->line), gen_slot_get(end_slot, s->line), s->line),
+          s->line);
+      ASTNode *neg_c = binary_node(
+          ENLNG_TOKEN_AND,
+          binary_node(ENLNG_TOKEN_LT, gen_slot_get(step_slot, s->line), int_node(0, s->line), s->line),
+          binary_node(ENLNG_TOKEN_GTE, gen_slot_get(var_slot, s->line), gen_slot_get(end_slot, s->line), s->line),
+          s->line);
+      gen_finish_branch(ctx, cond_blk, binary_node(ENLNG_TOKEN_OR, pos_c, neg_c, s->line),
+                        body_blk, fall_blk, s->line);
+      gen_blk_add(ctx, step_blk,
+                  gen_slot_set(var_slot, gen_slot_get(step_slot, s->line), ENLNG_TOKEN_INC_BY, s->line));
+      gen_finish_goto(ctx, step_blk, cond_blk);
+      gen_lower_stmts(ctx, s->as.for_range.body, s->as.for_range.body_count,
+                      body_blk, step_blk, fall_blk, step_blk);
+      break;
+    }
+    case AST_FOR_EACH: {
+      int item_slot = gen_alloc_slot(ctx, s->as.for_each.item_name);
+      int coll_slot = gen_alloc_hidden_slot(ctx, "__gcoll");
+      int idx_slot = gen_alloc_hidden_slot(ctx, "__gidx");
+      ASTNode *src = s->as.for_each.list_expr
+                         ? gen_rewrite_node(ctx, s->as.for_each.list_expr)
+                         : gen_slot_get(gen_alloc_slot(ctx, s->as.for_each.list_name), s->line);
+      /* Convert map/text eagerly via pairs/split? Keep generators intact, convert maps via keys() / strings via split() */
+      gen_blk_add(ctx, cur_blk, gen_slot_set(coll_slot, src, ENLNG_TOKEN_ASSIGN, s->line));
+      /* If map -> keys(coll), if text -> split(coll, "") */
+      ASTNode *is_m = call2("is_kind", gen_slot_get(coll_slot, s->line), str_node("map", s->line), s->line);
+      ASTNode *wm = ast_new(AST_WHEN, s->line);
+      wm->as.when_stmt.condition = is_m;
+      wm->as.when_stmt.then_body = (ASTNode **)malloc(sizeof(ASTNode *));
+      wm->as.when_stmt.then_body[0] = gen_slot_set(coll_slot, call1("keys", gen_slot_get(coll_slot, s->line), s->line), ENLNG_TOKEN_ASSIGN, s->line);
+      wm->as.when_stmt.then_count = 1;
+      ASTNode *wt = ast_new(AST_WHEN, s->line);
+      wt->as.when_stmt.condition = call2("is_kind", gen_slot_get(coll_slot, s->line), str_node("text", s->line), s->line);
+      wt->as.when_stmt.then_body = (ASTNode **)malloc(sizeof(ASTNode *));
+      wt->as.when_stmt.then_body[0] = gen_slot_set(coll_slot, call2("split", gen_slot_get(coll_slot, s->line), str_node("", s->line), s->line), ENLNG_TOKEN_ASSIGN, s->line);
+      wt->as.when_stmt.then_count = 1;
+      wm->as.when_stmt.else_body = (ASTNode **)malloc(sizeof(ASTNode *));
+      wm->as.when_stmt.else_body[0] = wt;
+      wm->as.when_stmt.else_count = 1;
+      gen_blk_add(ctx, cur_blk, wm);
+      gen_blk_add(ctx, cur_blk, gen_slot_set(idx_slot, int_node(0, s->line), ENLNG_TOKEN_ASSIGN, s->line));
+
+      int cond_blk = gen_new_block(ctx);
+      int body_blk = gen_new_block(ctx);
+      gen_finish_goto(ctx, cur_blk, cond_blk);
+
+      /* In cond_blk: handle nested generator OR list iteration */
+      ASTNode *is_gen = call2("is_kind", gen_slot_get(coll_slot, s->line), str_node("generator", s->line), s->line);
+      ASTNode *wdisp = ast_new(AST_WHEN, s->line);
+      wdisp->as.when_stmt.condition = is_gen;
+
+      /* Generator branch */
+      char *gv = hidden_name("gnxt");
+      ASTNode *wg_done = ast_new(AST_WHEN, s->line);
+      wg_done->as.when_stmt.condition = call1("gen_done", gen_slot_get(coll_slot, s->line), s->line);
+      wg_done->as.when_stmt.then_body = (ASTNode **)malloc(sizeof(ASTNode *));
+      wg_done->as.when_stmt.then_body[0] = gen_slot_set(0, int_node(fall_blk, s->line), ENLNG_TOKEN_ASSIGN, s->line);
+      wg_done->as.when_stmt.then_count = 1;
+      wg_done->as.when_stmt.else_body = (ASTNode **)malloc(sizeof(ASTNode *) * 2);
+      wg_done->as.when_stmt.else_body[0] = gen_slot_set(item_slot, var_node(gv, s->line), ENLNG_TOKEN_ASSIGN, s->line);
+      wg_done->as.when_stmt.else_body[1] = gen_slot_set(0, int_node(body_blk, s->line), ENLNG_TOKEN_ASSIGN, s->line);
+      wg_done->as.when_stmt.else_count = 2;
+      wdisp->as.when_stmt.then_body = (ASTNode **)malloc(sizeof(ASTNode *) * 2);
+      wdisp->as.when_stmt.then_body[0] = decl_node(gv, call1("next", gen_slot_get(coll_slot, s->line), s->line), false, s->line);
+      wdisp->as.when_stmt.then_body[1] = wg_done;
+      wdisp->as.when_stmt.then_count = 2;
+
+      /* List branch */
+      ASTNode *wl = ast_new(AST_WHEN, s->line);
+      wl->as.when_stmt.condition = binary_node(ENLNG_TOKEN_LT, gen_slot_get(idx_slot, s->line),
+                                               call1("len", gen_slot_get(coll_slot, s->line), s->line), s->line);
+      ASTNode *elem_get = ast_new(AST_EXPR_INDEX, s->line);
+      elem_get->as.index_expr.target = gen_slot_get(coll_slot, s->line);
+      elem_get->as.index_expr.index_expr = gen_slot_get(idx_slot, s->line);
+      wl->as.when_stmt.then_body = (ASTNode **)malloc(sizeof(ASTNode *) * 3);
+      wl->as.when_stmt.then_body[0] = gen_slot_set(item_slot, elem_get, ENLNG_TOKEN_ASSIGN, s->line);
+      wl->as.when_stmt.then_body[1] = gen_slot_set(idx_slot, int_node(1, s->line), ENLNG_TOKEN_INC_BY, s->line);
+      wl->as.when_stmt.then_body[2] = gen_slot_set(0, int_node(body_blk, s->line), ENLNG_TOKEN_ASSIGN, s->line);
+      wl->as.when_stmt.then_count = 3;
+      wl->as.when_stmt.else_body = (ASTNode **)malloc(sizeof(ASTNode *));
+      wl->as.when_stmt.else_body[0] = gen_slot_set(0, int_node(fall_blk, s->line), ENLNG_TOKEN_ASSIGN, s->line);
+      wl->as.when_stmt.else_count = 1;
+      wdisp->as.when_stmt.else_body = (ASTNode **)malloc(sizeof(ASTNode *));
+      wdisp->as.when_stmt.else_body[0] = wl;
+      wdisp->as.when_stmt.else_count = 1;
+
+      gen_blk_add(ctx, cond_blk, wdisp);
+      ctx->blocks[cond_blk].terminated = true;
+      gen_lower_stmts(ctx, s->as.for_each.body, s->as.for_each.body_count,
+                      body_blk, cond_blk, fall_blk, cond_blk);
+      break;
+    }
+    case AST_REPEAT_TIMES: {
+      int rem_slot = gen_alloc_hidden_slot(ctx, "__grem");
+      ASTNode *cnt_e = gen_rewrite_node(ctx, s->as.repeat_times.count_expr);
+      gen_blk_add(ctx, cur_blk, gen_slot_set(rem_slot, cnt_e, ENLNG_TOKEN_ASSIGN, s->line));
+      int cond_blk = gen_new_block(ctx);
+      int body_blk = gen_new_block(ctx);
+      gen_finish_goto(ctx, cur_blk, cond_blk);
+      ASTNode *w = ast_new(AST_WHEN, s->line);
+      w->as.when_stmt.condition = binary_node(ENLNG_TOKEN_GT, gen_slot_get(rem_slot, s->line), int_node(0, s->line), s->line);
+      w->as.when_stmt.then_body = (ASTNode **)malloc(sizeof(ASTNode *) * 2);
+      w->as.when_stmt.then_body[0] = gen_slot_set(rem_slot, int_node(1, s->line), ENLNG_TOKEN_DEC_BY, s->line);
+      w->as.when_stmt.then_body[1] = gen_slot_set(0, int_node(body_blk, s->line), ENLNG_TOKEN_ASSIGN, s->line);
+      w->as.when_stmt.then_count = 2;
+      w->as.when_stmt.else_body = (ASTNode **)malloc(sizeof(ASTNode *));
+      w->as.when_stmt.else_body[0] = gen_slot_set(0, int_node(fall_blk, s->line), ENLNG_TOKEN_ASSIGN, s->line);
+      w->as.when_stmt.else_count = 1;
+      gen_blk_add(ctx, cond_blk, w);
+      ctx->blocks[cond_blk].terminated = true;
+      gen_lower_stmts(ctx, s->as.repeat_times.body, s->as.repeat_times.body_count,
+                      body_blk, cond_blk, fall_blk, cond_blk);
+      break;
+    }
+    default:
+      gen_blk_add(ctx, cur_blk, gen_rewrite_node(ctx, s));
+      break;
+    }
+    cur_blk = fall_blk;
+  }
+  if (cur_blk != next_blk && !ctx->blocks[cur_blk].terminated)
+    gen_finish_goto(ctx, cur_blk, next_blk);
+}
+
+static void collect_gen_declared_names(ASTNode **slot, void *ctx) {
+  ASTNode *n = *slot;
+  NameSet *s = (NameSet *)ctx;
+  if (!n)
+    return;
+  switch (n->type) {
+  case AST_DECLARATION: ns_add(s, n->as.decl.name); break;
+  case AST_FOR_RANGE: ns_add(s, n->as.for_range.var_name); break;
+  case AST_FOR_PAIR: ns_add(s, n->as.for_pair.pair_name); break;
+  case AST_FOR_EACH: ns_add(s, n->as.for_each.item_name); break;
+  case AST_TRY: ns_add(s, n->as.try_stmt.err_name); break;
+  case AST_FUNCTION: ns_add(s, n->as.func_def.name); return;
+  case AST_EXPR_LAMBDA: return;
+  default: break;
+  }
+  ast_each_child(n, collect_gen_declared_names, ctx);
+}
+
+static void lower_generator_fn(ASTNode *fn, const NameSet *outer_scope) {
+  if (!gen_fn_has_yield(fn))
+    return;
+  int split = 0;
+  if (fn->as.func_def.has_defaults) {
+    int max_nd = fn->as.func_def.param_count - fn->as.func_def.hidden_count - fn->as.func_def.min_count;
+    if (max_nd < 0) max_nd = 0;
+    while (split < fn->as.func_def.body_count && split < max_nd) {
+      ASTNode *st = fn->as.func_def.body[split];
+      if (!st || st->type != AST_WHEN || st->as.when_stmt.else_count != 0 ||
+          st->as.when_stmt.then_count != 1 || !st->as.when_stmt.condition ||
+          st->as.when_stmt.condition->type != AST_EXPR_BINARY ||
+          st->as.when_stmt.condition->as.binary_expr.op != ENLNG_TOKEN_EQ)
+        break;
+      split++;
+    }
+  }
+  while (split < fn->as.func_def.body_count) {
+    int dummy_at = -1;
+    if (!kind_check_of(fn->as.func_def.body[split], fn, &dummy_at))
+      break;
+    split++;
+  }
+
+  GenCtx ctx = {0};
+  ctx.slots = (char **)malloc(sizeof(char *) * 16);
+  ctx.cap_slots = 16;
+  ctx.slots[0] = enlng_strdup("__gpc");
+  ctx.nslots = 1;
+
+  int own = fn->as.func_def.param_count - fn->as.func_def.hidden_count;
+  ast_body_slots(fn->as.func_def.body + split, fn->as.func_def.body_count - split,
+                 global_slot, &ctx.globals);
+  NameSet fn_decls = {0}, assigned = {0};
+  for (int p = 0; p < own; p++) {
+    gen_alloc_slot(&ctx, fn->as.func_def.params[p]);
+    ns_add(&fn_decls, fn->as.func_def.params[p]);
+  }
+  ast_body_slots(fn->as.func_def.body + split, fn->as.func_def.body_count - split,
+                 collect_gen_declared_names, &fn_decls);
+  ast_body_slots(fn->as.func_def.body + split, fn->as.func_def.body_count - split,
+                 assigned_slot, &assigned);
+  for (int i = 0; i < fn_decls.n; i++)
+    if (!ns_has(&ctx.globals, fn_decls.v[i]))
+      gen_alloc_slot(&ctx, fn_decls.v[i]);
+  for (int i = 0; i < assigned.n; i++) {
+    if (!ns_has(&ctx.globals, assigned.v[i]) &&
+        (!outer_scope || !ns_has(outer_scope, assigned.v[i])))
+      gen_alloc_slot(&ctx, assigned.v[i]);
+  }
+  free(fn_decls.v);
+  free(assigned.v);
+
+  int entry_blk = gen_new_block(&ctx);
+  int done_blk = gen_new_block(&ctx);
+  gen_lower_stmts(&ctx, fn->as.func_def.body + split, fn->as.func_def.body_count - split,
+                  entry_blk, done_blk, -1, -1);
+  gen_finish_ret(&ctx, done_blk, fn->line);
+
+  /* Build step lambda: while true: remember __gpc as __gstate[0]; dispatch chain */
+  ASTNode *tail = NULL;
+  {
+    ASTNode *pair = ast_new(AST_EXPR_LIST_LITERAL, fn->line);
+    pair->as.list_literal.count = 2;
+    pair->as.list_literal.elements = (ASTNode **)malloc(sizeof(ASTNode *) * 2);
+    pair->as.list_literal.elements[0] = bool_node(false, fn->line);
+    pair->as.list_literal.elements[1] = ast_new(AST_EXPR_LITERAL_NULL, fn->line);
+    ASTNode *g = ast_new(AST_GIVE, fn->line);
+    g->as.give_stmt.expr = pair;
+    tail = g;
+  }
+  for (int bi = ctx.nblocks - 1; bi >= 0; bi--) {
+    ASTNode *w = ast_new(AST_WHEN, fn->line);
+    w->as.when_stmt.condition = binary_node(ENLNG_TOKEN_EQ, var_node("__gpc", fn->line),
+                                            int_node(bi, fn->line), fn->line);
+    w->as.when_stmt.then_body = ctx.blocks[bi].stmts;
+    w->as.when_stmt.then_count = ctx.blocks[bi].count;
+    w->as.when_stmt.else_body = (ASTNode **)malloc(sizeof(ASTNode *));
+    w->as.when_stmt.else_body[0] = tail;
+    w->as.when_stmt.else_count = 1;
+    tail = w;
+  }
+
+  ASTNode *wloop = ast_new(AST_REPEAT_WHILE, fn->line);
+  wloop->as.repeat_loop.condition = bool_node(true, fn->line);
+  wloop->as.repeat_loop.body = (ASTNode **)malloc(sizeof(ASTNode *) * 2);
+  wloop->as.repeat_loop.body[0] = decl_node("__gpc", gen_slot_get(0, fn->line), false, fn->line);
+  wloop->as.repeat_loop.body[1] = tail;
+  wloop->as.repeat_loop.body_count = 2;
+
+  ASTNode *step_fn = ast_new(AST_FUNCTION, fn->line);
+  step_fn->as.func_def.params = (char **)malloc(sizeof(char *));
+  step_fn->as.func_def.params[0] = enlng_strdup("__gstate");
+  step_fn->as.func_def.param_count = 1;
+  step_fn->as.func_def.body = (ASTNode **)malloc(sizeof(ASTNode *));
+  step_fn->as.func_def.body[0] = wloop;
+  step_fn->as.func_def.body_count = 1;
+
+  ASTNode *step_lam = ast_new(AST_EXPR_LAMBDA, fn->line);
+  step_lam->as.lambda_expr.fn = step_fn;
+
+  ASTNode *init_list = ast_new(AST_EXPR_LIST_LITERAL, fn->line);
+  init_list->as.list_literal.count = ctx.nslots;
+  init_list->as.list_literal.elements = (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)ctx.nslots);
+  init_list->as.list_literal.elements[0] = int_node(0, fn->line);
+  for (int i = 1; i < ctx.nslots; i++) {
+    bool is_p = false;
+    for (int p = 0; p < own; p++) {
+      if (strcmp(ctx.slots[i], fn->as.func_def.params[p]) == 0) {
+        is_p = true;
+        break;
+      }
+    }
+    init_list->as.list_literal.elements[i] =
+        is_p ? var_node(ctx.slots[i], fn->line) : ast_new(AST_EXPR_LITERAL_NULL, fn->line);
+  }
+
+  char *init_name = hidden_name("ginit");
+  ASTNode *g_ret = ast_new(AST_GIVE, fn->line);
+  g_ret->as.give_stmt.expr = call2_bi("__gen_new", step_lam, var_node(init_name, fn->line), fn->line);
+
+  ASTNode **nb = (ASTNode **)malloc(sizeof(ASTNode *) * (size_t)(split + 2));
+  for (int i = 0; i < split; i++)
+    nb[i] = fn->as.func_def.body[i];
+  nb[split] = decl_node(init_name, init_list, false, fn->line);
+  nb[split + 1] = g_ret;
+  free(fn->as.func_def.body);
+  fn->as.func_def.body = nb;
+  fn->as.func_def.body_count = split + 2;
+
+  for (int i = 0; i < ctx.nslots; i++)
+    free(ctx.slots[i]);
+  free(ctx.slots);
+  free(ctx.globals.v);
+  free(ctx.blocks);
+}
+
+static void lower_generators_slot(ASTNode **slot, void *ctx) {
+  ASTNode *n = *slot;
+  const NameSet *outer = (const NameSet *)ctx;
+  if (!n)
+    return;
+  if (n->type == AST_FUNCTION || n->type == AST_EXPR_LAMBDA) {
+    ASTNode *fn = (n->type == AST_FUNCTION) ? n : n->as.lambda_expr.fn;
+    if (!fn)
+      return;
+    NameSet sub = {0};
+    if (outer)
+      for (int i = 0; i < outer->n; i++)
+        ns_add(&sub, outer->v[i]);
+    int own = fn->as.func_def.param_count - fn->as.func_def.hidden_count;
+    for (int i = 0; i < own; i++)
+      ns_add(&sub, fn->as.func_def.params[i]);
+    ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count,
+                   collect_gen_declared_names, &sub);
+    ast_body_slots(fn->as.func_def.body, fn->as.func_def.body_count,
+                   lower_generators_slot, &sub);
+    free(sub.v);
+    lower_generator_fn(fn, outer);
+    return;
+  }
+  if (n->type == AST_TRY) {
+    NameSet sub = {0};
+    if (outer)
+      for (int i = 0; i < outer->n; i++)
+        ns_add(&sub, outer->v[i]);
+    ast_body_slots(n->as.try_stmt.body, n->as.try_stmt.body_count,
+                   collect_gen_declared_names, &sub);
+    ast_body_slots(n->as.try_stmt.body, n->as.try_stmt.body_count,
+                   lower_generators_slot, &sub);
+    ast_body_slots(n->as.try_stmt.handler, n->as.try_stmt.handler_count,
+                   lower_generators_slot, &sub);
+    free(sub.v);
+    return;
+  }
+  ast_each_child(n, lower_generators_slot, ctx);
+}
+
+static void lower_generators(ASTNode *prog) {
+  NameSet top_outer = {0};
+  for (int i = 0; i < prog->as.program.count; i++) {
+    ASTNode *s = prog->as.program.statements[i];
+    if (s && s->type == AST_DECLARATION)
+      ns_add(&top_outer, s->as.decl.name);
+  }
+  ast_body_slots(prog->as.program.statements, prog->as.program.count,
+                 lower_generators_slot, &top_outer);
+  free(top_outer.v);
+}
+
 ASTNode *parser_parse_program(Parser *p) {
   if (g_parse_depth >= ENLNG_MAX_IMPORT_DEPTH) {
     set_error(p, "Too many nested 'use' imports (possible circular import)", 1);
@@ -5494,6 +8140,8 @@ ASTNode *parser_parse_program(Parser *p) {
     check_duplicate_functions(p, prog);
   if (outer && prog && prog->type == AST_PROGRAM && !p->has_error)
     check_kinds(p, prog);
+  if (outer && prog && prog->type == AST_PROGRAM && !p->has_error)
+    lower_generators(prog);
   if (outer && prog && prog->type == AST_PROGRAM && !p->has_error)
     lift_program(prog);
   if (outer) {

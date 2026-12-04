@@ -1,0 +1,305 @@
+type enlng
+
+class Dog:
+    remember name as "Rex"
+    method speak:
+        give name of self + " barks"
+
+class Vec2:
+    remember x as 0
+    remember y as 0
+
+    method add_op with other:
+        give new Vec2 with x as self.x + other.x, y as self.y + other.y
+
+    method __sub__(other):
+        give new Vec2 with x as self.x - other.x, y as self.y - other.y
+
+    method mul_op with s:
+        give new Vec2 with x as self.x * s, y as self.y * s
+
+    method __div__(s):
+        when s is 0:
+            fail MathError("divide vector by zero")
+        give new Vec2 with x as self.x / s, y as self.y / s
+
+    method eq_op with other:
+        when not (other is a Vec2):
+            give false
+        give self.x == other.x and self.y == other.y
+
+    method __lt__(other):
+        remember m1 as self.x * self.x + self.y * self.y
+        remember m2 as other.x * other.x + other.y * other.y
+        give m1 < m2
+
+    method neg_op:
+        give new Vec2 with x as -self.x, y as -self.y
+
+    method text_op:
+        give f"Vec2({self.x}, {self.y})"
+
+class NetErr:
+    remember message as "net"
+
+class TimeoutErr inherits from NetErr:
+    remember ms as 100
+
+function make_counter with start as 0:
+    remember count as start
+    function inc with delta as 1:
+        count increases by delta
+        give count
+    function dec with delta as 1:
+        count decreases by delta
+        give count
+    function peek:
+        give count
+    give [inc, dec, peek]
+
+function three_level_closure with init:
+    remember total as init
+    function mid with bonus:
+        function leaf with delta:
+            total = total + bonus + delta
+            give total
+        give leaf
+    give [mid, function(): total]
+
+function nested_fib_wrapper with target:
+    function fib_inner with n:
+        when n <= 1:
+            give n
+        give fib_inner(n - 1) + fib_inner(n - 2)
+    give fib_inner(target)
+
+function classify with item:
+    when item is:
+        "red":
+            give "stop"
+        "green" or "blue":
+            give "go"
+        is a Dog as d:
+            give call speak on d
+        1 to 10 as n where n > 5:
+            give f"mid_int:{n}"
+        1 to 10 as n:
+            give f"small_int:{n}"
+        is a whole number as w where w > 100:
+            give f"big:{w}"
+        is a whole number as w:
+            give f"int:{w}"
+        []:
+            give "empty"
+        [a, b] where a > b:
+            give f"desc:{a}>{b}"
+        [a, b]:
+            give f"pair:{a},{b}"
+        [first, ...mid, last]:
+            give f"span:{first}|{len(mid)}|{last}"
+        {"role": "admin", name}:
+            give f"admin:{name}"
+        {kind: "pt", x: px, y: py}:
+            give f"pt:{px},{py}"
+        _:
+            give "wildcard"
+
+function gen_squares with n:
+    for i from 1 to n:
+        when i is 3:
+            skip
+        yield i * i
+
+function gen_nats with start:
+    remember cur as start
+    while true:
+        produce cur
+        cur increases by 1
+
+function gen_filtered_even with limit:
+    for each v in gen_squares(limit):
+        when v mod 2 is 0:
+            yield v
+
+function log_items with prefix, ...items:
+    remember out as prefix
+    for each x in items:
+        out = out + ":" + to_text(x)
+    give out
+
+action fmt_tags(head, *tags, **opts):
+    remember mode as "norm"
+    when has_key(opts, "mode"):
+        mode = opts["mode"]
+    give f"{head}|{len(tags)}|{mode}"
+
+test "M1.1 mutable closure upvalues & direct self-recursion":
+    remember ops as make_counter(10)
+    remember inc as ops[0]
+    remember dec as ops[1]
+    remember peek as ops[2]
+    check that inc(1) is 11
+    check that inc(4) is 15
+    check that dec(2) is 13
+    check that peek() is 13
+
+    remember ops2 as make_counter(100)
+    check that ops2[0](1) is 101
+    check that peek() is 13
+
+    remember tl as three_level_closure(5)
+    remember make_leaf as tl[0]
+    remember read_total as tl[1]
+    remember l1 as make_leaf(10)
+    check that l1(2) is 17
+    check that l1(3) is 30
+    check that read_total() is 30
+
+    # Loop snapshots preserved vs loop-body cell isolation
+    remember fns as []
+    for i from 1 to 3:
+        append(fns, function(): i)
+    check that [fns[0](), fns[1](), fns[2]()] is [1, 2, 3]
+
+    remember incs as []
+    for i from 1 to 3:
+        remember local_c as i * 10
+        append(incs, function():
+            local_c increases by 1
+            give local_c
+        )
+    check that incs[0]() is 11
+    check that incs[0]() is 12
+    check that incs[1]() is 21
+    check that incs[2]() is 31
+
+    # Boxed mutable variable holding a callable
+    remember fn_slot as function(x): x + 1
+    remember call_and_swap as function(v):
+        remember r as fn_slot(v)
+        fn_slot = function(y): y * 10
+        give r
+    check that call_and_swap(5) is 6
+    check that call_and_swap(5) is 50
+
+    check that nested_fib_wrapper(10) is 55
+
+test "M1.2 structural pattern matching":
+    check that classify("red") is "stop"
+    check that classify("blue") is "go"
+    check that classify(new Dog with name as "Bolt") is "Bolt barks"
+    check that classify(8) is "mid_int:8"
+    check that classify(3) is "small_int:3"
+    check that classify(150) is "big:150"
+    check that classify(42) is "int:42"
+    check that classify([]) is "empty"
+    check that classify([9, 2]) is "desc:9>2"
+    check that classify([2, 9]) is "pair:2,9"
+    check that classify([10, 20, 30, 40]) is "span:10|2|40"
+    check that classify({"role": "admin", "name": "Asha"}) is "admin:Asha"
+    check that classify({"kind": "pt", "x": 3, "y": 4}) is "pt:3,4"
+    check that classify(-5.5) is "wildcard"
+
+test "M1.3 generators and lazy iterators":
+    remember sq as []
+    for each v in gen_squares(5):
+        append(sq, v)
+    check that sq is [1, 4, 16, 25]
+
+    remember g1 as gen_nats(10)
+    check that g1 is a generator
+    check that next(g1) is 10
+    check that next(g1) is 11
+    check that gen_done(g1) is false
+
+    remember g2 as gen_squares(2)
+    check that next(g2) is 1
+    check that next(g2) is 4
+    check that gen_done(g2) is false
+    check that next(g2) is null
+    check that gen_done(g2) is true
+    check that next(g2) is null
+
+    remember evens as []
+    for each ev in gen_filtered_even(6):
+        append(evens, ev)
+    check that evens is [4, 16, 36]
+
+    # Generator capturing shared mutable closure cell
+    remember seed as 0
+    remember step_gen as function():
+        while true:
+            seed increases by 1
+            yield seed * 100
+    remember sg as step_gen()
+    check that next(sg) is 100
+    seed = 4
+    check that next(sg) is 500
+
+test "M1.4 variadic params and rest destructuring":
+    check that log_items("hdr") is "hdr"
+    check that log_items("hdr", 1, "b", true) is "hdr:1:b:true"
+    check that fmt_tags("a", "x", "y") is "a|2|norm"
+    check that fmt_tags("a", "x", "y", "z", mode = "fast") is "a|3|fast"
+
+    remember dyn_log as log_items
+    check that dyn_log("dyn", 7, 8) is "dyn:7:8"
+    remember dyn_tags as fmt_tags
+    check that dyn_tags("h", 1, 2) is "h|2|norm"
+
+    remember first and ...rest from [10, 20, 30, 40]
+    check that first is 10
+    check that rest is [20, 30, 40]
+
+    remember * head, last from [1, 2, 3, 4]
+    check that head is [1, 2, 3]
+    check that last is 4
+
+    freeze p0, ...pmid, p1 from [1, 2, 3, 4, 5]
+    check that p0 is 1
+    check that pmid is [2, 3, 4]
+    check that p1 is 5
+
+test "M1.5 operator overloading and typed errors":
+    remember a as new Vec2 with x as 1, y as 2
+    remember b as new Vec2 with x as 3, y as 4
+    remember c as a + b
+    check that c is (new Vec2 with x as 4, y as 6)
+    check that (b - a) is (new Vec2 with x as 2, y as 2)
+    check that (a * 3) is (new Vec2 with x as 3, y as 6)
+    check that (3 * a) is (new Vec2 with x as 3, y as 6)
+    check that (b / 2) is (new Vec2 with x as 1, y as 2)
+    check that (-a) is (new Vec2 with x as -1, y as -2)
+    check that a < b is true
+    check that b > a is true
+    check that to_text(a) is "Vec2(1, 2)"
+    check that f"{b}" is "Vec2(3, 4)"
+
+    remember caught as ""
+    try:
+        fail ValueError("bad val")
+    on error KeyError as e:
+        caught = "key:" + e
+    on error ValueError as e:
+        caught = error_type() + ":" + e
+    check that caught is "ValueError:bad val"
+
+    # Class inheritance error catch + rethrow
+    remember sub_caught as ""
+    try:
+        try:
+            fail new TimeoutErr with message as "timed out", ms as 500
+        on error ValueError as e:
+            sub_caught = "wrong"
+    on error NetErr as e:
+        sub_caught = error_type() + ":" + e
+    check that sub_caught is "TimeoutErr:timed out"
+
+    # Typed fail via operator
+    remember op_err as ""
+    try:
+        remember z as a / 0
+        show z
+    on error MathError as e:
+        op_err = error_type() + ":" + e
+    check that op_err is "MathError:divide vector by zero"

@@ -1,0 +1,6 @@
+type enlng
+
+action need_two(a: int, b: int) -> int:
+    give a + b
+
+remember r as need_two(1)

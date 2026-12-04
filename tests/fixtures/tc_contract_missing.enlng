@@ -1,0 +1,7 @@
+type enlng
+
+contract Serializable:
+    method to_json -> text
+
+class BadModel follows Serializable:
+    remember x as 1

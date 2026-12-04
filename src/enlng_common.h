@@ -239,7 +239,8 @@ typedef enum {
   AST_GLOBAL,            /* global total, count: these names are the top-level ones */
   AST_EXPR_LAMBDA,       /* function with x: x times 2, or an inner function */
   AST_EXPR_TERNARY,      /* "adult" if age >= 18 otherwise "child" */
-  AST_DEFER              /* defer stmt / defer: block / always do: block */
+  AST_DEFER,             /* defer stmt / defer: block / always do: block */
+  AST_YIELD              /* yield / produce expr */
 } ASTNodeType;
 
 /* Forward declaration */
@@ -263,6 +264,7 @@ struct ASTNode {
       char *name;
       bool is_frozen;
       ASTNode *init_expr;
+      char *type_ann;
     } decl;
 
     /* AST_MUTATION */
@@ -353,6 +355,12 @@ struct ASTNode {
       int hidden_count; /* inner functions: the last params hold outer values */
       bool has_defaults; /* some inputs have a default (they come last) */
       int min_count;     /* inputs a call must give, when has_defaults */
+      int vararg_idx;    /* index of *items / ...items param, or -1 */
+      int kwarg_idx;     /* index of **opts / opts... param, or -1 */
+      char **param_types;/* M2 optional type annotations per param (or NULL) */
+      char *ret_type;    /* M2 optional return type annotation (or NULL) */
+      char **type_params;/* M2 optional generic type parameter names */
+      int type_param_count;
       char *shown;      /* inner functions: the name `show` prints */
       bool is_ffi;
       char *ffi_lib;
@@ -463,6 +471,7 @@ struct ASTNode {
       ASTNode **args;
       int arg_count;
       bool builtin_only; /* slc and x[a:b]: never a user function, even @slc */
+      bool direct_full_args; /* direct self-recursive lifted call with trailing caps */
       char **arg_names;  /* area(width as 3): the name of each input, or NULL */
       bool resolved;     /* interpreter: the lookup below has been done */
       ASTNode *fn;       /* interpreter: the user function, or NULL */
@@ -526,6 +535,11 @@ struct ASTNode {
       ASTNode **body;
       int body_count;
     } defer_stmt;
+
+    /* AST_YIELD: yield / produce value */
+    struct {
+      ASTNode *expr;
+    } yield_stmt;
   } as;
 };
 

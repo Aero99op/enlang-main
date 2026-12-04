@@ -10,6 +10,276 @@
 #include <math.h>
 #include <stdarg.h>
 
+/* --- M3 Immortal String Literal Pool & Fused String Concat Helpers --- */
+typedef struct {
+  char *text;
+  size_t len;
+  uint32_t hash;
+  bool ascii;
+} CgStrLit;
+
+static CgStrLit *cg_str_lits = NULL;
+static int cg_n_str_lits = 0;
+static int cg_cap_str_lits = 0;
+
+static ASTNode **cg_str_visited = NULL;
+static int cg_n_str_visited = 0;
+static int cg_cap_str_visited = 0;
+
+static void cg_str_lits_clear(void) {
+  for (int i = 0; i < cg_n_str_lits; i++)
+    free(cg_str_lits[i].text);
+  free(cg_str_lits);
+  cg_str_lits = NULL;
+  cg_n_str_lits = 0;
+  cg_cap_str_lits = 0;
+  free(cg_str_visited);
+  cg_str_visited = NULL;
+  cg_n_str_visited = 0;
+  cg_cap_str_visited = 0;
+}
+
+static int cg_str_lit_find(const char *s) {
+  if (!s)
+    s = "";
+  for (int i = 0; i < cg_n_str_lits; i++) {
+    if (strcmp(cg_str_lits[i].text, s) == 0)
+      return i;
+  }
+  return -1;
+}
+
+static int cg_str_lit_add(const char *s) {
+  if (!s)
+    s = "";
+  int idx = cg_str_lit_find(s);
+  if (idx >= 0)
+    return idx;
+  if (cg_n_str_lits >= cg_cap_str_lits) {
+    cg_cap_str_lits = cg_cap_str_lits ? cg_cap_str_lits * 2 : 64;
+    cg_str_lits = (CgStrLit *)realloc(cg_str_lits, sizeof(CgStrLit) * (size_t)cg_cap_str_lits);
+  }
+  size_t len = strlen(s);
+  uint32_t h = 2166136261u;
+  bool ascii = true;
+  for (size_t i = 0; i < len; i++) {
+    uint8_t c = (uint8_t)s[i];
+    if (c & 0x80u)
+      ascii = false;
+    h ^= c;
+    h *= 16777619u;
+  }
+  idx = cg_n_str_lits++;
+  cg_str_lits[idx].text = enlng_strdup(s);
+  cg_str_lits[idx].len = len;
+  cg_str_lits[idx].hash = h;
+  cg_str_lits[idx].ascii = ascii;
+  return idx;
+}
+
+static void cg_collect_str_lits_node(ASTNode *n);
+static void cg_collect_str_lits_block(ASTNode **stmts, int count) {
+  for (int i = 0; i < count; i++)
+    cg_collect_str_lits_node(stmts[i]);
+}
+static void cg_collect_str_lits_node(ASTNode *n) {
+  if (!n)
+    return;
+  switch (n->type) {
+  case AST_PROGRAM:
+    cg_collect_str_lits_block(n->as.program.statements, n->as.program.count);
+    break;
+  case AST_EXPR_LITERAL_STRING:
+    cg_str_lit_add(n->as.literal.string_val ? n->as.literal.string_val : "");
+    break;
+  case AST_DECLARATION:
+    cg_collect_str_lits_node(n->as.decl.init_expr);
+    break;
+  case AST_MUTATION:
+    cg_collect_str_lits_node(n->as.mutation.val_expr);
+    break;
+  case AST_WHEN:
+    cg_collect_str_lits_node(n->as.when_stmt.condition);
+    cg_collect_str_lits_block(n->as.when_stmt.then_body, n->as.when_stmt.then_count);
+    cg_collect_str_lits_block(n->as.when_stmt.else_body, n->as.when_stmt.else_count);
+    break;
+  case AST_FOR_RANGE:
+    cg_collect_str_lits_node(n->as.for_range.start_expr);
+    cg_collect_str_lits_node(n->as.for_range.end_expr);
+    cg_collect_str_lits_node(n->as.for_range.step_expr);
+    cg_collect_str_lits_block(n->as.for_range.body, n->as.for_range.body_count);
+    break;
+  case AST_FOR_PAIR:
+    cg_collect_str_lits_block(n->as.for_pair.body, n->as.for_pair.body_count);
+    break;
+  case AST_FOR_EACH:
+    cg_collect_str_lits_node(n->as.for_each.list_expr);
+    cg_collect_str_lits_block(n->as.for_each.body, n->as.for_each.body_count);
+    break;
+  case AST_REPEAT_WHILE:
+  case AST_REPEAT_UNTIL:
+    cg_collect_str_lits_node(n->as.repeat_loop.condition);
+    cg_collect_str_lits_block(n->as.repeat_loop.body, n->as.repeat_loop.body_count);
+    break;
+  case AST_REPEAT_TIMES:
+    cg_collect_str_lits_node(n->as.repeat_times.count_expr);
+    cg_collect_str_lits_block(n->as.repeat_times.body, n->as.repeat_times.body_count);
+    break;
+  case AST_FUNCTION:
+    for (int i = 0; i < cg_n_str_visited; i++) {
+      if (cg_str_visited[i] == n)
+        return;
+    }
+    if (cg_n_str_visited >= cg_cap_str_visited) {
+      cg_cap_str_visited = cg_cap_str_visited ? cg_cap_str_visited * 2 : 64;
+      cg_str_visited = (ASTNode **)realloc(
+          cg_str_visited, sizeof(ASTNode *) * (size_t)cg_cap_str_visited);
+    }
+    cg_str_visited[cg_n_str_visited++] = n;
+    cg_collect_str_lits_block(n->as.func_def.body, n->as.func_def.body_count);
+    break;
+  case AST_GIVE:
+    cg_collect_str_lits_node(n->as.give_stmt.expr);
+    break;
+  case AST_SWAP:
+    cg_collect_str_lits_node(n->as.swap_stmt.left);
+    cg_collect_str_lits_node(n->as.swap_stmt.right);
+    break;
+  case AST_ARRANGE_STMT:
+    cg_collect_str_lits_node(n->as.arrange_stmt.indices_expr);
+    break;
+  case AST_INDEX_MUTATION:
+    cg_collect_str_lits_node(n->as.index_mutation.target_expr);
+    cg_collect_str_lits_node(n->as.index_mutation.index_expr);
+    cg_collect_str_lits_node(n->as.index_mutation.val_expr);
+    break;
+  case AST_SHOW:
+    cg_collect_str_lits_block(n->as.show_stmt.items, n->as.show_stmt.count);
+    break;
+  case AST_EXPR_STMT:
+    cg_collect_str_lits_node(n->as.expr_stmt.expr);
+    break;
+  case AST_TRY:
+    cg_collect_str_lits_block(n->as.try_stmt.body, n->as.try_stmt.body_count);
+    cg_collect_str_lits_block(n->as.try_stmt.handler, n->as.try_stmt.handler_count);
+    break;
+  case AST_FAIL:
+    cg_collect_str_lits_node(n->as.fail_stmt.message);
+    break;
+  case AST_DEFER:
+    cg_collect_str_lits_block(n->as.defer_stmt.body, n->as.defer_stmt.body_count);
+    break;
+  case AST_YIELD:
+    cg_collect_str_lits_node(n->as.yield_stmt.expr);
+    break;
+  case AST_EXPR_BINARY:
+    cg_collect_str_lits_node(n->as.binary_expr.left);
+    cg_collect_str_lits_node(n->as.binary_expr.right);
+    break;
+  case AST_EXPR_UNARY:
+    cg_collect_str_lits_node(n->as.unary_expr.operand);
+    break;
+  case AST_EXPR_INDEX:
+    cg_collect_str_lits_node(n->as.index_expr.target);
+    cg_collect_str_lits_node(n->as.index_expr.index_expr);
+    break;
+  case AST_EXPR_FIELD:
+    cg_collect_str_lits_node(n->as.field_expr.target);
+    break;
+  case AST_EXPR_CALL:
+    cg_collect_str_lits_block(n->as.call_expr.args, n->as.call_expr.arg_count);
+    break;
+  case AST_EXPR_COUNT_OF:
+  case AST_EXPR_TRIM:
+  case AST_EXPR_TO_UPPER:
+  case AST_EXPR_TO_LOWER:
+  case AST_EXPR_SUM:
+  case AST_EXPR_AVG:
+  case AST_EXPR_MAX:
+  case AST_EXPR_MIN:
+  case AST_EXPR_REVERSE:
+    cg_collect_str_lits_node(n->as.single_target_expr.target);
+    break;
+  case AST_EXPR_COUNT_IN:
+  case AST_EXPR_SPLIT:
+  case AST_EXPR_JOIN:
+  case AST_EXPR_FIND:
+    cg_collect_str_lits_node(n->as.count_in_expr.target);
+    cg_collect_str_lits_node(n->as.count_in_expr.container);
+    break;
+  case AST_EXPR_REPLACE:
+    cg_collect_str_lits_node(n->as.replace_expr.target);
+    cg_collect_str_lits_node(n->as.replace_expr.replacement);
+    cg_collect_str_lits_node(n->as.replace_expr.container);
+    break;
+  case AST_EXPR_LIST_LITERAL:
+    cg_collect_str_lits_block(n->as.list_literal.elements, n->as.list_literal.count);
+    break;
+  case AST_EXPR_MAP_LITERAL:
+    cg_collect_str_lits_block(n->as.map_literal.values, n->as.map_literal.count);
+    break;
+  case AST_EXPR_LAMBDA:
+    if (n->as.lambda_expr.fn && n->as.lambda_expr.fn->type == AST_FUNCTION)
+      cg_collect_str_lits_node(n->as.lambda_expr.fn);
+    break;
+  case AST_EXPR_TERNARY:
+    cg_collect_str_lits_node(n->as.ternary.cond);
+    cg_collect_str_lits_node(n->as.ternary.yes);
+    cg_collect_str_lits_node(n->as.ternary.no);
+    break;
+  default:
+    break;
+  }
+}
+
+static bool cg_is_known_str_expr(ASTNode *n) {
+  if (!n)
+    return false;
+  switch (n->type) {
+  case AST_EXPR_LITERAL_STRING:
+  case AST_EXPR_JOIN:
+  case AST_EXPR_REPLACE:
+  case AST_EXPR_TRIM:
+  case AST_EXPR_TO_UPPER:
+  case AST_EXPR_TO_LOWER:
+    return true;
+  case AST_EXPR_CALL:
+    if (n->as.call_expr.func_name &&
+        (strcmp(n->as.call_expr.func_name, "to_text") == 0 ||
+         strcmp(n->as.call_expr.func_name, "chr") == 0 ||
+         strcmp(n->as.call_expr.func_name, "substr") == 0))
+      return true;
+    return false;
+  case AST_EXPR_BINARY:
+    return n->as.binary_expr.op == ENLNG_TOKEN_ADD &&
+           (cg_is_known_str_expr(n->as.binary_expr.left) ||
+            cg_is_known_str_expr(n->as.binary_expr.right));
+  default:
+    return false;
+  }
+}
+
+static int cg_flatten_str_parts(ASTNode *n, ASTNode **out, int cap) {
+  if (!n || n->type != AST_EXPR_BINARY || n->as.binary_expr.op != ENLNG_TOKEN_ADD ||
+      !cg_is_known_str_expr(n)) {
+    if (cap > 0) {
+      out[0] = n;
+      return 1;
+    }
+    return 0;
+  }
+  int lc = cg_is_known_str_expr(n->as.binary_expr.left)
+               ? cg_flatten_str_parts(n->as.binary_expr.left, out, cap)
+               : (cap > 0 ? (out[0] = n->as.binary_expr.left, 1) : 0);
+  if (lc < cap) {
+    if (cg_is_known_str_expr(n->as.binary_expr.right))
+      lc += cg_flatten_str_parts(n->as.binary_expr.right, out + lc, cap - lc);
+    else
+      out[lc++] = n->as.binary_expr.right;
+  }
+  return lc;
+}
+
 void codegen_init(CodeGen *cg) {
   cg->capacity = 4096;
   cg->size = 0;
@@ -321,6 +591,7 @@ static void generate_expression(CodeGen *cg, ASTNode *node);
 typedef struct UnboxFnTable UnboxFnTable;
 static UnboxFnTable *g_unbox_tbl = NULL;
 static bool cg_try_emit_fast_for_range(CodeGen *cg, ASTNode *n, int ogc, int igc);
+static bool cg_try_emit_fast_while(CodeGen *cg, ASTNode *n, int ogc, int igc);
 /* The list or map an index assignment writes into: a plain name, or for a
    nested assignment such as g[1][2] = v the expression g[1]. */
 static void emit_mutation_container(CodeGen *cg, ASTNode *n) {
@@ -354,7 +625,9 @@ static void emit_direct_call(CodeGen *cg, ASTNode *n, const char *prefix) {
   if (user) {
     ASTNode *fn = find_user_function(cg->program, fname);
     if (fn) {
-      hi = fn->as.func_def.param_count - fn->as.func_def.hidden_count;
+      hi = n->as.call_expr.direct_full_args
+               ? fn->as.func_def.param_count
+               : (fn->as.func_def.param_count - fn->as.func_def.hidden_count);
       lo = fn->as.func_def.has_defaults ? fn->as.func_def.min_count : hi;
     }
   } else if (builtin_arity(fname) >= 0) {
@@ -495,12 +768,18 @@ static void generate_expression(CodeGen *cg, ASTNode *n) {
     emit(cg, "enlng_make_null()");
     break;
 
-  case AST_EXPR_LITERAL_STRING:
-    emit(cg, "enlng_make_string(");
-    emit_escaped_string(cg, n->as.literal.string_val ? n->as.literal.string_val
-                                                     : "");
-    emit(cg, ")");
+  case AST_EXPR_LITERAL_STRING: {
+    const char *sv = n->as.literal.string_val ? n->as.literal.string_val : "";
+    int idx = cg_str_lit_find(sv);
+    if (idx >= 0) {
+      emit(cg, "enlng_immortal_str(_enlng_lit_%d.buf)", idx);
+    } else {
+      emit(cg, "enlng_make_string(");
+      emit_escaped_string(cg, sv);
+      emit(cg, ")");
+    }
     break;
+  }
 
   case AST_EXPR_VARIABLE:
     /* the name of a function, where no variable has that name, is a value */
@@ -691,6 +970,34 @@ static void generate_expression(CodeGen *cg, ASTNode *n) {
   case AST_EXPR_BINARY:
     switch (n->as.binary_expr.op) {
     case ENLNG_TOKEN_ADD:
+      if (cg_is_known_str_expr(n)) {
+        ASTNode *parts[32];
+        int np = cg_flatten_str_parts(n, parts, 32);
+        if (np >= 2 && np < 32) {
+          int cid = cg->temp_var_id++;
+          unsigned int to_text_mask = 0u;
+          emit(cg, "({ int _gcsc%d = _gc_frame.count; ", cid);
+          for (int i = 0; i < np; i++) {
+            ASTNode *pe = parts[i];
+            if (pe && pe->type == AST_EXPR_CALL && pe->as.call_expr.arg_count == 1 &&
+                pe->as.call_expr.func_name &&
+                strcmp(pe->as.call_expr.func_name, "to_text") == 0 &&
+                !is_known_var(cg, "to_text") &&
+                !is_user_function(cg->program, "to_text")) {
+              pe = pe->as.call_expr.args[0];
+              to_text_mask |= (1u << (unsigned)i);
+            }
+            emit(cg, "EnlngVal _sp%d_%d = ", cid, i);
+            generate_expression(cg, pe);
+            emit(cg, "; _gc_slots[_gc_frame.count++] = &_sp%d_%d; ", cid, i);
+          }
+          emit(cg, "EnlngVal _scres%d = enlng_str_concat_parts(%d, (EnlngVal[]){", cid, np);
+          for (int i = 0; i < np; i++)
+            emit(cg, "_sp%d_%d%s", cid, i, i < np - 1 ? ", " : "");
+          emit(cg, "}, %uu); _gc_frame.count = _gcsc%d; _scres%d; })", to_text_mask, cid, cid);
+          break;
+        }
+      }
       emit_binary_rooted(cg, "enlng_val_add", false, false,
                          n->as.binary_expr.left, n->as.binary_expr.right);
       break;
@@ -760,7 +1067,7 @@ static void generate_expression(CodeGen *cg, ASTNode *n) {
       generate_expression(cg, n->as.unary_expr.operand);
       emit(cg, "))");
     } else if (n->as.unary_expr.op == ENLNG_TOKEN_SUB) {
-      emit(cg, "enlng_val_sub(enlng_make_int(0), ");
+      emit(cg, "enlng_val_neg(");
       generate_expression(cg, n->as.unary_expr.operand);
       emit(cg, ")");
     }
@@ -1035,6 +1342,8 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     emit_indent(cg);
     emit(cg, "enlng_check_step(_step);\n");
     emit_indent(cg);
+    emit(cg, "uint32_t _gctick%d = 0;\n", igc);
+    emit_indent(cg);
     emit(cg, "for (int64_t _it = _start; _step > 0 ? _it <= _end : _it >= _end; "
              "_it += _step) {\n");
     cg->indent_level++;
@@ -1058,7 +1367,7 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     emit_indent(cg);
     emit(cg, "_gc_frame.count = _gcs_iter%d;\n", igc);
     emit_indent(cg);
-    emit(cg, "enlng_gc_collect_native();\n");
+    emit(cg, "enlng_gc_tick(&_gctick%d);\n", igc);
     emit_indent(cg);
     emit(cg, "if (enlng_sig_pending_mask != 0) enlng_sig_dispatch_pending();\n");
     cg->indent_level--;
@@ -1165,22 +1474,26 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
     emit(cg, "_gc_slots[_gc_frame.count++] = &_coll%d;\n", lid);
 
     emit_indent(cg);
-    emit(cg, "int64_t _each_cnt%d = enlng_count_of(_coll%d);\n", lid, lid);
+    emit(cg, "int64_t _each_i%d = 0;\n", lid);
+    emit_indent(cg);
+    emit(cg, "EnlngVal _each_v%d = enlng_make_null();\n", lid);
+    emit_indent(cg);
+    emit(cg, "_gc_slots[_gc_frame.count++] = &_each_v%d;\n", lid);
 
     emit_indent(cg);
-    emit(cg, "for (int64_t _each_i%d = 0; _each_i%d < _each_cnt%d; _each_i%d++) {\n",
-         lid, lid, lid, lid);
+    emit(cg, "while (enlng_iter_next(_coll%d, &_each_i%d, &_each_v%d)) {\n",
+         lid, lid, lid);
     cg->indent_level++;
 
     emit_indent(cg);
     emit(cg, "int _gcs_iter%d = _gc_frame.count;\n", igc);
     emit_indent(cg);
     if (scope_has(cg, n->as.for_each.item_name) && cg_fn_has_defer && !cg_in_defer_body) {
-      emit(cg, "%s = enlng_list_get(_coll%d, _each_i%d);\n",
-           cn(n->as.for_each.item_name), lid, lid);
+      emit(cg, "%s = _each_v%d;\n",
+           cn(n->as.for_each.item_name), lid);
     } else {
-      emit(cg, "EnlngVal %s = enlng_list_get(_coll%d, _each_i%d);\n",
-           cn(n->as.for_each.item_name), lid, lid);
+      emit(cg, "EnlngVal %s = _each_v%d;\n",
+           cn(n->as.for_each.item_name), lid);
       emit_indent(cg);
       emit(cg, "_gc_slots[_gc_frame.count++] = &%s;\n", cn(n->as.for_each.item_name));
     }
@@ -1216,6 +1529,8 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
       loop_outer_gc_ids[cg->loop_depth - 1] = ogc;
       loop_iter_gc_ids[cg->loop_depth - 1] = igc;
     }
+    if (cg_try_emit_fast_while(cg, n, ogc, igc))
+      break;
     emit_indent(cg);
     emit(cg, "{\n");
     cg->indent_level++;
@@ -1403,9 +1718,9 @@ static void generate_statement_inner(CodeGen *cg, ASTNode *n) {
 
   case AST_FAIL:
     emit_indent(cg);
-    emit(cg, "{ char _fb[64]; EnlngVal _fm = ");
+    emit(cg, "{ EnlngVal _fm = ");
     generate_expression(cg, n->as.fail_stmt.message);
-    emit(cg, "; enlng_throw(enlng_val_to_str_buf(_fm, _fb, sizeof(_fb))); }\n");
+    emit(cg, "; enlng_throw_val(_fm); }\n");
     break;
 
   case AST_TRY: {
@@ -1705,6 +2020,14 @@ static int gcc_count_expr(ASTNode *n) {
     return 1 + m;
   }
   case AST_EXPR_BINARY:
+    if (n->as.binary_expr.op == ENLNG_TOKEN_ADD && cg_is_known_str_expr(n)) {
+      ASTNode *parts[32];
+      int np = cg_flatten_str_parts(n, parts, 32);
+      int m = np;
+      for (int i = 0; i < np; i++)
+        m = gc_max_i(m, i + gcc_count_expr(parts[i]));
+      return m;
+    }
     if (n->as.binary_expr.op == ENLNG_TOKEN_AND ||
         n->as.binary_expr.op == ENLNG_TOKEN_OR) {
       return gc_max_i(gcc_count_expr(n->as.binary_expr.left),
@@ -1783,7 +2106,7 @@ static int gcc_count_block(GcCountCtx *ctx, ASTNode **stmts, int count,
     case AST_FOR_EACH:
       peak = gc_max_i(peak, cur + gcc_count_expr(s->as.for_each.list_expr));
       peak = gc_max_i(peak, gcc_count_block(ctx, s->as.for_each.body,
-                                            s->as.for_each.body_count, cur + 2, false));
+                                            s->as.for_each.body_count, cur + 3, false));
       break;
     case AST_REPEAT_WHILE:
     case AST_REPEAT_UNTIL:
@@ -2593,6 +2916,8 @@ static UnboxFnTable *cg_analyze_unbox(ASTNode *program) {
                         s->as.func_def.body[s->as.func_def.body_count - 1]->type == AST_EXPR_STMT;
     bool cand = !s->as.func_def.is_ffi &&
                 !s->as.func_def.has_defaults &&
+                s->as.func_def.vararg_idx < 0 &&
+                s->as.func_def.kwarg_idx < 0 &&
                 s->as.func_def.hidden_count == 0 &&
                 s->as.func_def.param_count <= 16 &&
                 s->as.func_def.body_count > 0 &&
@@ -3301,6 +3626,8 @@ static bool cg_try_emit_fast_for_range(CodeGen *cg, ASTNode *n, int ogc, int igc
   emit(cg, "if (!_fast_ran%d || _fbailed%d) {\n", lid, lid);
   cg->indent_level++;
   emit_indent(cg);
+  emit(cg, "uint32_t _gctick%d = 0;\n", igc);
+  emit_indent(cg);
   emit(cg, "for (int64_t _it = _fresume%d; _step > 0 ? _it <= _end : _it >= _end; _it += _step) {\n",
        lid);
   cg->indent_level++;
@@ -3319,7 +3646,7 @@ static bool cg_try_emit_fast_for_range(CodeGen *cg, ASTNode *n, int ogc, int igc
   emit_indent(cg);
   emit(cg, "_gc_frame.count = _gcs_iter%d;\n", igc);
   emit_indent(cg);
-  emit(cg, "enlng_gc_collect_native();\n");
+  emit(cg, "enlng_gc_tick(&_gctick%d);\n", igc);
   emit_indent(cg);
   emit(cg, "if (enlng_sig_pending_mask != 0) enlng_sig_dispatch_pending();\n");
   cg->indent_level--;
@@ -3329,6 +3656,131 @@ static bool cg_try_emit_fast_for_range(CodeGen *cg, ASTNode *n, int ogc, int igc
   emit_indent(cg);
   emit(cg, "}\n");
 
+  cg->indent_level--;
+  emit_indent(cg);
+  emit(cg, "}\n");
+  return true;
+}
+
+static bool cg_try_emit_fast_while(CodeGen *cg, ASTNode *n, int ogc, int igc) {
+  if (!cg || !n || cg_in_defer_body || cg_fn_has_defer || !g_unbox_tbl)
+    return false;
+  LoopBodyInfo info;
+  memset(&info, 0, sizeof(info));
+  UnboxScope locals;
+  locals.count = 0;
+  if (!cg_check_loop_bool(cg, n->as.repeat_loop.condition, "__while_none",
+                          &locals, g_unbox_tbl, &info))
+    return false;
+  if (!cg_check_loop_stmts(cg, n->as.repeat_loop.body, n->as.repeat_loop.body_count,
+                           "__while_none", &locals, g_unbox_tbl, &info))
+    return false;
+  if (info.n_ext == 0)
+    return false;
+
+  int lid = cg->temp_var_id++;
+  char bail_stmt[64];
+  snprintf(bail_stmt, sizeof(bail_stmt), "goto _wbail%d", lid);
+
+  emit_indent(cg);
+  emit(cg, "{\n");
+  cg->indent_level++;
+  emit_indent(cg);
+  emit(cg, "int _gcs_outer%d = _gc_frame.count;\n", ogc);
+  emit_indent(cg);
+  emit(cg, "bool _wfast%d = (", lid);
+  for (int k = 0; k < info.n_ext; k++)
+    emit(cg, "%s.type == ENLNG_VAL_INT%s", cn(info.ext_vars[k]),
+         k < info.n_ext - 1 ? " && " : "");
+  emit(cg, ");\n");
+  emit_indent(cg);
+  emit(cg, "bool _wbailed%d = false;\n", lid);
+  emit_indent(cg);
+  emit(cg, "if (_wfast%d) {\n", lid);
+  cg->indent_level++;
+  UnboxScope emit_sc;
+  emit_sc.count = 0;
+  for (int k = 0; k < info.n_ext; k++) {
+    unbox_scope_add(&emit_sc, info.ext_vars[k]);
+    emit_indent(cg);
+    emit(cg, "int64_t _u_%s = %s.as.i;\n", info.ext_vars[k], cn(info.ext_vars[k]));
+    if (info.can_bail && info.ext_written[k]) {
+      emit_indent(cg);
+      emit(cg, "int64_t _snap_%s_%d = _u_%s;\n", info.ext_vars[k], lid, info.ext_vars[k]);
+    }
+  }
+  emit_indent(cg);
+  emit(cg, "while (");
+  emit_unboxed_bool(cg, n->as.repeat_loop.condition, g_unbox_tbl, bail_stmt);
+  emit(cg, ") {\n");
+  cg->indent_level++;
+  if (info.can_bail) {
+    for (int k = 0; k < info.n_ext; k++) {
+      if (info.ext_written[k]) {
+        emit_indent(cg);
+        emit(cg, "_snap_%s_%d = _u_%s;\n", info.ext_vars[k], lid, info.ext_vars[k]);
+      }
+    }
+  }
+  emit_unboxed_block(cg, n->as.repeat_loop.body, n->as.repeat_loop.body_count,
+                     &emit_sc, g_unbox_tbl, bail_stmt, lid, false);
+  if (info.has_skip) {
+    emit_indent(cg);
+    emit(cg, "_fast_cont%d: ;\n", lid);
+  }
+  emit_indent(cg);
+  emit(cg, "enlng_gc_safepoint();\n");
+  cg->indent_level--;
+  emit_indent(cg);
+  emit(cg, "}\n");
+  if (info.can_bail) {
+    emit_indent(cg);
+    emit(cg, "goto _wdone%d;\n", lid);
+    emit_indent(cg);
+    emit(cg, "_wbail%d:\n", lid);
+    for (int k = 0; k < info.n_ext; k++)
+      if (info.ext_written[k]) {
+        emit_indent(cg);
+        emit(cg, "_u_%s = _snap_%s_%d;\n", info.ext_vars[k], info.ext_vars[k], lid);
+      }
+    emit_indent(cg);
+    emit(cg, "_wbailed%d = true;\n", lid);
+    emit_indent(cg);
+    emit(cg, "_wdone%d: ;\n", lid);
+  }
+  for (int k = 0; k < info.n_ext; k++) {
+    if (info.ext_written[k]) {
+      emit_indent(cg);
+      emit(cg, "%s = enlng_make_int(_u_%s);\n", cn(info.ext_vars[k]), info.ext_vars[k]);
+    }
+  }
+  cg->indent_level--;
+  emit_indent(cg);
+  emit(cg, "}\n");
+  emit_indent(cg);
+  emit(cg, "if (!_wfast%d || _wbailed%d) {\n", lid, lid);
+  cg->indent_level++;
+  emit_indent(cg);
+  emit(cg, "while (enlng_is_truthy(");
+  generate_expression(cg, n->as.repeat_loop.condition);
+  emit(cg, ")) {\n");
+  cg->indent_level++;
+  emit_indent(cg);
+  emit(cg, "int _gcs_iter%d = _gc_frame.count;\n", igc);
+  for (int i = 0; i < n->as.repeat_loop.body_count; i++)
+    generate_statement(cg, n->as.repeat_loop.body[i]);
+  emit_indent(cg);
+  emit(cg, "_gc_frame.count = _gcs_iter%d;\n", igc);
+  emit_indent(cg);
+  emit(cg, "enlng_gc_collect_native();\n");
+  emit_indent(cg);
+  emit(cg, "if (enlng_sig_pending_mask != 0) enlng_sig_dispatch_pending();\n");
+  cg->indent_level--;
+  emit_indent(cg);
+  emit(cg, "}\n");
+  cg->indent_level--;
+  emit_indent(cg);
+  emit(cg, "}\n");
   cg->indent_level--;
   emit_indent(cg);
   emit(cg, "}\n");
@@ -3396,7 +3848,23 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
        "    return true;\n"
        "}\n\n");
 
+  cg_str_lits_clear();
+  cg_collect_str_lits_node(program);
+
   g_unbox_tbl = cg_analyze_unbox(program);
+
+  for (int i = 0; i < cg_n_str_lits; i++) {
+    uint8_t fl = (uint8_t)(2 | 4 | (cg_str_lits[i].ascii ? 1 : 0));
+    emit(cg, "static struct { EnlngStrHdr hdr; char buf[%lu]; } _enlng_lit_%d = "
+             "{{{NULL, ENLNG_GC_MAGIC, ENLNG_OBJ_STRING, 0}, %luu, %luu, 0x%xu, 1, %u}, ",
+         (unsigned long)(cg_str_lits[i].len + 1), i,
+         (unsigned long)cg_str_lits[i].len, (unsigned long)cg_str_lits[i].len,
+         cg_str_lits[i].hash, (unsigned)fl);
+    emit_escaped_string(cg, cg_str_lits[i].text);
+    emit(cg, "};\n");
+  }
+  if (cg_n_str_lits > 0)
+    emit(cg, "\n");
 
   /* Forward declare all user functions */
   for (int i = 0; i < program->as.program.count; i++) {
@@ -3600,23 +4068,68 @@ char *codegen_generate(CodeGen *cg, ASTNode *program) {
     int pc = stmt->as.func_def.param_count;
     int hc = stmt->as.func_def.hidden_count;
     int own = pc - hc;
-    int lo = stmt->as.func_def.has_defaults ? stmt->as.func_def.min_count : own;
+    int va = (stmt->as.func_def.vararg_idx >= 0 && stmt->as.func_def.vararg_idx < own)
+                 ? stmt->as.func_def.vararg_idx
+                 : -1;
+    int kwa = (stmt->as.func_def.kwarg_idx >= 0 && stmt->as.func_def.kwarg_idx < own)
+                  ? stmt->as.func_def.kwarg_idx
+                  : -1;
+    int fixed = (va >= 0 && va < own) ? va : ((kwa >= 0 && kwa < own) ? kwa : own);
+    int lo = stmt->as.func_def.has_defaults ? stmt->as.func_def.min_count : fixed;
+    if (lo > fixed) lo = fixed;
     const char *shown = stmt->as.func_def.shown ? stmt->as.func_def.shown
                                                 : stmt->as.func_def.name;
     emit(cg, "    if (strcmp(f.as.fn->name, \"%s\") == 0) {\n", stmt->as.func_def.name);
-    emit(cg, "        if (argc < %d || argc > %d) enlng_wrong_arity_range(\"%s\", %d, %d, argc);\n",
-         lo, own, shown, lo, own);
-    emit(cg, "        return enlng_user_%s(", stmt->as.func_def.name);
-    for (int p = 0; p < pc; p++) {
-      if (p < lo)
-        emit(cg, "a[%d]", p);
-      else if (p < own)
-        emit(cg, "(argc > %d ? a[%d] : enlng_make_null())", p, p);
-      else
-        emit(cg, "f.as.fn->caps[%d]", p - own);
-      emit(cg, "%s", p < pc - 1 ? ", " : "");
+    if (va >= 0 || kwa >= 0) {
+      if (va >= 0) {
+        emit(cg, "        if (argc < %d) enlng_wrong_arity_range(\"%s\", %d, %d, argc);\n",
+             lo, shown, lo, 999);
+      } else {
+        emit(cg, "        if (argc < %d || argc > %d) enlng_wrong_arity_range(\"%s\", %d, %d, argc);\n",
+             lo, fixed, shown, lo, fixed);
+      }
+      emit(cg, "        EnlngVal _va_v = enlng_make_null(), _ka_v = enlng_make_null();\n");
+      emit(cg, "        EnlngVal *_vslots[2] = { &_va_v, &_ka_v };\n");
+      emit(cg, "        EnlngRootFrame _vrf = { enlng_native_roots, _vslots, 2 };\n");
+      emit(cg, "        enlng_native_roots = &_vrf;\n");
+      if (va >= 0) {
+        emit(cg, "        EnlngList *_vl = enlng_list_create();\n");
+        emit(cg, "        _va_v = enlng_make_list(_vl);\n");
+        emit(cg, "        for (int _vi = %d; _vi < argc; _vi++) enlng_list_push(_vl, a[_vi]);\n", va);
+      }
+      if (kwa >= 0) {
+        emit(cg, "        _ka_v = enlng_make_map(enlng_map_create());\n");
+      }
+      emit(cg, "        EnlngVal _vres = enlng_user_%s(", stmt->as.func_def.name);
+      for (int p = 0; p < pc; p++) {
+        if (p == va)
+          emit(cg, "_va_v");
+        else if (p == kwa)
+          emit(cg, "_ka_v");
+        else if (p < lo)
+          emit(cg, "a[%d]", p);
+        else if (p < own)
+          emit(cg, "(argc > %d ? a[%d] : enlng_make_null())", p, p);
+        else
+          emit(cg, "f.as.fn->caps[%d]", p - own);
+        emit(cg, "%s", p < pc - 1 ? ", " : "");
+      }
+      emit(cg, ");\n        enlng_native_roots = _vrf.prev;\n        return _vres;\n    }\n");
+    } else {
+      emit(cg, "        if (argc < %d || argc > %d) enlng_wrong_arity_range(\"%s\", %d, %d, argc);\n",
+           lo, own, shown, lo, own);
+      emit(cg, "        return enlng_user_%s(", stmt->as.func_def.name);
+      for (int p = 0; p < pc; p++) {
+        if (p < lo)
+          emit(cg, "a[%d]", p);
+        else if (p < own)
+          emit(cg, "(argc > %d ? a[%d] : enlng_make_null())", p, p);
+        else
+          emit(cg, "f.as.fn->caps[%d]", p - own);
+        emit(cg, "%s", p < pc - 1 ? ", " : "");
+      }
+      emit(cg, ");\n    }\n");
     }
-    emit(cg, ");\n    }\n");
   }
   emit(cg, "    (void)a;\n");
   emit(cg, "    return enlng_make_null();\n");

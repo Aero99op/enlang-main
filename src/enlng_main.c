@@ -1116,6 +1116,46 @@ int main(int argc, char* argv[]) {
 
     if (strcmp(argv[1], "lsp") == 0) return enlng_lsp();
     if (strcmp(argv[1], "fmt") == 0) return enlng_fmt_cmd(argc, argv);
+    if (strcmp(argv[1], "check") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "[ENLANG ERROR] Missing file for 'check'. Usage: enlng check <file>\n");
+            return 1;
+        }
+        const char* cfile = argv[2];
+        char* csrc = read_file_string(cfile);
+        if (!csrc) {
+            fprintf(stderr, "[ENLANG ERROR] Could not open file: %s\n", cfile);
+            return 1;
+        }
+        Lexer clx;
+        lexer_init(&clx, csrc);
+        lexer_tokenize(&clx);
+        Parser cps;
+        parser_init(&cps, clx.tokens, clx.token_count);
+        parser_set_source_file(cfile);
+        ASTNode* cprog = parser_parse_program(&cps);
+        if (cps.has_error || !cprog) {
+            print_human_error_c(cfile, csrc, cps.error_line, cps.error_msg);
+            lexer_free(&clx);
+            free(csrc);
+            return 1;
+        }
+        EnlngCheckDiag* diags = NULL;
+        int ndiags = 0;
+        enlng_check_program(cprog, &diags, &ndiags);
+        for (int i = 0; i < ndiags; i++) {
+            fprintf(stderr, "%s:%d:%d: [%s] %s\n", cfile, diags[i].line,
+                    diags[i].col, diags[i].code, diags[i].message);
+        }
+        free(diags);
+        ast_free(cprog);
+        lexer_free(&clx);
+        free(csrc);
+        if (ndiags > 0)
+            return 1;
+        printf("OK: %s (0 issues)\n", cfile);
+        return 0;
+    }
 
     if (strcmp(argv[1], "add") == 0) {
         if (argc < 3) { fprintf(stderr, "[ENLANG ERROR] Say what to add: enlng add <folder, file or git address> [name]\n"); return 1; }

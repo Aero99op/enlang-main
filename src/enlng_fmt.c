@@ -114,7 +114,8 @@ static bool fmt_unary_minus_ctx(const FmtBuf *out) {
         "is",     "than",   "plus",  "minus",   "times","mod",     "modulo",
         "show",   "display","print", "check",   "fail", "at",      "in",
         "with",   "while",  "until", "repeat",  "for",  "divided", "multiplied",
-        "await",  "wait"};
+        "await",  "wait",   "yield", "produce", "where","gives",   "giving",
+        "follows","implements"};
     for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++) {
       if (fmt_last_word_is(out->s, n, kw[i]))
         return true;
@@ -147,6 +148,123 @@ static void fmt_trim_right_spaces(FmtBuf *out) {
 static void fmt_ensure_space(FmtBuf *out) {
   if (out->len > 0 && out->s[out->len - 1] != ' ')
     fmt_putc(out, ' ');
+}
+
+static bool fmt_starts_with_decl(const char *s, size_t len) {
+  static const char *const decls[] = {
+      "class", "blueprint", "contract", "interface", "action",
+      "function", "define", "method", "async"};
+  size_t k = 0;
+  while (k < len && (s[k] == ' ' || s[k] == '\t')) k++;
+  for (size_t d = 0; d < sizeof(decls) / sizeof(decls[0]); d++) {
+    size_t dl = strlen(decls[d]);
+    if (k + dl < len && strncmp(s + k, decls[d], dl) == 0 &&
+        (s[k + dl] == ' ' || s[k + dl] == '\t')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool fmt_has_generic_prefix(const FmtBuf *out) {
+  size_t n = out->len;
+  while (n > 0 && fmt_is_ident_char(out->s[n - 1])) n--;
+  while (n > 0 && out->s[n - 1] == ' ') n--;
+  if (n == 0) return false;
+  char last = out->s[n - 1];
+  if (last == ':' || last == '[' || last == '<' || last == ',') return true;
+  if (n >= 2 && out->s[n - 2] == '-' && last == '>') return true;
+  if (fmt_is_ident_char(last)) {
+    static const char *const type_kw[] = {
+        "gives", "giving", "follows", "implements", "a", "an"};
+    for (size_t i = 0; i < sizeof(type_kw) / sizeof(type_kw[0]); i++) {
+      if (fmt_last_word_is(out->s, n, type_kw[i])) return true;
+    }
+  }
+  return false;
+}
+
+static bool fmt_match_generic_close(const char *line_s, size_t len, size_t i,
+                                    const FmtBuf *out, size_t *out_gt) {
+  if (!out->len || !fmt_is_ident_char(out->s[out->len - 1])) return false;
+  int depth = 1;
+  size_t j = i + 1;
+  while (j < len && depth > 0) {
+    char ch = line_s[j];
+    if (ch == '<') depth++;
+    else if (ch == '>') {
+      depth--;
+      if (depth == 0) break;
+    } else if (!fmt_is_ident_char(ch) && ch != ',' && ch != ' ' && ch != '\t') {
+      return false;
+    }
+    j++;
+  }
+  if (depth != 0 || j >= len || j == i + 1) return false;
+  /* Reject boolean keywords inside <...> to avoid matching binary comparisons */
+  size_t k = i + 1;
+  while (k < j) {
+    if (fmt_is_ident_char(line_s[k])) {
+      size_t ws = k;
+      while (k < j && fmt_is_ident_char(line_s[k])) k++;
+      size_t wl = k - ws;
+      if ((wl == 3 && strncmp(line_s + ws, "and", 3) == 0) ||
+          (wl == 2 && strncmp(line_s + ws, "or", 2) == 0) ||
+          (wl == 3 && strncmp(line_s + ws, "not", 3) == 0)) {
+        return false;
+      }
+    } else {
+      k++;
+    }
+  }
+  bool next_paren = (j + 1 < len && line_s[j + 1] == '(');
+  if (next_paren || fmt_starts_with_decl(line_s, len) || fmt_has_generic_prefix(out)) {
+    *out_gt = j;
+    return true;
+  }
+  return false;
+}
+
+static void fmt_emit_generic_span(FmtBuf *out, const char *s, size_t start_lt,
+                                  size_t end_gt) {
+  fmt_putc(out, '<');
+  size_t k = start_lt + 1;
+  while (k < end_gt) {
+    char ch = s[k];
+    if (ch == ' ' || ch == '\t') {
+      while (k < end_gt && (s[k] == ' ' || s[k] == '\t')) k++;
+      if (out->len > 0 && k < end_gt && s[k] != ',' && s[k] != '<' && s[k] != '>') {
+        char prev = out->s[out->len - 1];
+        if (fmt_is_ident_char(prev) || prev == '>') fmt_ensure_space(out);
+      }
+      continue;
+    }
+    if (ch == ',') {
+      fmt_trim_right_spaces(out);
+      fmt_putc(out, ',');
+      k++;
+      while (k < end_gt && (s[k] == ' ' || s[k] == '\t')) k++;
+      if (k < end_gt && s[k] != '>') fmt_putc(out, ' ');
+      continue;
+    }
+    if (ch == '<') {
+      fmt_trim_right_spaces(out);
+      fmt_putc(out, '<');
+      k++;
+      while (k < end_gt && (s[k] == ' ' || s[k] == '\t')) k++;
+      continue;
+    }
+    if (ch == '>') {
+      fmt_trim_right_spaces(out);
+      fmt_putc(out, '>');
+      k++;
+      continue;
+    }
+    fmt_putc(out, ch);
+    k++;
+  }
+  fmt_trim_right_spaces(out);
+  fmt_putc(out, '>');
 }
 
 /* Format code portion of a single line (outside triple-quoted body), updating
@@ -317,11 +435,48 @@ static void fmt_format_line_body(const char *s, size_t len, char *triple_quote,
       continue;
     }
 
-    /* Two-character operators */
+    /* Variadic / rest ellipsis (...) */
+    if (c == '.' && i + 2 < len && s[i + 1] == '.' && s[i + 2] == '.') {
+      fmt_putn(out, "...", 3);
+      i += 3;
+      continue;
+    }
+
+    /* Generic parameter / type argument list (<T>, <K, V>) */
+    if (c == '<') {
+      size_t gt_pos = 0;
+      if (fmt_match_generic_close(s, len, i, out, &gt_pos)) {
+        fmt_emit_generic_span(out, s, i, gt_pos);
+        i = gt_pos + 1;
+        continue;
+      }
+    }
+
+    /* Two-character operators (and ** kwarg splat vs binary **) */
+    if (c == '*' && i + 1 < len && s[i + 1] == '*') {
+      if (fmt_unary_minus_ctx(out)) {
+        fmt_putn(out, "**", 2);
+        i += 2;
+        while (i < len && (s[i] == ' ' || s[i] == '\t'))
+          i++;
+      } else {
+        if (out->len > 0)
+          fmt_ensure_space(out);
+        fmt_putn(out, "**", 2);
+        i += 2;
+        while (i < len && (s[i] == ' ' || s[i] == '\t'))
+          i++;
+        if (i < len)
+          fmt_putc(out, ' ');
+      }
+      continue;
+    }
+
     if (i + 1 < len &&
         ((c == '=' && s[i + 1] == '=') || (c == '!' && s[i + 1] == '=') ||
          (c == '<' && s[i + 1] == '=') || (c == '>' && s[i + 1] == '=') ||
          (c == '+' && s[i + 1] == '=') || (c == '-' && s[i + 1] == '=') ||
+         (c == '-' && s[i + 1] == '>') ||
          (c == '&' && s[i + 1] == '&') || (c == '|' && s[i + 1] == '|'))) {
       if (out->len > 0)
         fmt_ensure_space(out);
@@ -342,8 +497,8 @@ static void fmt_format_line_body(const char *s, size_t len, char *triple_quote,
         i++;
         continue;
       }
-      if (c == '-' && fmt_unary_minus_ctx(out)) {
-        fmt_putc(out, '-');
+      if ((c == '-' || c == '*') && fmt_unary_minus_ctx(out)) {
+        fmt_putc(out, c);
         i++;
         while (i < len && (s[i] == ' ' || s[i] == '\t'))
           i++;

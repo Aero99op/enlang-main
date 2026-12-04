@@ -13,6 +13,7 @@
 #include "src/enlng_prelude.h"
 #include "src/enlng_lexer.c"
 #include "src/enlng_parser.c"
+#include "src/enlng_check.c"
 #include "src/enlng_codegen.c"
 #include "src/enlng_vm.c"
 #include "src/enlng_interp.c"
