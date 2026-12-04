@@ -2675,10 +2675,17 @@ static ASTNode *parse_primary_internal(Parser *p, bool allow_with) {
   int chain_added = 0;
   /* Universal Postfix Chaining: node[index], node.field, node at index, node at_first/at_last, node(args) */
   while (!p->has_error) {
-    bool is_postfix_call =
-        check(p, ENLNG_TOKEN_LPAREN) &&
+    bool is_postfix_call = false;
+    if (check(p, ENLNG_TOKEN_LPAREN) &&
         (node->type == AST_EXPR_INDEX || node->type == AST_EXPR_FIELD ||
-         node->type == AST_EXPR_CALL || node->type == AST_EXPR_LAMBDA);
+         node->type == AST_EXPR_CALL || node->type == AST_EXPR_LAMBDA) &&
+        p->cursor > 0) {
+      Token *prev_tok = &p->tokens[p->cursor - 1];
+      Token *lp_tok = peek(p, 0);
+      int prev_len = prev_tok->text ? (int)strlen(prev_tok->text) : 1;
+      if (lp_tok->line == prev_tok->line && lp_tok->col == prev_tok->col + prev_len)
+        is_postfix_call = true;
+    }
     if (check(p, ENLNG_TOKEN_LBRACKET) || check(p, ENLNG_TOKEN_DOT) ||
         check(p, ENLNG_TOKEN_AT) || is_postfix_call ||
         (check(p, ENLNG_TOKEN_IDENTIFIER) &&

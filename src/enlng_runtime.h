@@ -2533,10 +2533,10 @@ static inline EnlngVal enlng_val_add_self(EnlngVal a, EnlngVal b) {
       b.type != ENLNG_VAL_LIST && b.type != ENLNG_VAL_MAP) {
     char buf_b[128];
     const char *sb;
-    size_t la = enlng_str_len(a.as.s), lb;
+    size_t la = enlng_str_val_len(a), lb;
     if (b.type == ENLNG_VAL_STRING && b.as.s) {
       sb = b.as.s;
-      lb = enlng_str_len(sb);
+      lb = enlng_str_val_len(b);
     } else if (b.type == ENLNG_VAL_INT) {
       sb = enlng_i64_to_str(b.as.i, buf_b, &lb);
     } else {
@@ -3901,7 +3901,7 @@ static inline EnlngVal enlng_builtin_remove_key(EnlngVal map, EnlngVal key) {
   const char *k = enlng_need_text("remove_key", key);
   ENLNG_NOT_FROZEN(map);
   EnlngMap *m = map.as.m;
-  size_t klen = enlng_str_len(k);
+  size_t klen = enlng_str_val_len(key);
   uint32_t h = enlng_hash_str_len(k, klen);
   uint32_t mask = (uint32_t)(m->capacity - 1);
   uint32_t idx = h & mask;
@@ -5345,7 +5345,7 @@ static inline EnlngVal enlng_builtin_exec_process(EnlngVal argv_val,
     EnlngVal item = argv_list->items[i];
     if (item.type != ENLNG_VAL_STRING || !item.as.s)
       enlng_throw("exec_process: every argv element must be text.");
-    if (enlng_str_len(item.as.s) != strlen(item.as.s))
+    if (enlng_str_val_len(item) != strlen(item.as.s))
       enlng_throw("exec_process: argv element cannot contain NUL bytes.");
     if (i == 0 && item.as.s[0] == '\0')
       enlng_throw("exec_process: program name cannot be empty.");
@@ -5358,7 +5358,7 @@ static inline EnlngVal enlng_builtin_exec_process(EnlngVal argv_val,
     stdin_len = 0;
   } else if (stdin_val.type == ENLNG_VAL_STRING && stdin_val.as.s) {
     stdin_ptr = (const uint8_t *)stdin_val.as.s;
-    stdin_len = enlng_str_len(stdin_val.as.s);
+    stdin_len = enlng_str_val_len(stdin_val);
   } else if (stdin_val.type == ENLNG_VAL_BYTES && stdin_val.as.bytes) {
     stdin_ptr = stdin_val.as.bytes->data;
     stdin_len = stdin_val.as.bytes->len;
@@ -6250,7 +6250,7 @@ static inline void enlng_as_byte_slice(const char *fn, EnlngVal v,
                                        const uint8_t **ptr, size_t *len) {
   if (v.type == ENLNG_VAL_STRING && v.as.s) {
     *ptr = (const uint8_t *)v.as.s;
-    *len = enlng_str_len(v.as.s);
+    *len = enlng_str_val_len(v);
     return;
   }
   if (v.type == ENLNG_VAL_BYTES && v.as.bytes) {
@@ -9613,7 +9613,7 @@ static inline EnlngVal enlng_builtin_zip_list(EnlngVal path_val) {
 static inline EnlngVal enlng_builtin_zip_read(EnlngVal path_val, EnlngVal name_val) {
   const char *path = enlng_need_text("zip_read", path_val);
   const char *req_name = enlng_need_text("zip_read", name_val);
-  size_t req_len = enlng_str_len(req_name);
+  size_t req_len = enlng_str_val_len(name_val);
   if (!w1_zip_valid_name(req_name, req_len)) {
     char msg[320];
     snprintf(msg, sizeof(msg), "zip_read: unsafe or invalid archive entry name '%s'.", req_name);
@@ -9780,7 +9780,7 @@ static inline EnlngVal enlng_builtin_zip_read(EnlngVal path_val, EnlngVal name_v
 
 static inline EnlngVal enlng_builtin_parse_csv(EnlngVal text) {
   const char *s = enlng_need_text("parse_csv", text);
-  size_t slen = enlng_str_len(s);
+  size_t slen = enlng_str_val_len(text);
   EnlngList *rows = enlng_list_create();
   EnlngList *row = enlng_list_create();
   W1Buf cell = {NULL, 0, 0};
@@ -10539,7 +10539,7 @@ static inline EnlngVal w1_toml_parse_value(W1Toml *t, int depth) {
 
 static inline EnlngVal enlng_builtin_parse_toml(EnlngVal text_val) {
   const char *s = enlng_need_text("parse_toml", text_val);
-  size_t len = enlng_str_len(s);
+  size_t len = enlng_str_val_len(text_val);
   W1Toml ctx;
   memset(&ctx, 0, sizeof(ctx));
   ctx.s = s;
@@ -10784,7 +10784,7 @@ static inline bool w1_toml_emit_inline(W1Buf *out, EnlngVal v, int depth, char *
     return w1_buf_puts(out, v.as.b ? "true" : "false", (size_t)ENLNG_BYTES_MAX_CAP);
   case ENLNG_VAL_STRING: {
     const char *s = v.as.s ? v.as.s : "";
-    return w1_toml_emit_str(out, s, enlng_str_len(s));
+    return w1_toml_emit_str(out, s, enlng_str_val_len(v));
   }
   case ENLNG_VAL_LIST: {
     if (!w1_buf_push(out, '[', (size_t)ENLNG_BYTES_MAX_CAP)) return false;
@@ -11799,7 +11799,7 @@ static inline EnlngVal w1_yaml_parse_node(W1Yaml *y, int depth) {
 
 static inline EnlngVal enlng_builtin_parse_yaml(EnlngVal text_val) {
   const char *s = enlng_need_text("parse_yaml", text_val);
-  size_t len = enlng_str_len(s);
+  size_t len = enlng_str_val_len(text_val);
   W1Yaml y;
   memset(&y, 0, sizeof(y));
   y.s = s;
@@ -15705,7 +15705,7 @@ static inline EnlngVal enlng_builtin_bytes_new(EnlngVal n_val) {
 
 static inline EnlngVal enlng_builtin_bytes_from_text(EnlngVal text) {
   const char *s = enlng_need_text("bytes_from_text", text);
-  size_t len = enlng_str_len(s);
+  size_t len = enlng_str_val_len(text);
   if (len > ENLNG_BYTES_MAX_CAP)
     enlng_throw("bytes_from_text: text exceeds the 256 MB size limit.");
   EnlngBytes *b = enlng_bytes_create(len);
@@ -15899,7 +15899,7 @@ static inline int enlng_hex_nibble(unsigned char c) {
 
 static inline EnlngVal enlng_builtin_bytes_from_hex(EnlngVal text) {
   const char *s = enlng_need_text("bytes_from_hex", text);
-  size_t slen = enlng_str_len(s);
+  size_t slen = enlng_str_val_len(text);
   if (slen == 0)
     return enlng_make_bytes(enlng_bytes_create(0));
   if (strlen(s) != slen || (slen & 1u) != 0)
@@ -15952,7 +15952,7 @@ static inline int enlng_b64_val(unsigned char c) {
 
 static inline EnlngVal enlng_builtin_bytes_from_base64(EnlngVal text) {
   const char *s = enlng_need_text("bytes_from_base64", text);
-  size_t n = enlng_str_len(s);
+  size_t n = enlng_str_val_len(text);
   if (n == 0)
     return enlng_make_bytes(enlng_bytes_create(0));
   if (strlen(s) != n || (n % 4u) != 0)
@@ -17152,7 +17152,7 @@ static inline EnlngVal enlng_builtin_http_request(EnlngVal method_val,
                                                   EnlngVal body_val,
                                                   EnlngVal timeout_val) {
   const char *method = enlng_need_text("http_request", method_val);
-  size_t mlen = enlng_str_len(method);
+  size_t mlen = enlng_str_val_len(method_val);
   if (mlen == 0 || strlen(method) != mlen)
     enlng_throw("http_request: method must be a non-empty token.");
   for (size_t i = 0; i < mlen; i++) {
@@ -17162,7 +17162,7 @@ static inline EnlngVal enlng_builtin_http_request(EnlngVal method_val,
   }
 
   const char *url = enlng_need_text("http_request", url_val);
-  size_t ulen = enlng_str_len(url);
+  size_t ulen = enlng_str_val_len(url_val);
   if (strlen(url) != ulen)
     enlng_throw("http_request: URL cannot contain NUL bytes.");
   for (size_t i = 0; i < ulen; i++) {
@@ -17200,14 +17200,14 @@ static inline EnlngVal enlng_builtin_http_request(EnlngVal method_val,
     body_len = 0;
   } else if (body_val.type == ENLNG_VAL_STRING && body_val.as.s) {
     body_ptr = (const uint8_t *)body_val.as.s;
-    body_len = enlng_str_len(body_val.as.s);
+    body_len = enlng_str_val_len(body_val);
   } else if (body_val.type == ENLNG_VAL_BYTES && body_val.as.bytes) {
     body_ptr = body_val.as.bytes->data;
     body_len = body_val.as.bytes->len;
   } else if (body_val.type == ENLNG_VAL_LIST || body_val.type == ENLNG_VAL_MAP) {
     json_body = enlng_builtin_to_json(body_val);
     body_ptr = (const uint8_t *)json_body.as.s;
-    body_len = json_body.as.s ? enlng_str_len(json_body.as.s) : 0;
+    body_len = json_body.as.s ? enlng_str_val_len(json_body) : 0;
     auto_json_ct = true;
   } else {
     enlng_throw("http_request: body must be text, bytes, list, map, or null.");
@@ -17646,7 +17646,7 @@ static inline EnlngVal enlng_builtin_http_request(EnlngVal method_val,
     enlng_throw(msg);
   }
   const char *raw = pout.as.s;
-  size_t raw_len = enlng_str_len(raw);
+  size_t raw_len = enlng_str_val_len(pout);
   size_t pos = 0;
   EnlngHttpRespHead hd;
   memset(&hd, 0, sizeof(hd));
@@ -21140,7 +21140,7 @@ static inline EnlngVal enlng_builtin_http_sse_format(EnlngVal event_val,
   EnlngVal dt = enlng_make_null();
   if (data_val.type == ENLNG_VAL_STRING && data_val.as.s) {
     ds = data_val.as.s;
-    dlen = enlng_str_len(ds);
+    dlen = enlng_str_val_len(data_val);
   } else if (data_val.type == ENLNG_VAL_MAP || data_val.type == ENLNG_VAL_LIST) {
     dt = enlng_builtin_to_json(data_val);
     ds = dt.as.s ? dt.as.s : "";
@@ -22233,7 +22233,7 @@ static inline int enlng_http_send_response(EnlngHttpTransport *tp, EnlngVal resp
           cl = item.as.bytes->len;
         } else if (item.type == ENLNG_VAL_STRING && item.as.s) {
           cp = (const uint8_t *)item.as.s;
-          cl = enlng_str_len(item.as.s);
+          cl = enlng_str_val_len(item);
         } else {
           tmp_t = enlng_builtin_to_text(item);
           cp = (const uint8_t *)(tmp_t.as.s ? tmp_t.as.s : "");
@@ -22265,7 +22265,7 @@ static inline int enlng_http_send_response(EnlngHttpTransport *tp, EnlngVal resp
     default_ct = "application/octet-stream";
   } else if (body_val.type == ENLNG_VAL_STRING && body_val.as.s) {
     bptr = (const uint8_t *)body_val.as.s;
-    blen = enlng_str_len(body_val.as.s);
+    blen = enlng_str_val_len(body_val);
   } else if (body_val.type == ENLNG_VAL_LIST || body_val.type == ENLNG_VAL_MAP) {
     tmp_body = enlng_builtin_to_json(body_val);
     bptr = (const uint8_t *)(tmp_body.as.s ? tmp_body.as.s : "null");
@@ -23397,7 +23397,7 @@ static inline char *enlng_ws_find_header_ci(EnlngVal hdrs_val, const char *targe
   }
   if (hdrs_val.type == ENLNG_VAL_STRING && hdrs_val.as.s) {
     const char *raw = hdrs_val.as.s;
-    size_t len = enlng_str_len(raw);
+    size_t len = enlng_str_val_len(hdrs_val);
     size_t pos = 0;
     while (pos < len) {
       size_t le = pos;
@@ -23693,7 +23693,7 @@ static inline EnlngVal enlng_builtin_ws_connect(EnlngVal url_val, EnlngVal heade
 static inline EnlngVal enlng_builtin_ws_send_text(EnlngVal ws_val, EnlngVal text_val) {
   EnlngWsConn *c = enlng_ws_get("ws_send_text", ws_val);
   const char *s = enlng_need_text("ws_send_text", text_val);
-  size_t len = enlng_str_len(s);
+  size_t len = enlng_str_val_len(text_val);
   if (enlng_ws_send_frame(c, 0x1u, (const uint8_t *)s, len) != 0)
     enlng_throw("ws_send_text: failed to send WebSocket text frame.");
   return enlng_make_bool(true);
@@ -23734,7 +23734,7 @@ static inline EnlngVal enlng_builtin_ws_close(EnlngVal ws_val, EnlngVal code_val
   size_t rlen = 0;
   if (reason_val.type != ENLNG_VAL_NULL) {
     reason = enlng_need_text("ws_close", reason_val);
-    rlen = enlng_str_len(reason);
+    rlen = enlng_str_val_len(reason_val);
   }
   if (rlen > 123u)
     rlen = 123u;
@@ -25568,7 +25568,7 @@ static inline EnlngVal enlng_builtin_tls_connect(EnlngVal host_val,
   return enlng_make_null();
 #else
   const char *host = enlng_need_text("tls_connect", host_val);
-  if (!host[0] || enlng_str_len(host_val.as.s) != strlen(host))
+  if (!host[0] || enlng_str_val_len(host_val) != strlen(host))
     enlng_throw("tls_connect: host must be a non-empty hostname or IP.");
   int port = enlng_need_port(port_val);
 
@@ -25584,7 +25584,7 @@ static inline EnlngVal enlng_builtin_tls_connect(EnlngVal host_val,
       EnlngVal sv = enlng_map_get(opts_val, "sni");
       if (sv.type != ENLNG_VAL_NULL) {
         if (sv.type != ENLNG_VAL_STRING || !sv.as.s || !sv.as.s[0] ||
-            enlng_str_len(sv.as.s) != strlen(sv.as.s)) {
+            enlng_str_val_len(sv) != strlen(sv.as.s)) {
           enlng_throw("tls_connect: options.sni must be non-empty text.");
         }
         sni = sv.as.s;
@@ -25602,7 +25602,7 @@ static inline EnlngVal enlng_builtin_tls_connect(EnlngVal host_val,
       EnlngVal cv = enlng_map_get(opts_val, "ca_file");
       if (cv.type != ENLNG_VAL_NULL) {
         if (cv.type != ENLNG_VAL_STRING || !cv.as.s || !cv.as.s[0] ||
-            enlng_str_len(cv.as.s) != strlen(cv.as.s)) {
+            enlng_str_val_len(cv) != strlen(cv.as.s)) {
           enlng_throw("tls_connect: options.ca_file must be non-empty text.");
         }
         ca_file = cv.as.s;
@@ -25805,9 +25805,9 @@ static inline EnlngVal enlng_builtin_tls_listen(EnlngVal port_val,
     enlng_throw("tls_listen: port must be a whole number from 0 to 65535.");
   const char *cert_pem = enlng_need_text("tls_listen", cert_val);
   const char *key_pem = enlng_need_text("tls_listen", key_val);
-  if (!cert_pem[0] || enlng_str_len(cert_val.as.s) != strlen(cert_pem))
+  if (!cert_pem[0] || enlng_str_val_len(cert_val) != strlen(cert_pem))
     enlng_throw("tls_listen: cert_pem must be non-empty text.");
-  if (!key_pem[0] || enlng_str_len(key_val.as.s) != strlen(key_pem))
+  if (!key_pem[0] || enlng_str_val_len(key_val) != strlen(key_pem))
     enlng_throw("tls_listen: key_pem must be non-empty text.");
 
   enlng_tls_init_once();
@@ -25971,7 +25971,7 @@ static inline EnlngVal enlng_builtin_tls_send(EnlngVal conn_val,
   size_t len = 0;
   if (data_val.type == ENLNG_VAL_STRING && data_val.as.s) {
     ptr = (const uint8_t *)data_val.as.s;
-    len = enlng_str_len(data_val.as.s);
+    len = enlng_str_val_len(data_val);
   } else if (data_val.type == ENLNG_VAL_BYTES && data_val.as.bytes) {
     ptr = data_val.as.bytes->data;
     len = data_val.as.bytes->len;
@@ -26185,9 +26185,9 @@ static inline EnlngVal enlng_builtin_http_server_start_tls(EnlngVal srv_val,
         "http_server_start_tls: port must be a whole number from 0 to 65535.");
   const char *cert_pem = enlng_need_text("http_server_start_tls", cert_val);
   const char *key_pem = enlng_need_text("http_server_start_tls", key_val);
-  if (!cert_pem[0] || enlng_str_len(cert_val.as.s) != strlen(cert_pem))
+  if (!cert_pem[0] || enlng_str_val_len(cert_val) != strlen(cert_pem))
     enlng_throw("http_server_start_tls: cert_pem must be non-empty text.");
-  if (!key_pem[0] || enlng_str_len(key_val.as.s) != strlen(key_pem))
+  if (!key_pem[0] || enlng_str_val_len(key_val) != strlen(key_pem))
     enlng_throw("http_server_start_tls: key_pem must be non-empty text.");
 
   enlng_tls_init_once();
