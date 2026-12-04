@@ -513,6 +513,7 @@ static const struct { const char *word; const char *doc; } LSP_DOCS[] = {
     {"tensor_min", "`tensor_min(t)`\nReturns the minimum element of tensor `t`."},
     {"tensor_max", "`tensor_max(t)`\nReturns the maximum element of tensor `t`."},
     {"tensor_relu", "`tensor_relu(t)`\nApplies elementwise ReLU (`max(0, x)`) using SIMD kernels."},
+    {"tensor_softmax", "`tensor_softmax(t)`\nApplies numerically stable softmax along the last axis (`1D` or `N-D`) for `f64`/`f32` tensors."},
     {"tensor_norm", "`tensor_norm(t)`\nComputes the Euclidean L2 norm of tensor `t`."},
     {"tensor_simd_backend", "`tensor_simd_backend()`\nReturns the compiled SIMD backend (`\"avx2\"`, `\"neon\"`, or `\"scalar\"`)."},
 };
@@ -566,7 +567,7 @@ static const char *LSP_BUILTINS[] = {
     "tensor_transpose", "tensor_get", "tensor_set", "tensor_to_list",
     "tensor_add", "tensor_sub", "tensor_mul", "tensor_div", "tensor_scale",
     "tensor_dot", "tensor_matmul", "tensor_sum", "tensor_mean", "tensor_min",
-    "tensor_max", "tensor_relu", "tensor_norm", "tensor_simd_backend"};
+    "tensor_max", "tensor_relu", "tensor_softmax", "tensor_norm", "tensor_simd_backend"};
 
 static const char *LSP_KEYWORDS[] = {
     "remember", "freeze", "show", "display", "when", "otherwise", "for each", "for", "repeat",

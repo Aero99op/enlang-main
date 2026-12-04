@@ -71,6 +71,7 @@ static void print_help(void) {
     printf("  enlng packages                      List the installed packages\n");
     printf("  enlng lsp                           Editor help over LSP: errors, hover, completion, go to definition\n");
     printf("  enlng fmt [--check] <file.enlng>    Format an Enlang source file (or check formatting)\n");
+    printf("  enlng check <file.enlng>            Static type, contract, and arity check\n");
     printf("  enlng debug <file.enlng>            Step through a program, with breakpoints and values\n");
     printf("  enlng emit-c <file.enlng>           Emit generated ANSI C99 source code to stdout\n");
     printf("  enlng <file.enlng>                  Direct run\n");

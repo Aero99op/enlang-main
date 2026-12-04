@@ -1,57 +1,58 @@
-# Benchmarks, Safety, and Honest Limits (v2026.2)
+# Benchmarks, Safety, and Honest Limits (v2026.3)
 
-This chapter reports measured `v2026.2` performance, sanitizer and fuzzing guarantees, and hard limits verified directly against the C99 source code.
+This chapter reports measured `v2026.3` performance, sanitizer and fuzzing guarantees, and hard limits verified directly against the C99 source code.
 
-## Real v2026.2 Benchmarks
+## Real v2026.3 Benchmarks
 
-All timings below were measured by running `python benchmarks/bench_enlng.py --enlng website/enlng.exe` on `enlng version 2026.2 (Native C99)`.
+All timings below were measured by running `python benchmarks/bench_enlng.py --enlng ./website/enlng.exe --runs 3 --warmups 1` on `enlng version 2026.3 (Native C99)`.
 
 - **OS & CPU**: Windows 11 (`10.0.26300-SP0`, AMD64), 12th Gen Intel Core i5-12450H (12 logical cores)
-- **Toolchain**: `website/enlng.exe` (`2026.2`, 32-bit PE built with MinGW GCC 6.3.0 `-O3`), `gcc.exe (MinGW.org GCC-6.3.0-1) 6.3.0` (`-O2` for `enlng build`), CPython `3.13.5` (64-bit)
+- **Toolchain**: `website/enlng.exe` (`2026.3`, 32-bit PE built with MinGW GCC 6.3.0 `-O3`), `gcc.exe (MinGW.org GCC-6.3.0-1) 6.3.0` (`-O2` for `enlng build`), CPython `3.13.5` (64-bit)
 - **Methodology**: 1 untimed warmup + median of 3 runs in isolated temporary directories; `enlng build` compile time reported separately; 100% identical stdout asserted across `enlng run`, `enlng build`, and CPython.
 
 | Workload | `enlng run` (VM) | `enlng build` | Compile | CPython 3.13.5 | VM vs Py |
 |---|---:|---:|---:|---:|---:|
-| Recursive Fib (`fib(30)`) | 128.1 ms | 20.0 ms | 2641.6 ms | 205.0 ms | 1.60x |
-| 8-Queens (`92 x 25`) | 47.1 ms | 34.2 ms | 2893.5 ms | 95.0 ms | 2.01x |
-| Prime Sieve (`100,000`) | 18.9 ms | 89.6 ms | 2960.1 ms | 80.5 ms | 4.26x |
-| Tight Int Loop (`2M`) | 104.4 ms | 26.0 ms | 2810.3 ms | 328.7 ms | 3.15x |
-| String + Map (`30k ops`) | 290.4 ms | 311.9 ms | 2923.7 ms | 82.0 ms | 0.28x |
+| Recursive Fib (`fib(30)`) | 221.6 ms | 22.0 ms | 13763.4 ms | 296.3 ms | 1.34x |
+| 8-Queens (`92 x 25`) | 73.0 ms | 50.2 ms | 14554.8 ms | 168.7 ms | 2.31x |
+| Prime Sieve (`100,000`) | 31.0 ms | 28.1 ms | 14528.0 ms | 132.4 ms | 4.26x |
+| Tight Int Loop (`2M`) | 186.6 ms | 42.9 ms | 13981.3 ms | 645.3 ms | 3.46x |
+| String + Map (`30k ops`) | 57.7 ms | 44.3 ms | 14081.7 ms | 148.3 ms | 2.57x |
 
-Native vs CPython speed ratios were `10.26x` (Fib), `2.78x` (8-Queens), `0.90x` (Prime Sieve), `12.66x` (Tight Int Loop), and `0.26x` (String + Map). All five workloads produced byte-for-byte identical outputs (`832040`, `solutions=92 runs=25 checksum=2300`, `count=9592 sum=454396537 last=99991`, `state=508838427 acc=933223827`, and `entries=4096 hits=25904 checksum=586547`).
+Native vs CPython speed ratios were `13.48x` (Fib), `3.36x` (8-Queens), `4.71x` (Prime Sieve), `15.04x` (Tight Int Loop), and `3.35x` (String + Map), achieving 5/5 wins on VM and 5/5 wins on Native. All five workloads produced byte-for-byte identical outputs (`832040`, `solutions=92 runs=25 checksum=2300`, `count=9592 sum=454396537 last=99991`, `state=508838427 acc=933223827`, and `entries=4096 hits=25904 checksum=586547`).
 
 ## Unboxed C99 AOT vs Register Bytecode VM
 
-Both execution backends balance unboxed scalar math and GC-managed dynamic objects differently:
+Both execution backends achieve end-to-end speedups across scalar math and GC-managed dynamic objects:
 
-- **Unboxed `int64_t` AOT C99 (`src/enlng_codegen.c`)**: Starting in `v2026.2`, pure integer functions and `for ... from ... to` loops compile into unboxed `int64_t` C locals and inline arithmetic with automatic `BigInt` overflow promotion (`enlng_u_add` / `sub` / `mul` / `div` / `mod`). As a result, `enlng build` runs `fib(30)` in `20.0 ms` (`10.26x` CPython) and `2M` tight loop iterations in `26.0 ms` (`12.66x` CPython). Non-scalar list/string/map operations still operate on tagged `EnlngVal` structs with `EnlngRootFrame` shadow-root GC tracking (`enlng_gc_collect_native`).
-- **Register Bytecode VM (`src/enlng_vm.c`)**: Compiles the AST into 8-byte instructions with static lexical register slots (`VM_INIT_STACK = 65536`), computed-goto dispatch, `OP_CALL_DIRECT`, specialized `OP_FOR_RANGE_INIT` / `OP_FOR_RANGE_STEP` loop opcodes, and inline unboxed `int64_t` arithmetic guarded by overflow checks (`__builtin_add_overflow` etc.). Zero C compiler is required, and Prime Sieve (`18.9 ms`, `4.26x` CPython) runs fastest on the VM.
-- **String + Map Churn**: CPython (`82.0 ms`) leads both modes (`290.4 ms` / `311.9 ms`) because CPython uses specialized `str` interning and refcounted `dict` slots without mark-sweep GC cycles over `EnlngStrHdr` heap allocations.
+- **Unboxed `int64_t` AOT C99 (`src/enlng_codegen.c`)**: Pure integer functions and `for ... from ... to` loops compile into unboxed `int64_t` C locals and inline arithmetic with automatic `BigInt` overflow promotion (`enlng_u_add` / `sub` / `mul` / `div` / `mod`), reaching `22.0 ms` on `fib(30)` (`13.48x` CPython) and `42.9 ms` on `2M` tight loop iterations (`15.04x` CPython). Pooled list/string/map allocation optimizations bring `enlng build` ahead of CPython on Prime Sieve (`28.1 ms`, `4.71x`) and String + Map churn (`44.3 ms`, `3.35x`) with `EnlngRootFrame` shadow-root GC tracking (`enlng_gc_collect_native`).
+- **Register Bytecode VM (`src/enlng_vm.c`)**: Compiles the AST into 8-byte instructions with static lexical register slots (`VM_INIT_STACK = 65536`), computed-goto dispatch, `OP_CALL_DIRECT`, specialized `OP_FOR_RANGE_INIT` / `OP_FOR_RANGE_STEP` loop opcodes, and inline unboxed `int64_t` arithmetic guarded by overflow checks. Zero C compiler is required, beating CPython across all 5 workloads (`1.34x`–`4.26x`).
+- **No-GIL Safepoint GC (`src/enlng_runtime.h`)**: Multi-core `spawn_task` / `run_pool` worker threads run concurrently without a global lock, coordinating brief stop-the-world GC safepoints for heap allocations.
 
 ## Sanitizers, Fuzzing, and Database Durability
 
 Every release is guarded by three automated verification layers:
 
-- **CI ASan + UBSan (`.github/workflows/ci.yml`)**: Both `enlng.c` and `enlngdb/c/*.c` are compiled and tested under `-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer` on Linux CI, alongside all 6 `v2026.2` pure-Enlng verification suites (`bytes`, `crypto`, `process`, `net_upgrade`, `ergonomics`, `unboxed_overflow`) and `enlng fmt --check`.
+- **CI ASan + UBSan (`.github/workflows/ci.yml`)**: Both `enlng.c` and `enlngdb/c/*.c` are compiled and tested under `-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer` on Linux CI alongside all 17 pure-Enlng verification suites and `enlng fmt --check`.
 - **602-Case Fuzz & Safety Suite (`tests/test_fuzz_safety.py`)**: Live-verified `602/602 fuzz cases passed, 0 failed` against `website/enlng.exe` and `website/enlngdb.exe`. Covers empty files, 70 KB lines, 9 KB identifiers, 2,000-deep parentheses/brackets, 500-deep blocks, infinite recursion, embedded NULs, malformed UTF-8, `INT64_MIN / -1`, malformed FFI signatures, 220 mutated `.enlng` payloads, 220 mutated `.enlngdb` payloads, and hostile LSP JSON-RPC streams with zero crashes or hangs.
 - **42-Case `enlngdb` Fault-Tolerance Suite (`tests/test_enlngdb_fault_tolerance.py`)**: Live-verified `42 passed, 0 failed` against `website/enlngdb.exe`. Covers 13 mid-write hard `proc.kill()` timings (zero crashes, zero partial rows), V5 header/payload/index/WAL SHA-256 and CRC tamper detection, 0-byte/truncated/random `.edb` rejection, and 2,000-deep parser recursion guards.
 
-## Verified v2026.2 Capabilities & Runtime Architecture
+## Verified v2026.3 Capabilities & Runtime Architecture
 
-Every major systems capability is verified active in the `v2026.2` C99 codebase:
+Every major systems capability is verified active in the `v2026.3` C99 codebase:
 
-| Subsystem | Verified `v2026.2` Implementation |
+| Subsystem | Verified `v2026.3` Implementation |
 |---|---|
-| Unboxed Native AOT | `int64_t` fast paths in `src/enlng_codegen.c` with `BigInt` overflow fallback |
-| Binary & Pure-C99 Crypto | Compact GC `bytes` buffer (`14` helpers) + `random_bytes`, HMAC/PBKDF2-SHA256, `secure_equal`, `crc32` |
-| Process & Net Upgrade | Shell-free `exec_process`, IPv6 TCP, UDP, `net_poll`, timeouts, TLS/chunked `http_request` |
-| Ergonomics & Tooling | `defer`/`always do:`, `error_trace()`, `use ... as alias`, `enlng fmt [--check]`, LSP v2 |
-| C FFI (`from "lib"`) | Implemented across AST, VM, and C99 (`LoadLibraryA`/`dlopen`, max 6 args) |
-| Threads (`run together:`) | OS threads (`CreateThread`/`pthread_create`) with cooperative GIL |
-| Package installs | `enlng add <git-url>` clones repositories into `enlng_packages/` |
-| Native C99 GC | `enlng_gc_collect_native()` runs automatically in loops and functions |
+| Unboxed Native AOT | `int64_t` fast paths & pooled containers in `src/enlng_codegen.c` with `BigInt` overflow fallback |
+| Binary, Crypto v2 & Formats | `bytes`, SHA-512, BLAKE2b, AES-256-GCM, ChaCha20-Poly1305, X25519, Ed25519, Argon2id, Deflate/Gzip/ZIP, CSV/TOML/YAML |
+| No-GIL Concurrency & Async | Multi-core `spawn_task`/`run_pool`, atomics/mutexes/channels, `async`/`await`, `epoll`/`kqueue`/WSAPoll reactor |
+| HTTP/1.1, WebSockets & TLS | Multi-threaded router, static/multipart/SSE, RFC 6455 `ws_*`, optional OpenSSL/Schannel TLS 1.3 (`tls_*`) |
+| Language v3 & Static Check | `match`/`case`, `yield` generators, `*args`/`...rest`, dunders, typed errors, `contract`, `T?`, `<T>`, `enlng check` |
+| SIMD Tensors | 32B-aligned `tensor_*` (`f64`/`f32`) ops including `tensor_matmul` and `tensor_softmax` |
+| Process, Signals & Packages | Shell-free `exec_process`, `on_signal`/TTY raw mode, `enlng.lock` SHA-256 verification (`--verify`) |
+| C FFI v2 (`from "lib"`) | Cross-engine VM & C99 up to 12 args (`small float`, `u64`, `bool`, `bytes`, `struct_pack`, `ffi_callback`) |
+| Legacy Threads (`run together:`) | Structured parallel blocks routed safely over the no-GIL thread & safepoint GC runtime |
 
-## Hard Limits Verified in v2026.2 C Source
+## Hard Limits Verified in v2026.3 C Source
 
 These limits come directly from `#define` constants and guards in `src/`:
 
@@ -69,7 +70,7 @@ These limits come directly from `#define` constants and guards in `src/`:
 | VM / Interp | `INTERP_MAX_DEPTH` | `20,000` native (`800` WASM) |
 | Runtime | `ENLNG_MAX_TRY` | `256` nested `try` blocks |
 | Runtime | `ENLNG_BIG_MAX_DIGITS` | `1,000,000` digits max |
-| Runtime FFI | Args / Libs / Syms | Max `6` args, `64` libs, `256` syms |
+| Runtime FFI | Args / Libs / Syms | Max `12` args, `64` libs, `256` syms |
 | Runtime Threads | `ENLNG_THREAD_STACK` | `512 MB` reserve; `256` GC roots |
 | `freeze` | Container depth | Shallow (inner lists stay mutable) |
 | `enlngm build` | `--target apk` | Prints `"APK packaging not yet implemented."` |

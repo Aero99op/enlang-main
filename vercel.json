@@ -9,7 +9,7 @@
   "redirects": [
     {
       "source": "/enlangg-install.sh",
-      "destination": "https://github.com/Aero99op/enlang-main/releases/download/toolchain-v2026.2/enlangg-install.sh",
+      "destination": "https://github.com/Aero99op/enlang-main/releases/download/toolchain-v2026.3/enlangg-install.sh",
       "permanent": false
     },
     {

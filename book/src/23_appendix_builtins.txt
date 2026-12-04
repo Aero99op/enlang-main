@@ -1,6 +1,6 @@
 # Appendix B: Built-in Function Reference
 
-This appendix lists every built-in function available in `v2026.2` without a `use` import: all **173 C built-ins** defined in `src/enlng_runtime.h` (`ENLNG_BUILTINS`), plus the **23 public prelude functions** compiled implicitly from `src/prelude.enlng`.
+This appendix lists every built-in function available in `v2026.3` without a `use` import: **328 C built-ins** (318 public functions + 10 internal compiler helpers) defined in `src/enlng_runtime.h` (`ENLNG_BUILTINS`), plus the **23 public prelude functions** compiled implicitly from `src/prelude.enlng`.
 
 In Enlangg's type names (`type_of`), whole numbers and big integers report `"number"`, IEEE 64-bit floats report `"decimal"`, compact byte buffers report `"bytes"`, strings report `"text"`, booleans report `"true/false"`, and `null` reports `"null"`.
 
@@ -187,6 +187,13 @@ In Enlangg's type names (`type_of`), whole numbers and big integers report `"num
 | `write_data` | `(data, path)` | `null` | Writes byte list (`0..255`) or text to file |
 | `write_file` | `(path, content)` | `true/false` | Creates/overwrites file with text |
 
+## Wave 1–3 C Built-ins (`2026.3`)
+
+- **FFI v2 & Raw Memory**: `bytes_ptr(b)`, `mem_alloc(n)`, `mem_free(p)`, `mem_read_bytes(p, n)`, `mem_write_bytes(p, b)`, `ptr_read_i8`/`u8`/`i16`/`i32`/`i64`/`f32`/`f64`/`ptr(p, off)`, `ptr_write_i8`/`u8`/`i16`/`i32`/`i64`/`f32`/`f64`/`ptr(p, off, val)`, `struct_pack(fmt, vals)`, `struct_unpack(fmt, b)`, `ffi_callback(fn, sig)`, `ffi_callback_free(cb)`.
+- **Crypto v2, Compression, Formats, Signals & TTY**: `sha1(v)`, `sha512(v)`, `blake2b(v, k, n)`, `aes256_gcm_encrypt`/`decrypt(k, iv, aad, data)`, `chacha20_poly1305_encrypt`/`decrypt(k, nonce, aad, data)`, `x25519_keypair()`, `x25519_shared(sk, pk)`, `ed25519_keypair()`, `ed25519_sign(sk, msg)`, `ed25519_verify(pk, msg, sig)`, `argon2id(pw, salt, t, m, p, len)`, `deflate_compress`/`decompress(b)`, `gzip_compress`/`decompress(b)`, `zip_create(entries, opts)`, `zip_list(b)`, `zip_read(b, name)`, `parse_toml(s)`, `to_toml(m)`, `parse_yaml(s)`, `on_signal(sig, fn)`, `poll_signals()`, `tty_is_terminal()`, `tty_size()`, `tty_raw_begin()`, `tty_raw_end()`, `tty_read_key(timeout_ms)`.
+- **Concurrency, Reactor, HTTP/WS & TLS**: `cpu_count()`, `spawn_task(fn)`, `task_join(t)`, `task_done(t)`, `run_pool(n, tasks)`, `await_all(ts)`, `await_any(ts)`, `channel(cap)`, `channel_send(c, v)`, `channel_recv(c)`, `channel_try_recv(c)`, `channel_close(c)`, `channel_select(cs, ms)`, `mutex_new()`, `mutex_lock(m)`, `mutex_unlock(m)`, `atomic_new(v)`, `atomic_load(a)`, `atomic_store(a, v)`, `atomic_add(a, d)`, `atomic_cas(a, e, n)`, `net_set_nonblocking(s, nb)`, `reactor_new()`, `reactor_add`/`mod`(r, s, ev), `reactor_remove(r, s)`, `reactor_wait(r, ms)`, `reactor_close(r)`, `http_server_new()`, `http_route(srv, m, path, fn)`, `http_use(srv, fn)`, `http_serve_static(srv, pfx, dir)`, `http_server_start`/`start_tls`/`stop`/`port`, `parse_multipart(ct, body)`, `http_sse_format(ev, id, data)`, `ws_upgrade(conn, req)`, `ws_connect(url, opts)`, `ws_send_text`/`send_bytes`/`ping`/`close`/`recv`, `tls_available()`, `tls_info()`, `tls_connect`/`listen`/`accept`/`send`/`recv`/`close`/`peer_info`, `tls_server_port(srv)`.
+- **Generators, Errors & SIMD Tensors**: `next(gen)`, `gen_done(gen)`, `error_type()`, `tensor(data)`, `tensor_f32(data)`, `tensor_zeros(shape)`, `tensor_ones(shape)`, `tensor_full(shape, val)`, `tensor_arange(start, stop, step)`, `tensor_linspace(start, stop, count)`, `tensor_eye(n)`, `tensor_shape(t)`, `tensor_ndim(t)`, `tensor_size(t)`, `tensor_dtype(t)`, `tensor_reshape(t, shape)`, `tensor_transpose(t)`, `tensor_get(t, idx)`, `tensor_set(t, idx, v)`, `tensor_to_list(t)`, `tensor_add`/`sub`/`mul`/`div(a, b)`, `tensor_scale(t, s)`, `tensor_dot(a, b)`, `tensor_matmul(a, b)`, `tensor_sum`/`mean`/`min`/`max`/`relu`/`softmax`/`norm(t)`, `tensor_simd_backend()`.
+
 ## Prelude Higher-Order Functions (`src/prelude.enlng`)
 
 These 23 user-facing functions are always in scope (defined in `src/prelude.enlng`, along with three internal comprehension helpers `_keep_where`, `_map_each`, and `_keep_all`):
@@ -224,7 +231,7 @@ remember nums as range(1, 6)
 remember sq as map(nums, function with x: x squared)
 show "sq=" sq "sum=" sum(sq)
 show "sha=" slc(sha256("enlng"), 0, 12)
-show "b64=" base64_decode(base64_encode("v2026.2"))
+show "b64=" base64_decode(base64_encode("v2026.3"))
 show "gcd=" gcd(48, 18) "lcm=" lcm(12, 18)
 show "trim=" trim("  hi  ") "up=" upper("ok")
 :::
