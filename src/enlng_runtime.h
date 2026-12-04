@@ -17484,7 +17484,7 @@ static inline EnlngVal enlng_builtin_http_request(EnlngVal method_val,
     MultiByteToWideChar(CP_UTF8, 0, uhdrs.s, -1, whdrs, whdl);
   free(uhdrs.s);
 
-  HINTERNET_E hSess = wh.open_(L"enlng/2026.2", 0, NULL, NULL, 0);
+  HINTERNET_E hSess = wh.open_(L"enlng/2026.3", 0, NULL, NULL, 0);
   HINTERNET_E hConn = NULL, hReq = NULL;
   if (hSess && wh.set_timeouts_) {
     int tmo = timeout_ms > 0x7fffffffLL ? 0x7fffffff : (int)timeout_ms;
@@ -27044,6 +27044,59 @@ static inline EnlngVal enlng_builtin_tensor_relu(EnlngVal tv) {
   }
   return enlng_make_tensor_val(out);
 }
+static inline EnlngVal enlng_builtin_tensor_softmax(EnlngVal tv) {
+  EnlngTensor *t = enlng_need_tensor("tensor_softmax", tv);
+  if (t->size == 0 || t->ndim < 1)
+    enlng_throw("'tensor_softmax' needs a non-empty tensor.");
+  int last = t->shape[t->ndim - 1];
+  if (last <= 0)
+    enlng_throw("'tensor_softmax' needs a positive last dimension.");
+  size_t rows = t->size / (size_t)last;
+  EnlngTensor *out = enlng_tensor_alloc_raw(t->dtype, t->ndim, t->shape);
+  if (t->dtype == ENLNG_TENSOR_F32) {
+    const float *a = (const float *)t->data;
+    float *d = (float *)out->data;
+    for (size_t r = 0; r < rows; r++) {
+      size_t base = r * (size_t)last;
+      double max_v = (double)a[base];
+      for (int j = 1; j < last; j++) {
+        double v = (double)a[base + (size_t)j];
+        if (v > max_v)
+          max_v = v;
+      }
+      double sum = 0.0;
+      for (int j = 0; j < last; j++) {
+        double e = exp((double)a[base + (size_t)j] - max_v);
+        d[base + (size_t)j] = (float)e;
+        sum += e;
+      }
+      double inv = (sum > 0.0) ? (1.0 / sum) : 0.0;
+      for (int j = 0; j < last; j++)
+        d[base + (size_t)j] = (float)((double)d[base + (size_t)j] * inv);
+    }
+  } else {
+    const double *a = (const double *)t->data;
+    double *d = (double *)out->data;
+    for (size_t r = 0; r < rows; r++) {
+      size_t base = r * (size_t)last;
+      double max_v = a[base];
+      for (int j = 1; j < last; j++) {
+        if (a[base + (size_t)j] > max_v)
+          max_v = a[base + (size_t)j];
+      }
+      double sum = 0.0;
+      for (int j = 0; j < last; j++) {
+        double e = exp(a[base + (size_t)j] - max_v);
+        d[base + (size_t)j] = e;
+        sum += e;
+      }
+      double inv = (sum > 0.0) ? (1.0 / sum) : 0.0;
+      for (int j = 0; j < last; j++)
+        d[base + (size_t)j] *= inv;
+    }
+  }
+  return enlng_make_tensor_val(out);
+}
 static inline EnlngVal enlng_builtin_tensor_norm(EnlngVal tv) {
   EnlngTensor *t = enlng_need_tensor("tensor_norm", tv);
   double sq = (t->dtype == ENLNG_TENSOR_F32)
@@ -27070,7 +27123,7 @@ static inline EnlngVal enlng_builtin_tensor_simd_backend(void) {
   X(tensor_add, 2) X(tensor_sub, 2) X(tensor_mul, 2) X(tensor_div, 2)         \
   X(tensor_scale, 2) X(tensor_dot, 2) X(tensor_matmul, 2)                     \
   X(tensor_sum, 1) X(tensor_mean, 1) X(tensor_min, 1) X(tensor_max, 1)        \
-  X(tensor_relu, 1) X(tensor_norm, 1) X(tensor_simd_backend, 0)
+  X(tensor_relu, 1) X(tensor_softmax, 1) X(tensor_norm, 1) X(tensor_simd_backend, 0)
 
 #define ENLNG_MORE_BUILTINS3(X)                                               \
   X(power, 2) X(test_result, 3) X(stop_program, 0) X(take_part, 3)            \

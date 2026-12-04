@@ -45,7 +45,7 @@
   <!-- Stage 2: Lexer & Bounded Parser -->
   <rect x="292" y="50" width="218" height="90" rx="10" fill="#0F172A" stroke="#F59E0B" stroke-width="1.5" />
   <text x="401" y="88" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#FBBF24">Lexer &amp; Bounded Parser</text>
-  <text x="401" y="109" text-anchor="middle" class="mono" font-size="12" fill="#CBD5E1">Pure C99 &#183; Single AST</text>
+  <text x="401" y="109" text-anchor="middle" class="mono" font-size="12" fill="#CBD5E1">Pure C99 &#183; enlng check + AST</text>
 
   <!-- Connectors 2 -> Targets -->
   <path d="M 510 95 C 550 95, 548 42, 586 42" fill="none" stroke="#334155" stroke-width="2" />
@@ -82,7 +82,7 @@
   <!-- Target 2: C99 Codegen + gcc -->
   <rect x="594" y="72" width="340" height="46" rx="9" fill="#0F172A" stroke="#334155" stroke-width="1.4" />
   <text x="612" y="91" class="sans" font-size="13.5" font-weight="700" fill="#F8FAFC">C99 Codegen + gcc</text>
-  <text x="612" y="108" class="mono" font-size="11.5" fill="#94A3B8">enlng build &#183; native binary + shadow GC</text>
+  <text x="612" y="108" class="mono" font-size="11.5" fill="#94A3B8">enlng build &#183; unboxed AOT + SIMD</text>
 
   <!-- Target 3: WebAssembly Engine -->
   <rect x="594" y="125" width="340" height="46" rx="9" fill="#0F172A" stroke="#334155" stroke-width="1.4" />

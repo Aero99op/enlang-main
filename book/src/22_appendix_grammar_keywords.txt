@@ -1,6 +1,6 @@
 # Appendix A: Grammar, Keywords, and Operators
 
-This appendix is extracted directly from `src/enlng_lexer.c` and `src/enlng_parser.c` for toolchain `v2026.2`.
+This appendix is extracted directly from `src/enlng_lexer.c` and `src/enlng_parser.c` for toolchain `v2026.3`.
 
 ## Domain Header and Literals
 
@@ -69,7 +69,8 @@ These words remain `IDENTIFIER` tokens in the lexer and only take special meanin
 - **Errors, Scope, Concurrency, Testing**: `try:` / `on error [as name]:` / `fail`, `defer <stmt>` / `defer:` / `always do:`, `global`, `run together:`, `stop program`, `check [that]`, `test "...":`.
 - **Comprehensions & Type/Membership**: `every x in xs [where cond]`, `contains`, `is [not] in`, `is [not] a/an <kind>`.
 - **Power & Math/Container Phrases**: `to [the] power of`, `squared`, `count x in c`, `find x in c`, `split s by/with/on sep`, `join xs with/by sep`, `replace a with b in c`, `trim [spaces [from]] s`, `uppercase of s`, `lowercase of s`, `sum of xs`, `average of xs` (`avg of`), `highest of xs` (`max of`), `lowest of xs` (`min of`), `first of xs`, `last of xs`, `at_first`, `at_last`, `sort xs [ascending|descending]`.
-- **Bytes, Networking & FFI**: `read bytes from`, `write x to`, `listen on port`, `accept from`, `receive from`, `connect to host at port p`, `send x to conn`, `close conn`, `serve fn on port p`, `from "lib" [as "sym"]`, `whole number`, `small number`, `number`, `decimal`, `text`, `pointer`, `void`.
+- **Bytes, Networking & FFI v2**: `read bytes from`, `write x to`, `listen on port`, `accept from`, `receive from`, `connect to host at port p`, `send x to conn`, `close conn`, `serve fn on port p`, `from "lib" [as "sym"]`, `whole number`, `small number`, `small float`, `unsigned whole number`, `boolean`, `bytes`, `number`, `decimal`, `text`, `pointer`, `void`.
+- **Concurrency, Ergonomics & Static Contracts (`2026.3`)**: `async function`/`action`/`define`, `await expr` / `wait for expr`, `match x:` / `case ...:`, `yield`, variadic `*args` & `...rest`, `raise Type("msg")`, `on error <Type> as e:`, `contract` / `implements`, nullable `T?`, and generics `<T>`.
 
 ## Operators, Precedence, and Punctuation
 

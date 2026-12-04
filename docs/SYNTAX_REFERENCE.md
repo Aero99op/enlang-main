@@ -679,7 +679,7 @@ The official VS Code extension (`vscode-enlang/enlang-official-2.0.0.vsix`) conn
 
 ### Prerequisites
 
-- Install the **Enlangg** toolchain (`enlng` 5.6.0 or newer; current 2026.2) so `enlng lsp` is available.
+- Install the **Enlangg** toolchain (`enlng` 5.6.0 or newer; current 2026.3) so `enlng lsp` is available.
 
 ### Installing `v2.0.0` from `.vsix`
 
@@ -721,3 +721,27 @@ code --install-extension vscode-enlang/enlang-official-2.0.0.vsix
 | `Enlangg: Run Tests (enlng test)` | Command Palette | `enlng test` |
 | `Enlangg: Add / Install / List Packages` | Command Palette | `enlng add` / `install` / `packages` |
 | `Enlangg: Launch Interactive Mode (enlng)` | Command Palette | `enlng` REPL |
+
+---
+
+## 18. FFI v2, Cryptography, Compression, Signals & Package Integrity (`2026.3`)
+
+- **FFI v2 (Up to 12 Args & Callbacks):** Supports `small float` (`float`), `unsigned whole number` (`uint64_t`), `boolean` (`bool`), `bytes` (`uint8_t*`), and `pointer` (`void*`) alongside `ffi_callback(fn, sig)` / `ffi_callback_free(cb)`, `struct_pack` / `struct_unpack`, `mem_alloc` / `mem_free` / `mem_read_bytes` / `mem_write_bytes`, `bytes_ptr`, and typed `ptr_read_*` / `ptr_write_*`.
+- **Full Pure-C99 Cryptography & Compression:** `sha512`, `blake2b`, `aes256_gcm_encrypt` / `decrypt`, `chacha20_poly1305_encrypt` / `decrypt`, `x25519_keypair` / `shared`, `ed25519_keypair` / `sign` / `verify`, `argon2id`; RFC 1951 `deflate_*`, `gzip_*`, `zip_create` / `zip_list` / `zip_read`, `parse_toml` / `to_toml`, and `parse_yaml`.
+- **Signals, Raw TTY & `enlng.lock`:** `on_signal(sig, fn)` + `poll_signals()`, `tty_is_terminal` / `tty_size` / `tty_raw_begin` / `tty_raw_end` / `tty_read_key`, and reproducible transitive SHA-256 lockfiles verified via `enlng install --verify` / `--check`.
+
+---
+
+## 19. No-GIL Concurrency, `async`/`await`, Reactor, HTTP Router & TLS 1.3
+
+- **True Multi-Core Threads:** `spawn_task`, `task_join`, `task_done`, `run_pool`, `cpu_count`, `mutex_new` / `lock` / `unlock`, `atomic_new` / `load` / `store` / `add` / `cas`, `channel` / `channel_send` / `channel_recv` / `channel_try_recv` / `channel_close` / `channel_select` with stop-the-world GC safepoints.
+- **`async` / `await` & Native OS Reactor:** `async function` (also `async action`, `async define`, lambdas), `await expr` / `wait for expr`, `await_all`, `await_any`, and `reactor_new` / `reactor_add` / `reactor_mod` / `reactor_remove` / `reactor_wait` / `reactor_close` / `net_set_nonblocking`.
+- **HTTP/1.1 Server, WebSockets & TLS 1.3:** `http_server_new`, `http_route`, `http_use`, `http_serve_static`, `http_server_start` / `stop` / `port`, `parse_multipart`, `http_sse_format`, `sha1`, `ws_upgrade` / `ws_connect` / `ws_send_text` / `ws_send_bytes` / `ws_ping` / `ws_close` / `ws_recv`, and TLS 1.3/1.2 (`tls_available`, `tls_info`, `tls_connect`, `tls_listen`, `tls_accept`, `tls_send`, `tls_recv`, `tls_close`, `tls_peer_info`, `http_server_start_tls`).
+
+---
+
+## 20. Ergonomics, Static Type Checker (`enlng check`), Contracts & SIMD Tensors
+
+- **Language Ergonomics:** Mutable closure upvalues and direct self-recursion, structural `match`/`case` (literals, ranges `1..10`, bindings, lists `[a, b, ...rest]`, maps `{"k": v}`), `yield` generators (`next(g)`, `gen_done(g)`), variadic `*args` & rest destructuring `[head, ...tail]`, class dunder operators (`__add`, `__sub`, `__mul`, `__div`, `__eq`, `__lt`, `__str`, etc.), and typed error handling (`fail Name("msg")` / `raise`, `on error <Type> as e:`, `error_type()`).
+- **Static Checking & Architecture (`enlng check`):** Optional nullable types (`T?`), generics (`<T>`), `contract` definitions (`blueprint` / `class ... implements Contract`), `check <file.enlng>` static verification of argument kinds, contracts, and arity.
+- **32B-Aligned SIMD Tensors (`tensor_*`):** `tensor`, `tensor_f32`, `tensor_zeros`, `tensor_ones`, `tensor_full`, `tensor_arange`, `tensor_linspace`, `tensor_eye`, `tensor_shape`, `tensor_ndim`, `tensor_size`, `tensor_dtype`, `tensor_reshape`, `tensor_transpose`, `tensor_get`, `tensor_set`, `tensor_to_list`, `tensor_add`, `tensor_sub`, `tensor_mul`, `tensor_div`, `tensor_scale`, `tensor_dot`, `tensor_matmul`, `tensor_sum`, `tensor_mean`, `tensor_min`, `tensor_max`, `tensor_relu`, `tensor_softmax`, `tensor_norm`, `tensor_simd_backend` (with `+`, `-`, `*`, `/` operator overloads).

@@ -1,6 +1,6 @@
 # Appendix C: CLI Reference and Language Migration
 
-This appendix documents the verified `v2026.2` command-line interfaces from `src/enlng_main.c`, `enlangg.c`, and live `--help` outputs, followed by a side-by-side migration guide for Python, C, and JavaScript programmers.
+This appendix documents the verified `v2026.3` command-line interfaces from `src/enlng_main.c`, `enlangg.c`, and live `--help` outputs, followed by a side-by-side migration guide for Python, C, and JavaScript programmers.
 
 ## `enlng` CLI (`src/enlng_main.c`)
 
@@ -13,17 +13,18 @@ Running `enlng` with no arguments starts the interactive REPL.
 | `enlng <file.enlng> [args...]` | Shorthand for `enlng run <file.enlng> [args...]` |
 | `enlng build <file.enlng> [-o out]` | Build standalone executable (defaults to `output.exe`/`output`) |
 | `enlng emit-c <file.enlng>` | Print generated ANSI C99 source to stdout |
+| `enlng check <file.enlng>` | Static type, contract, and arity check |
 | `enlng debug <file.enlng> [--break N]` | Interactive line debugger (uses AST interpreter) |
 | `enlng test [file_or_folder]` | Run all `*_test.enlng` files recursively |
-| `enlng add <folder\|file\|git_url> [name]` | Install package into `enlng_packages/` and `enlng_packages.txt` |
-| `enlng install` | Restore all packages listed in `enlng_packages.txt` |
+| `enlng add <folder\|file\|git_url> [name]` | Install package and update `enlng_packages.txt` + `enlng.lock` |
+| `enlng install [--verify\|--check]` | Restore packages or verify SHA-256 checksums against `enlng.lock` |
 | `enlng remove <name>` | Remove package from `enlng_packages/` and `enlng_packages.txt` |
 | `enlng packages` | List installed packages from `enlng_packages.txt` |
 | `enlng lsp` | Run JSON-RPC Language Server on stdin/stdout |
 | `enlng fmt [--check] <file.enlng>` | Format source file in place (or verify with `--check`) |
 | `enlng repl` | Start interactive REPL |
 | `enlng help` / `--help` / `-h` | Print CLI help |
-| `enlng --version` / `-v` | Print `enlng version 2026.2 (Native C99)` |
+| `enlng --version` / `-v` | Print `enlng version 2026.3 (Native C99)` |
 
 Inside `enlng debug`, supported commands (`src/enlng_interp.c`) are `step` (`s`), `next` (`n`), `out` (`o`), `continue` (`c`), `break <line|fn>` (`b`), `breaks`, `delete <line>` (`d`), `print <expr>` (`p`), `vars`, `where` (`w`), `list` (`l`), `quit` (`q`), and `help` (`h`).
 
@@ -46,7 +47,7 @@ Inside `enlng debug`, supported commands (`src/enlng_interp.c`) are `step` (`s`)
 
 Note: `enlangg bridge` and `enlangg lsp` report unavailable in the standalone pure-C CLI; invoke `enlng lsp` directly for editor integration.
 
-## Sibling Domain Tools (`v2026.2`)
+## Sibling Domain Tools (`v2026.3`)
 
 | Tool | Primary Commands |
 |---|---|
@@ -58,7 +59,7 @@ Note: `enlangg bridge` and `enlangg lsp` report unavailable in the standalone pu
 
 ## Python / C / JavaScript -> Enlngg Cheat Sheet
 
-| Concept | Python / JS / C | Enlngg (`v2026.2`) |
+| Concept | Python / JS / C | Enlngg (`v2026.3`) |
 |---|---|---|
 | File header | (none) / `#include` | `type enlng` on line 1 |
 | Variable | `x = 10` / `let x = 10;` | `remember x as 10` or `x = 10` |

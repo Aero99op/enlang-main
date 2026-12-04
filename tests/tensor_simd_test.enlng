@@ -196,4 +196,21 @@ test "Tensor dot, matmul (1D@1D, 2D@1D, non-square 2D@2D), backend, and error sa
         change divzero_err to true
     check that divzero_err is true
 
+    # Numerically stable softmax: shifted 1D f64, 2D last-axis f64, and 1D f32
+    remember sm1 as tensor_softmax(tensor([1000.0, 1001.0, 1002.0]))
+    remember sm1_ref as tensor_softmax(tensor([0.0, 1.0, 2.0]))
+    check that approx_eq(tensor_sum(sm1), 1.0, 0.000001) is true
+    check that approx_eq(tensor_get(sm1, 0), tensor_get(sm1_ref, 0), 0.000001) is true
+    check that approx_eq(tensor_get(sm1, 2), tensor_get(sm1_ref, 2), 0.000001) is true
+
+    remember sm2d as tensor_softmax(tensor([[0.0, 0.0], [1.0, 2.0]]))
+    check that tensor_shape(sm2d) is [2, 2]
+    check that approx_eq(tensor_get(sm2d, [0, 0]), 0.5, 0.000001) is true
+    check that approx_eq(tensor_get(sm2d, [0, 1]), 0.5, 0.000001) is true
+    check that approx_eq(tensor_get(sm2d, [1, 0]) + tensor_get(sm2d, [1, 1]), 1.0, 0.000001) is true
+
+    remember sm_f32 as tensor_softmax(tensor_f32([1.0, 2.0, 3.0]))
+    check that tensor_dtype(sm_f32) is "f32"
+    check that approx_eq(tensor_sum(sm_f32), 1.0, 0.0001) is true
+
     show "simd_backend=" + backend_name

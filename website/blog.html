@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   
-  <link rel="stylesheet" href="style.css?v=2026.2" />
+  <link rel="stylesheet" href="style.css?v=2026.3" />
 </head>
 <body>
 
@@ -94,6 +94,25 @@
     
     <div style="display: flex; flex-direction: column; gap: 36px;">
       
+      <!-- Release notes 2026.3 -->
+      <article style="padding: 32px; background: var(--bg-card); border: 1px solid var(--border-card); border-radius: var(--radius-lg);">
+        <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 14px; font-size: 0.8rem; color: var(--text-muted); flex-wrap: wrap;">
+          <span style="color: var(--accent-emerald); font-weight: 700; background: rgba(16, 185, 129, 0.1); padding: 3px 8px; border-radius: 4px;">Release</span>
+          <span>Toolchain 2026.3 &middot; Waves 1&ndash;3 Complete</span>
+        </div>
+        <h2 style="font-size: 1.55rem; font-weight: 700; margin-bottom: 14px; color: var(--text-primary); line-height: 1.3;">
+          2026.3 &mdash; Full C FFI, Crypto/Compression, No-GIL Async Runtime, Static Checker &amp; SIMD Tensors
+        </h2>
+        <p style="font-size: 0.94rem; color: var(--text-secondary); line-height: 1.7; margin-bottom: 16px;">
+          Toolchain <code>2026.3</code> unifies Waves 1&ndash;3 in pure ANSI C99 across the Register VM, C99 native AOT compiler, tree-walking debugger, WebAssembly engine, formatter, and LSP:
+        </p>
+        <ul style="font-size: 0.94rem; color: var(--text-secondary); line-height: 1.7; margin-bottom: 16px; padding-left: 20px;">
+          <li><strong>Wave 1 (Systems &amp; Data):</strong> FFI v2 (arbitrary shared libraries up to 12 args + C callbacks, <code>struct_pack</code>/<code>unpack</code>, raw memory ops), pure-C99 crypto (SHA-512, BLAKE2b, AES-256-GCM, ChaCha20-Poly1305, X25519, Ed25519, Argon2id), DEFLATE/gzip/ZIP, CSV/TOML/YAML, OS signals, raw TTY, and <code>enlng.lock</code> package integrity.</li>
+          <li><strong>Wave 2 (Concurrency &amp; Networking):</strong> True multi-core OS threads under stop-the-world GC (no GIL), lock-free channels &amp; atomics, <code>async</code> / <code>await</code> / <code>wait for</code> over native <code>epoll</code>/<code>kqueue</code>/<code>WSAPoll</code>, built-in HTTP/1.1 router + WebSockets, and dynamic TLS 1.3/1.2.</li>
+          <li><strong>Wave 3 (Language, Type Check &amp; SIMD):</strong> Mutable closure upvalues, structural pattern matching (<code>when ... is:</code>), generators (<code>yield</code>/<code>produce</code>), variadics &amp; rest patterns, operator overloading &amp; typed errors, optional type annotations + generics + contracts checked by <code>enlng check</code>, 32-byte-aligned <code>Tensor</code> (<code>f64</code>/<code>f32</code>, AVX2/NEON/scalar, including <code>tensor_softmax</code>), and hot-path optimizations winning 5/5 VM (<code>1.34x</code>&ndash;<code>4.26x</code>) and 5/5 Native (<code>3.35x</code>&ndash;<code>15.04x</code>) workloads vs CPython 3.13.5.</li>
+        </ul>
+      </article>
+
       <!-- Release notes 2026.2 -->
       <article style="padding: 32px; background: var(--bg-card); border: 1px solid var(--border-card); border-radius: var(--radius-lg);">
         <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 14px; font-size: 0.8rem; color: var(--text-muted); flex-wrap: wrap;">
@@ -424,6 +443,6 @@ enlng build hello.enlng -o hello # standalone executable (needs gcc)</div>
     </div>
   </footer>
 
-  <script src="app.js?v=5.6.3"></script>
+  <script src="app.js?v=2026.3"></script>
 </body>
 </html>
