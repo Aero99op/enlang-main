@@ -36,6 +36,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #ifdef _WIN32
 #include <io.h>
@@ -101,7 +106,7 @@ static inline void enlng_console_utf8(void) {}
    ones the program can no longer reach (enlng_gc_* below); a program built
    with --native never collects, and the header only costs a few bytes. */
 #define ENLNG_GC_MAGIC 0xE61C
-enum { ENLNG_OBJ_STRING = 1, ENLNG_OBJ_LIST, ENLNG_OBJ_MAP, ENLNG_OBJ_FUNC, ENLNG_OBJ_BYTES };
+enum { ENLNG_OBJ_STRING = 1, ENLNG_OBJ_LIST, ENLNG_OBJ_MAP, ENLNG_OBJ_FUNC, ENLNG_OBJ_BYTES, ENLNG_OBJ_CELL, ENLNG_OBJ_GEN, ENLNG_OBJ_TENSOR };
 
 typedef struct EnlngObj {
   struct EnlngObj *next;
@@ -139,6 +144,8 @@ static void enlng_out_of_memory(size_t want) {
   exit(1);
 }
 
+static volatile int enlng_mt_active = 0;
+
 static void enlng_heap_lock(void);
 static void enlng_heap_unlock(void);
 
@@ -146,6 +153,14 @@ static inline void enlng_gc_link_bytes(EnlngObj *o, int kind, size_t bytes) {
   o->magic = ENLNG_GC_MAGIC;
   o->kind = (unsigned char)kind;
   o->mark = 0;
+  if (!enlng_mt_active) {
+    o->next = enlng_gc_all;
+    enlng_gc_all = o;
+    enlng_gc_count++;
+    enlng_gc_new++;
+    enlng_gc_bytes_new += bytes;
+    return;
+  }
   enlng_heap_lock();
   o->next = enlng_gc_all;
   enlng_gc_all = o;
@@ -170,8 +185,15 @@ typedef enum {
   ENLNG_VAL_NULL,
   ENLNG_VAL_FUNC, /* a function used as a value; as.fn says which */
   ENLNG_VAL_BIG,  /* a whole number too big for 64 bits; as.s holds its digits */
-  ENLNG_VAL_BYTES /* a compact GC-managed binary byte buffer */
+  ENLNG_VAL_BYTES,/* a compact GC-managed binary byte buffer */
+  ENLNG_VAL_CELL, /* mutable heap cell for shared closure upvalues */
+  ENLNG_VAL_GEN,  /* lazy generator iterator state */
+  ENLNG_VAL_TENSOR/* contiguous 32B-aligned SIMD numeric tensor (f64/f32) */
 } EnlngValType;
+
+typedef struct EnlngCell EnlngCell;
+typedef struct EnlngGen EnlngGen;
+typedef struct EnlngTensor EnlngTensor;
 
 struct EnlngVal {
   EnlngValType type;
@@ -184,7 +206,25 @@ struct EnlngVal {
     EnlngMap *m;
     EnlngFunc *fn;
     EnlngBytes *bytes;
+    EnlngCell *cell;
+    EnlngGen *gen;
+    EnlngTensor *t;
   } as;
+};
+
+#define ENLNG_TENSOR_MAX_DIMS 8
+enum { ENLNG_TENSOR_F64 = 0, ENLNG_TENSOR_F32 = 1 };
+
+struct EnlngTensor {
+  EnlngObj gc;
+  int dtype;
+  int ndim;
+  int shape[ENLNG_TENSOR_MAX_DIMS];
+  int strides[ENLNG_TENSOR_MAX_DIMS];
+  size_t size;
+  void *data;
+  void *raw_alloc;
+  bool frozen;
 };
 
 #ifndef ENLNG_FFI_TYPES_DEFINED
@@ -246,6 +286,19 @@ struct EnlngMap {
   int count;    /* occupied entries */
   int used;     /* occupied + tombstones */
   bool frozen;
+  uint8_t is_instance; /* set when "__class" key is stored */
+};
+
+struct EnlngCell {
+  EnlngObj gc;
+  EnlngVal value;
+};
+
+struct EnlngGen {
+  EnlngObj gc;
+  EnlngVal step_fn;
+  EnlngVal state;
+  bool done;
 };
 
 /* --- Constructors --- */
@@ -277,12 +330,20 @@ static inline EnlngVal enlng_make_null(void) {
   return val;
 }
 
+enum {
+  ENLNG_STR_ASCII = 1,
+  ENLNG_STR_IMMORTAL = 2,
+  ENLNG_STR_HASHED = 4
+};
+
 /* A new text of len bytes; the caller fills it (it is ended with '\0' here) */
 typedef struct EnlngStrHdr {
   EnlngObj gc;
   uint32_t len;
   uint32_t cap;
+  uint32_t hash;
   uint8_t shared;
+  uint8_t flags;
 } EnlngStrHdr;
 
 static inline EnlngStrHdr *enlng_str_hdr(const char *s) {
@@ -302,7 +363,7 @@ static inline size_t enlng_str_len(const char *s) {
 static inline void enlng_str_mark_shared(EnlngVal v) {
   if (v.type == ENLNG_VAL_STRING && v.as.s) {
     EnlngStrHdr *h = enlng_str_hdr(v.as.s);
-    if (h) {
+    if (h && !(h->flags & ENLNG_STR_IMMORTAL)) {
 #if defined(__GNUC__) || defined(__clang__)
       __atomic_store_n(&h->shared, 1, __ATOMIC_RELAXED);
 #else
@@ -337,7 +398,9 @@ static inline EnlngVal enlng_alloc_string_cap(size_t len, size_t cap) {
   enlng_gc_link_bytes(&h->gc, ENLNG_OBJ_STRING, cap + 1);
   h->len = (uint32_t)len;
   h->cap = (uint32_t)cap;
+  h->hash = 0;
   h->shared = 0;
+  h->flags = 0;
   val.as.s = (char *)(h + 1);
   val.as.s[len] = '\0';
   return val;
@@ -349,9 +412,24 @@ static inline EnlngVal enlng_alloc_string(size_t len) {
 
 static inline EnlngVal enlng_make_string_len(const char *s, size_t len) {
   EnlngVal val = enlng_alloc_string_cap(len, len);
-  if (s && len > 0)
+  if (s && len > 0) {
+    unsigned char acc = 0;
+    for (size_t i = 0; i < len; i++)
+      acc |= (unsigned char)s[i];
     memcpy(val.as.s, s, len);
+    if ((acc & 0x80u) == 0)
+      (((EnlngStrHdr *)val.as.s) - 1)->flags = ENLNG_STR_ASCII;
+  } else {
+    (((EnlngStrHdr *)val.as.s) - 1)->flags = ENLNG_STR_ASCII;
+  }
   return val;
+}
+
+static inline EnlngVal enlng_immortal_str(const char *s) {
+  EnlngVal v;
+  v.type = ENLNG_VAL_STRING;
+  v.as.s = (char *)s;
+  return v;
 }
 
 static inline EnlngVal enlng_make_string(const char *s) {
@@ -490,6 +568,29 @@ static inline uint32_t enlng_hash_str_len(const char *str, size_t len) {
   return h;
 }
 
+static inline uint32_t enlng_str_hash_hdr(EnlngStrHdr *h, const char *s, size_t len) {
+  if (h) {
+#if defined(__GNUC__) || defined(__clang__)
+    uint8_t fl = __atomic_load_n(&h->flags, __ATOMIC_ACQUIRE);
+#else
+    uint8_t fl = h->flags;
+#endif
+    if (fl & ENLNG_STR_HASHED)
+      return h->hash;
+    uint32_t hv = enlng_hash_str_len(s, len);
+    if (!(fl & ENLNG_STR_IMMORTAL) && (!enlng_mt_active || !h->shared)) {
+      h->hash = hv;
+#if defined(__GNUC__) || defined(__clang__)
+      __atomic_store_n(&h->flags, (uint8_t)(fl | ENLNG_STR_HASHED), __ATOMIC_RELEASE);
+#else
+      h->flags = (uint8_t)(fl | ENLNG_STR_HASHED);
+#endif
+    }
+    return hv;
+  }
+  return enlng_hash_str_len(s, len);
+}
+
 static inline uint32_t enlng_hash_str(const char *str) {
   uint32_t h = 2166136261u;
   for (const unsigned char *p = (const unsigned char *)str; *p; p++) {
@@ -510,6 +611,7 @@ static inline EnlngMap *enlng_map_create(void) {
   m->count = 0;
   m->used = 0;
   m->frozen = false;
+  m->is_instance = 0;
   m->entries = (EnlngMapEntry *)calloc((size_t)m->capacity, sizeof(EnlngMapEntry));
   return m;
 }
@@ -557,6 +659,8 @@ static inline bool enlng_is_frozen(EnlngVal v) {
     return v.as.m->frozen;
   if (v.type == ENLNG_VAL_BYTES && v.as.bytes)
     return v.as.bytes->frozen;
+  if (v.type == ENLNG_VAL_TENSOR && v.as.t)
+    return v.as.t->frozen;
   return false;
 }
 
@@ -572,6 +676,7 @@ static ENLNG_TLS struct {
   jmp_buf eg_jb[ENLNG_MAX_TRY];
   int eg_depth; /* how many `try` blocks are open right now */
   char eg_msg[512];
+  char eg_type[64];
 }
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((aligned(16)))
@@ -648,19 +753,26 @@ static inline void enlng_trace_format(char *out, size_t sz) {
 }
 
 #if defined(__GNUC__) || defined(__clang__)
-static __attribute__((unused, noinline)) void enlng_throw(const char *msg) {
+static __attribute__((unused, noinline)) void enlng_throw_typed_ex(const char *err_type, const char *msg, bool keep_trace) {
 #else
-static inline void enlng_throw(const char *msg) {
+static inline void enlng_throw_typed_ex(const char *err_type, const char *msg, bool keep_trace) {
 #endif
   if (!msg)
     msg = "error";
+  if (!err_type || !err_type[0])
+    err_type = "RuntimeError";
   bool is_rethrow = (msg >= enlng_try_stack.eg_msg &&
                      msg < enlng_try_stack.eg_msg + sizeof(enlng_try_stack.eg_msg));
-  if (!is_rethrow || enlng_last_trace[0] == '\0') {
+  if (!keep_trace && (!is_rethrow || enlng_last_trace[0] == '\0')) {
     if (enlng_trace_stack.depth > 0)
       enlng_trace_format(enlng_last_trace, sizeof(enlng_last_trace));
     else if (!is_rethrow)
       enlng_last_trace[0] = '\0';
+  }
+  if (!is_rethrow || keep_trace) {
+    snprintf(enlng_try_stack.eg_type, sizeof(enlng_try_stack.eg_type), "%s", err_type);
+  } else if (enlng_try_stack.eg_type[0] == '\0') {
+    snprintf(enlng_try_stack.eg_type, sizeof(enlng_try_stack.eg_type), "RuntimeError");
   }
   if (enlng_try_stack.eg_depth > 0) {
     if (!is_rethrow) {
@@ -668,17 +780,45 @@ static inline void enlng_throw(const char *msg) {
     }
     longjmp(enlng_try_stack.eg_jb[enlng_try_stack.eg_depth - 1], 1);
   }
+  const char *banner = enlng_try_stack.eg_type[0] ? enlng_try_stack.eg_type : "RuntimeError";
   fflush(stdout);
   fprintf(stderr,
-          "\n-- Enlang RuntimeError --------------------------------------------------\n"
+          "\n-- Enlang %s --------------------------------------------------\n"
           "What: %s\n",
-          msg);
+          banner, msg);
   if (enlng_last_trace[0] != '\0')
     fprintf(stderr, "Trace:\n%s", enlng_last_trace);
   fprintf(stderr,
           "------------------------------------------------------------------------\n\n");
   exit(1);
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((unused, noinline)) void enlng_throw_typed(const char *err_type, const char *msg) {
+#else
+static inline void enlng_throw_typed(const char *err_type, const char *msg) {
+#endif
+  enlng_throw_typed_ex(err_type, msg, false);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((unused, noinline)) void enlng_rethrow_typed(const char *err_type, const char *msg) {
+#else
+static inline void enlng_rethrow_typed(const char *err_type, const char *msg) {
+#endif
+  enlng_throw_typed_ex(err_type, msg, true);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((unused, noinline)) void enlng_throw(const char *msg) {
+#else
+static inline void enlng_throw(const char *msg) {
+#endif
+  enlng_throw_typed_ex("RuntimeError", msg, false);
+}
+
+/* Forward-declared runtime call hook (set by VM, Interpreter, Native main). */
+static EnlngVal (*enlng_call_hook)(EnlngVal f, int argc, EnlngVal *a) = NULL;
 
 /* --- Big whole numbers ---------------------------------------------------
    A whole number too big for 64 bits stays exact. It is kept as its digits
@@ -1026,11 +1166,11 @@ static inline void enlng_map_rehash(EnlngMap *m, int ncap) {
   m->used = m->count;
 }
 
-static inline EnlngVal enlng_map_get_len(EnlngVal v, const char *key, size_t klen) {
+static inline EnlngVal enlng_map_get_hashed(EnlngVal v, const char *key,
+                                             size_t klen, uint32_t h) {
   if (v.type != ENLNG_VAL_MAP || !v.as.m || !key)
     return enlng_make_null();
   EnlngMap *m = v.as.m;
-  uint32_t h = enlng_hash_str_len(key, klen);
   uint32_t mask = (uint32_t)(m->capacity - 1);
   uint32_t idx = h & mask;
   for (;;) {
@@ -1044,21 +1184,35 @@ static inline EnlngVal enlng_map_get_len(EnlngVal v, const char *key, size_t kle
   }
 }
 
-static inline EnlngVal enlng_map_get(EnlngVal v, const char *key) {
-  return key ? enlng_map_get_len(v, key, strlen(key)) : enlng_make_null();
+static inline EnlngVal enlng_map_get_len(EnlngVal v, const char *key, size_t klen) {
+  EnlngStrHdr *kh = enlng_str_hdr(key);
+  uint32_t h = kh ? enlng_str_hash_hdr(kh, key, klen) : enlng_hash_str_len(key, klen);
+  return enlng_map_get_hashed(v, key, klen, h);
 }
 
-static inline void enlng_map_set_len(EnlngVal v, const char *key, size_t klen, EnlngVal item) {
+static inline EnlngVal enlng_map_get(EnlngVal v, const char *key) {
+  if (!key)
+    return enlng_make_null();
+  EnlngStrHdr *kh = enlng_str_hdr(key);
+  if (kh)
+    return enlng_map_get_hashed(v, key, (size_t)kh->len,
+                                enlng_str_hash_hdr(kh, key, (size_t)kh->len));
+  return enlng_map_get_len(v, key, strlen(key));
+}
+
+static inline void enlng_map_set_hashed(EnlngVal v, const char *key, size_t klen,
+                                        uint32_t h, EnlngVal item) {
   if (v.type != ENLNG_VAL_MAP || !v.as.m || !key)
     return;
   ENLNG_NOT_FROZEN(v);
   enlng_str_mark_shared(item);
   EnlngMap *m = v.as.m;
+  if (klen == 7 && memcmp(key, "__class", 7) == 0)
+    m->is_instance = 1;
   if ((m->used + 1) * 4 > m->capacity * 3) {
     int ncap = (m->count * 2 >= m->capacity) ? m->capacity * 2 : m->capacity;
     enlng_map_rehash(m, ncap);
   }
-  uint32_t h = enlng_hash_str_len(key, klen);
   uint32_t mask = (uint32_t)(m->capacity - 1);
   uint32_t idx = h & mask;
   int first_tomb = -1;
@@ -1097,16 +1251,28 @@ static inline void enlng_map_set_len(EnlngVal v, const char *key, size_t klen, E
   }
 }
 
-static inline void enlng_map_set(EnlngVal v, const char *key, EnlngVal item) {
-  if (key)
-    enlng_map_set_len(v, key, strlen(key), item);
+static inline void enlng_map_set_len(EnlngVal v, const char *key, size_t klen, EnlngVal item) {
+  EnlngStrHdr *kh = enlng_str_hdr(key);
+  uint32_t h = kh ? enlng_str_hash_hdr(kh, key, klen) : enlng_hash_str_len(key, klen);
+  enlng_map_set_hashed(v, key, klen, h, item);
 }
 
-static inline bool enlng_map_has_len(EnlngVal v, const char *key, size_t klen) {
+static inline void enlng_map_set(EnlngVal v, const char *key, EnlngVal item) {
+  if (!key)
+    return;
+  EnlngStrHdr *kh = enlng_str_hdr(key);
+  if (kh) {
+    enlng_map_set_hashed(v, key, (size_t)kh->len,
+                         enlng_str_hash_hdr(kh, key, (size_t)kh->len), item);
+    return;
+  }
+  enlng_map_set_len(v, key, strlen(key), item);
+}
+
+static inline bool enlng_map_has_hashed(EnlngVal v, const char *key, size_t klen, uint32_t h) {
   if (v.type != ENLNG_VAL_MAP || !v.as.m || !key)
     return false;
   EnlngMap *m = v.as.m;
-  uint32_t h = enlng_hash_str_len(key, klen);
   uint32_t mask = (uint32_t)(m->capacity - 1);
   uint32_t idx = h & mask;
   for (;;) {
@@ -1120,8 +1286,20 @@ static inline bool enlng_map_has_len(EnlngVal v, const char *key, size_t klen) {
   }
 }
 
+static inline bool enlng_map_has_len(EnlngVal v, const char *key, size_t klen) {
+  EnlngStrHdr *kh = enlng_str_hdr(key);
+  uint32_t h = kh ? enlng_str_hash_hdr(kh, key, klen) : enlng_hash_str_len(key, klen);
+  return enlng_map_has_hashed(v, key, klen, h);
+}
+
 static inline bool enlng_map_has(EnlngVal v, const char *key) {
-  return key ? enlng_map_has_len(v, key, strlen(key)) : false;
+  if (!key)
+    return false;
+  EnlngStrHdr *kh = enlng_str_hdr(key);
+  if (kh)
+    return enlng_map_has_hashed(v, key, (size_t)kh->len,
+                                enlng_str_hash_hdr(kh, key, (size_t)kh->len));
+  return enlng_map_has_len(v, key, strlen(key));
 }
 
 static inline EnlngVal enlng_map_keys(EnlngVal v) {
@@ -1179,17 +1357,88 @@ static inline EnlngVal enlng_freeze_val(EnlngVal v) {
     c->frozen = true;
     return enlng_make_bytes(c);
   }
+  if (v.type == ENLNG_VAL_TENSOR && v.as.t) {
+    EnlngTensor *src = v.as.t;
+    size_t esz = src->dtype == ENLNG_TENSOR_F32 ? sizeof(float) : sizeof(double);
+    size_t bytes = src->size * esz;
+    EnlngTensor *c = (EnlngTensor *)calloc(1, sizeof(EnlngTensor));
+    if (!c) enlng_out_of_memory(sizeof(EnlngTensor));
+    c->raw_alloc = calloc(1, bytes + 64u);
+    if (!c->raw_alloc) { free(c); enlng_out_of_memory(bytes + 64u); }
+    c->data = (void *)(((uintptr_t)c->raw_alloc + 31u) & ~(uintptr_t)31u);
+    c->dtype = src->dtype;
+    c->ndim = src->ndim;
+    memcpy(c->shape, src->shape, sizeof(src->shape));
+    memcpy(c->strides, src->strides, sizeof(src->strides));
+    c->size = src->size;
+    if (bytes > 0) memcpy(c->data, src->data, bytes);
+    c->frozen = true;
+    enlng_gc_link_bytes(&c->gc, ENLNG_OBJ_TENSOR, bytes);
+    EnlngVal tv; tv.type = ENLNG_VAL_TENSOR; tv.as.t = c;
+    return tv;
+  }
   return v;
 }
 
 /* `for each k in m`: a map is walked by its keys, a list or text item by item */
 static inline EnlngVal enlng_builtin_split(EnlngVal str, EnlngVal sep);
 static inline EnlngVal enlng_each_source(EnlngVal v) {
+  if (v.type == ENLNG_VAL_GEN)
+    return v;
   if (v.type == ENLNG_VAL_MAP)
     return enlng_map_keys(v);
   if (v.type == ENLNG_VAL_STRING) /* characters, found in one pass */
     return enlng_builtin_split(v, enlng_make_string(""));
   return v;
+}
+
+static inline EnlngVal enlng_builtin_next(EnlngVal g);
+
+/* --- Native C-codegen shadow-root GC API --- */
+typedef struct EnlngRootFrame {
+  struct EnlngRootFrame *prev;
+  EnlngVal **slots;
+  int count;
+} EnlngRootFrame;
+static ENLNG_TLS EnlngRootFrame *enlng_native_roots = NULL;
+static EnlngVal **enlng_native_globals = NULL;
+static int enlng_native_global_count = 0;
+
+static inline bool enlng_is_truthy(EnlngVal v);
+
+static inline bool enlng_gen_step(EnlngVal gen, EnlngVal *out) {
+  if (gen.type != ENLNG_VAL_GEN || !gen.as.gen)
+    return false;
+  EnlngGen *g = gen.as.gen;
+  if (g->done)
+    return false;
+  if (!enlng_call_hook)
+    enlng_throw("Cannot resume generator without an active execution engine.");
+  EnlngVal *_rslots[1] = { &gen };
+  EnlngRootFrame _rf = { enlng_native_roots, _rslots, 1 };
+  enlng_native_roots = &_rf;
+  EnlngVal res = enlng_call_hook(g->step_fn, 1, &g->state);
+  enlng_native_roots = _rf.prev;
+  if (res.type == ENLNG_VAL_LIST && res.as.l && res.as.l->count >= 2 &&
+      enlng_is_truthy(res.as.l->items[0])) {
+    *out = res.as.l->items[1];
+    return true;
+  }
+  g->done = true;
+  return false;
+}
+
+static inline bool enlng_iter_next(EnlngVal coll, int64_t *idx, EnlngVal *out) {
+  if (coll.type == ENLNG_VAL_LIST && coll.as.l) {
+    if (*idx < coll.as.l->count) {
+      *out = coll.as.l->items[(*idx)++];
+      return true;
+    }
+    return false;
+  }
+  if (coll.type == ENLNG_VAL_GEN)
+    return enlng_gen_step(coll, out);
+  return false;
 }
 
 /* `for i from a to b by s`: a positive step counts up to b, a negative one
@@ -1212,7 +1461,9 @@ static int enlng_gc_stress = -1;
 static inline EnlngObj *enlng_gc_obj_of(EnlngVal v) {
   if ((v.type == ENLNG_VAL_STRING || v.type == ENLNG_VAL_BIG) && v.as.s) {
     EnlngStrHdr *h = ((EnlngStrHdr *)v.as.s) - 1;
-    return h->gc.magic == ENLNG_GC_MAGIC && h->gc.kind == ENLNG_OBJ_STRING ? &h->gc : NULL;
+    if (h->gc.magic == ENLNG_GC_MAGIC && h->gc.kind == ENLNG_OBJ_STRING)
+      return (h->flags & ENLNG_STR_IMMORTAL) ? NULL : &h->gc;
+    return NULL;
   }
   if (v.type == ENLNG_VAL_LIST && v.as.l)
     return &v.as.l->gc;
@@ -1222,6 +1473,12 @@ static inline EnlngObj *enlng_gc_obj_of(EnlngVal v) {
     return &v.as.fn->gc;
   if (v.type == ENLNG_VAL_BYTES && v.as.bytes)
     return &v.as.bytes->gc;
+  if (v.type == ENLNG_VAL_CELL && v.as.cell)
+    return &v.as.cell->gc;
+  if (v.type == ENLNG_VAL_GEN && v.as.gen)
+    return &v.as.gen->gc;
+  if (v.type == ENLNG_VAL_TENSOR && v.as.t)
+    return &v.as.t->gc;
   return NULL;
 }
 
@@ -1230,7 +1487,8 @@ static inline void enlng_gc_push(EnlngVal v) {
   if (!o || o->mark)
     return;
   o->mark = 1;
-  if (o->kind == ENLNG_OBJ_STRING || o->kind == ENLNG_OBJ_BYTES)
+  if (o->kind == ENLNG_OBJ_STRING || o->kind == ENLNG_OBJ_BYTES ||
+      o->kind == ENLNG_OBJ_TENSOR)
     return;
   if (enlng_gc_sp >= enlng_gc_cap) {
     enlng_gc_cap = enlng_gc_cap ? enlng_gc_cap * 2 : 256;
@@ -1256,6 +1514,12 @@ static inline void enlng_gc_mark_val(EnlngVal v) {
       EnlngFunc *fn = (EnlngFunc *)o;
       for (int i = 0; i < fn->ncap; i++)
         enlng_gc_push(fn->caps[i]);
+    } else if (o->kind == ENLNG_OBJ_CELL) {
+      enlng_gc_push(((EnlngCell *)o)->value);
+    } else if (o->kind == ENLNG_OBJ_GEN) {
+      EnlngGen *g = (EnlngGen *)o;
+      enlng_gc_push(g->step_fn);
+      enlng_gc_push(g->state);
     }
   }
 }
@@ -1282,6 +1546,11 @@ static inline void enlng_gc_free_obj(EnlngObj *o) {
     if (junk && b->data && b->cap > 0)
       memset(b->data, 0xDD, b->cap);
     free(b->data);
+  } else if (o->kind == ENLNG_OBJ_TENSOR) {
+    EnlngTensor *t = (EnlngTensor *)o;
+    if (junk && t->raw_alloc)
+      memset(t->data, 0xDD, t->size * (t->dtype == ENLNG_TENSOR_F32 ? sizeof(float) : sizeof(double)));
+    free(t->raw_alloc);
   } else if (junk && o->kind == ENLNG_OBJ_STRING) {
     EnlngStrHdr *h = (EnlngStrHdr *)o;
     memset((char *)(h + 1), 0xDD, (size_t)h->len);
@@ -1304,6 +1573,10 @@ static inline void enlng_gc_sweep(void) {
         alive_bytes += (size_t)((EnlngStrHdr *)o)->cap + 1;
       else if (o->kind == ENLNG_OBJ_BYTES)
         alive_bytes += ((EnlngBytes *)o)->cap;
+      else if (o->kind == ENLNG_OBJ_TENSOR) {
+        EnlngTensor *t = (EnlngTensor *)o;
+        alive_bytes += t->size * (t->dtype == ENLNG_TENSOR_F32 ? sizeof(float) : sizeof(double));
+      }
       link = &o->next;
     } else {
       *link = o->next;
@@ -1349,16 +1622,6 @@ static inline bool enlng_gc_due(void) {
 static EnlngVal enlng_gc_extra[256];
 static int enlng_gc_nextra = 0;
 
-/* --- Native C-codegen shadow-root GC API --- */
-typedef struct EnlngRootFrame {
-  struct EnlngRootFrame *prev;
-  EnlngVal **slots;
-  int count;
-} EnlngRootFrame;
-static ENLNG_TLS EnlngRootFrame *enlng_native_roots = NULL;
-static EnlngVal **enlng_native_globals = NULL;
-static int enlng_native_global_count = 0;
-
 static volatile sig_atomic_t enlng_sig_pending_mask = 0;
 static inline int enlng_sig_dispatch_pending(void);
 static inline void enlng_gc_mark_runtime_roots(void);
@@ -1373,16 +1636,28 @@ static inline void enlng_gc_collect_native(void) {
     enlng_gc_collect_stw();
 }
 
+static inline void enlng_gc_tick(uint32_t *tick) {
+  if (__builtin_expect(enlng_gc_stress != 0, 0) ||
+      __builtin_expect((((*tick)++) & 1023u) == 0u, 0))
+    enlng_gc_collect_native();
+}
+
 /* --- Container Length --- */
 static inline int64_t enlng_count_of(EnlngVal v) {
   if (v.type == ENLNG_VAL_LIST && v.as.l)
     return v.as.l->count;
-  if (v.type == ENLNG_VAL_STRING && v.as.s)
+  if (v.type == ENLNG_VAL_STRING && v.as.s) {
+    EnlngStrHdr *h = enlng_str_hdr(v.as.s);
+    if (h && (h->flags & ENLNG_STR_ASCII))
+      return (int64_t)h->len;
     return enlng_u8_count(v.as.s);
+  }
   if (v.type == ENLNG_VAL_MAP && v.as.m)
     return (int64_t)v.as.m->count;
   if (v.type == ENLNG_VAL_BYTES && v.as.bytes)
     return (int64_t)v.as.bytes->len;
+  if (v.type == ENLNG_VAL_TENSOR && v.as.t)
+    return v.as.t->ndim > 0 ? (int64_t)v.as.t->shape[0] : (int64_t)v.as.t->size;
   return 0;
 }
 
@@ -1422,6 +1697,39 @@ static inline void enlng_list_set(EnlngVal v, int64_t idx, EnlngVal item) {
     }
     v.as.l->items[idx] = item;
   }
+}
+
+static inline bool enlng_list_get_i64_fast(EnlngVal v, int64_t idx, int64_t *out) {
+  if (__builtin_expect(v.type == ENLNG_VAL_LIST && v.as.l != NULL, 1)) {
+    EnlngList *l = v.as.l;
+    if (idx < 0)
+      idx += l->count;
+    if ((uint64_t)idx < (uint64_t)l->count) {
+      EnlngVal it = l->items[idx];
+      if (it.type == ENLNG_VAL_INT) {
+        *out = it.as.i;
+        return true;
+      }
+      if (it.type == ENLNG_VAL_BOOL) {
+        *out = it.as.b ? 1 : 0;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static inline bool enlng_list_set_i64_fast(EnlngVal v, int64_t idx, int64_t val) {
+  if (__builtin_expect(v.type == ENLNG_VAL_LIST && v.as.l != NULL && !v.as.l->frozen, 1)) {
+    EnlngList *l = v.as.l;
+    if (idx < 0)
+      idx += l->count;
+    if ((uint64_t)idx < (uint64_t)l->count) {
+      l->items[idx] = enlng_make_int(val);
+      return true;
+    }
+  }
+  return false;
 }
 
 /* --- Universal Container Get & Set (Handles Lists, Strings, and Maps) --- */
@@ -1620,9 +1928,94 @@ static inline bool enlng_is_truthy(EnlngVal v) {
     return v.as.m && v.as.m->count > 0;
   if (v.type == ENLNG_VAL_BYTES)
     return v.as.bytes && v.as.bytes->len > 0;
-  if (v.type == ENLNG_VAL_FUNC)
+  if (v.type == ENLNG_VAL_FUNC || v.type == ENLNG_VAL_CELL || v.type == ENLNG_VAL_GEN)
     return true;
   return false;
+}
+
+/* --- OOP Operator Overloading Registry --- */
+#define ENLNG_MAX_OOP_OPS 512
+typedef struct {
+  char cls[64];
+  char op[24];
+  EnlngVal fn;
+} EnlngOopOpEntry;
+
+static EnlngOopOpEntry enlng_oop_ops[ENLNG_MAX_OOP_OPS];
+static int enlng_oop_op_count = 0;
+static ENLNG_TLS int enlng_op_depth = 0;
+
+static inline void enlng_gc_mark_oop_roots(void) {
+  for (int i = 0; i < enlng_oop_op_count; i++)
+    enlng_gc_mark_val(enlng_oop_ops[i].fn);
+}
+
+static inline bool enlng_oop_find_op(EnlngVal obj, const char *op, EnlngVal *out_fn) {
+  if (enlng_oop_op_count == 0 || obj.type != ENLNG_VAL_MAP || !obj.as.m ||
+      !obj.as.m->is_instance)
+    return false;
+  EnlngVal cv = enlng_map_get_len(obj, "__class", 7);
+  if (cv.type != ENLNG_VAL_STRING || !cv.as.s)
+    return false;
+  const char *cname = cv.as.s;
+  for (int i = enlng_oop_op_count - 1; i >= 0; i--) {
+    if (strcmp(enlng_oop_ops[i].op, op) == 0 &&
+        strcmp(enlng_oop_ops[i].cls, cname) == 0) {
+      *out_fn = enlng_oop_ops[i].fn;
+      return true;
+    }
+  }
+  return false;
+}
+
+static inline bool enlng_oop_call_op(EnlngVal obj, const char *op, int extra_argc,
+                                     EnlngVal arg1, EnlngVal *out_res) {
+  EnlngVal fn;
+  if (!enlng_oop_find_op(obj, op, &fn))
+    return false;
+  if (!enlng_call_hook)
+    enlng_throw("Cannot invoke operator method without an active execution engine.");
+  if (enlng_op_depth >= 32) {
+    enlng_op_depth = 0;
+    enlng_throw("Operator overload recursion limit exceeded.");
+  }
+  int saved = enlng_op_depth;
+  enlng_op_depth = saved + 1;
+  EnlngVal args[2];
+  args[0] = obj;
+  args[1] = arg1;
+  EnlngVal *_rslots[2] = { &args[0], &args[1] };
+  EnlngRootFrame _rf = { enlng_native_roots, _rslots, 2 };
+  enlng_native_roots = &_rf;
+  EnlngVal r = enlng_call_hook(fn, 1 + extra_argc, args);
+  enlng_native_roots = _rf.prev;
+  enlng_op_depth = saved;
+  *out_res = r;
+  return true;
+}
+
+static inline EnlngVal enlng_builtin___oop_reg_op(EnlngVal cls, EnlngVal op, EnlngVal fn) {
+  if (cls.type != ENLNG_VAL_STRING || !cls.as.s ||
+      op.type != ENLNG_VAL_STRING || !op.as.s ||
+      fn.type != ENLNG_VAL_FUNC)
+    return enlng_make_null();
+  enlng_heap_lock();
+  for (int i = 0; i < enlng_oop_op_count; i++) {
+    if (strcmp(enlng_oop_ops[i].cls, cls.as.s) == 0 &&
+        strcmp(enlng_oop_ops[i].op, op.as.s) == 0) {
+      enlng_oop_ops[i].fn = fn;
+      enlng_heap_unlock();
+      return enlng_make_null();
+    }
+  }
+  if (enlng_oop_op_count < ENLNG_MAX_OOP_OPS) {
+    EnlngOopOpEntry *e = &enlng_oop_ops[enlng_oop_op_count++];
+    snprintf(e->cls, sizeof(e->cls), "%s", cls.as.s);
+    snprintf(e->op, sizeof(e->op), "%s", op.as.s);
+    e->fn = fn;
+  }
+  enlng_heap_unlock();
+  return enlng_make_null();
 }
 
 static inline double enlng_num_d(EnlngVal v);
@@ -1670,6 +2063,10 @@ static inline bool enlng_vals_equal(EnlngVal a, EnlngVal b) {
   if (a.type == ENLNG_VAL_MAP && b.type == ENLNG_VAL_MAP) {
     if (a.as.m == b.as.m)
       return true;
+    EnlngVal op_res;
+    if (a.as.m && a.as.m->is_instance &&
+        enlng_oop_call_op(a, "__eq__", 1, b, &op_res))
+      return enlng_is_truthy(op_res);
     if (!a.as.m || !b.as.m || a.as.m->count != b.as.m->count)
       return false;
     for (int i = 0; i < a.as.m->capacity; i++) {
@@ -1683,6 +2080,12 @@ static inline bool enlng_vals_equal(EnlngVal a, EnlngVal b) {
     }
     return true;
   }
+  if (a.type == ENLNG_VAL_MAP && a.as.m && a.as.m->is_instance &&
+      b.type != ENLNG_VAL_NULL) {
+    EnlngVal op_res;
+    if (enlng_oop_call_op(a, "__eq__", 1, b, &op_res))
+      return enlng_is_truthy(op_res);
+  }
   if (a.type == ENLNG_VAL_BYTES && b.type == ENLNG_VAL_BYTES) {
     if (a.as.bytes == b.as.bytes)
       return true;
@@ -1692,6 +2095,26 @@ static inline bool enlng_vals_equal(EnlngVal a, EnlngVal b) {
       return true;
     return memcmp(a.as.bytes->data, b.as.bytes->data, a.as.bytes->len) == 0;
   }
+  if (a.type == ENLNG_VAL_CELL && b.type == ENLNG_VAL_CELL)
+    return a.as.cell == b.as.cell;
+  if (a.type == ENLNG_VAL_TENSOR && b.type == ENLNG_VAL_TENSOR) {
+    EnlngTensor *ta = a.as.t, *tb = b.as.t;
+    if (ta == tb) return true;
+    if (!ta || !tb || ta->dtype != tb->dtype || ta->ndim != tb->ndim || ta->size != tb->size)
+      return false;
+    for (int d = 0; d < ta->ndim; d++)
+      if (ta->shape[d] != tb->shape[d]) return false;
+    if (ta->dtype == ENLNG_TENSOR_F32) {
+      const float *pa = (const float *)ta->data, *pb = (const float *)tb->data;
+      for (size_t i = 0; i < ta->size; i++) if (pa[i] != pb[i]) return false;
+    } else {
+      const double *pa = (const double *)ta->data, *pb = (const double *)tb->data;
+      for (size_t i = 0; i < ta->size; i++) if (pa[i] != pb[i]) return false;
+    }
+    return true;
+  }
+  if (a.type == ENLNG_VAL_GEN && b.type == ENLNG_VAL_GEN)
+    return a.as.gen == b.as.gen;
   return false;
 }
 
@@ -1711,6 +2134,15 @@ static inline bool enlng_vals_gt(EnlngVal a, EnlngVal b) {
     return a.as.f > (double)b.as.i;
   if (a.type == ENLNG_VAL_STRING && b.type == ENLNG_VAL_STRING)
     return strcmp(a.as.s, b.as.s) > 0;
+  if (a.type == ENLNG_VAL_MAP && a.as.m && a.as.m->is_instance) {
+    EnlngVal op_res;
+    if (enlng_oop_call_op(a, "__gt__", 1, b, &op_res))
+      return enlng_is_truthy(op_res);
+    if (enlng_oop_find_op(a, "__lt__", &op_res)) {
+      if (enlng_oop_call_op(b, "__lt__", 1, a, &op_res))
+        return enlng_is_truthy(op_res);
+    }
+  }
   return false;
 }
 
@@ -1730,14 +2162,29 @@ static inline bool enlng_vals_lt(EnlngVal a, EnlngVal b) {
     return a.as.f < (double)b.as.i;
   if (a.type == ENLNG_VAL_STRING && b.type == ENLNG_VAL_STRING)
     return strcmp(a.as.s, b.as.s) < 0;
+  if (a.type == ENLNG_VAL_MAP && a.as.m && a.as.m->is_instance) {
+    EnlngVal op_res;
+    if (enlng_oop_call_op(a, "__lt__", 1, b, &op_res))
+      return enlng_is_truthy(op_res);
+  }
   return false;
 }
 
 static inline bool enlng_vals_gte(EnlngVal a, EnlngVal b) {
+  if (a.type == ENLNG_VAL_MAP && a.as.m && a.as.m->is_instance) {
+    EnlngVal op_res;
+    if (enlng_oop_call_op(a, "__ge__", 1, b, &op_res))
+      return enlng_is_truthy(op_res);
+  }
   return enlng_vals_gt(a, b) || enlng_vals_equal(a, b);
 }
 
 static inline bool enlng_vals_lte(EnlngVal a, EnlngVal b) {
+  if (a.type == ENLNG_VAL_MAP && a.as.m && a.as.m->is_instance) {
+    EnlngVal op_res;
+    if (enlng_oop_call_op(a, "__le__", 1, b, &op_res))
+      return enlng_is_truthy(op_res);
+  }
   return enlng_vals_lt(a, b) || enlng_vals_equal(a, b);
 }
 
@@ -1841,6 +2288,9 @@ static inline const char *enlng_kind(EnlngVal v) {
   case ENLNG_VAL_MAP: return "a map";
   case ENLNG_VAL_FUNC: return "a function";
   case ENLNG_VAL_BYTES: return "bytes";
+  case ENLNG_VAL_CELL: return "a cell";
+  case ENLNG_VAL_GEN: return "a generator";
+  case ENLNG_VAL_TENSOR: return "a tensor";
   default: return "null";
   }
 }
@@ -1879,6 +2329,9 @@ static inline void enlng_int_overflow(const char *op, int64_t a, int64_t b) {
   enlng_throw(msg);
 }
 
+static inline EnlngVal enlng_tensor_bin_op(char op, EnlngVal a, EnlngVal b);
+static inline EnlngVal enlng_tensor_neg_op(EnlngVal v);
+
 static inline EnlngVal enlng_val_add(EnlngVal a, EnlngVal b) {
   if (a.type == ENLNG_VAL_INT && b.type == ENLNG_VAL_INT) {
     int64_t r;
@@ -1890,6 +2343,21 @@ static inline EnlngVal enlng_val_add(EnlngVal a, EnlngVal b) {
     return enlng_big_op('+', a, b);
   if (enlng_is_num(a) && enlng_is_num(b))
     return enlng_make_float(enlng_num_d(a) + enlng_num_d(b));
+  if ((a.type == ENLNG_VAL_TENSOR || b.type == ENLNG_VAL_TENSOR) &&
+      a.type != ENLNG_VAL_STRING && b.type != ENLNG_VAL_STRING)
+    return enlng_tensor_bin_op('+', a, b);
+  if ((a.type == ENLNG_VAL_STRING || b.type == ENLNG_VAL_STRING)) {
+    if (a.type == ENLNG_VAL_MAP && a.as.m && a.as.m->is_instance) {
+      EnlngVal tmp_res;
+      if (enlng_oop_call_op(a, "__text__", 0, enlng_make_null(), &tmp_res))
+        a = tmp_res;
+    }
+    if (b.type == ENLNG_VAL_MAP && b.as.m && b.as.m->is_instance) {
+      EnlngVal tmp_res;
+      if (enlng_oop_call_op(b, "__text__", 0, enlng_make_null(), &tmp_res))
+        b = tmp_res;
+    }
+  }
   if ((a.type == ENLNG_VAL_STRING || b.type == ENLNG_VAL_STRING) &&
       a.type != ENLNG_VAL_LIST && a.type != ENLNG_VAL_MAP &&
       b.type != ENLNG_VAL_LIST && b.type != ENLNG_VAL_MAP) {
@@ -1919,11 +2387,137 @@ static inline EnlngVal enlng_val_add(EnlngVal a, EnlngVal b) {
     if (lb > 0) memcpy(res.as.s + la, sb, lb);
     return res;
   }
+  {
+    EnlngVal op_res;
+    if (a.type == ENLNG_VAL_MAP && a.as.m && a.as.m->is_instance &&
+        enlng_oop_call_op(a, "__add__", 1, b, &op_res))
+      return op_res;
+    if (b.type == ENLNG_VAL_MAP && b.as.m && b.as.m->is_instance &&
+        enlng_oop_call_op(b, "__add__", 1, a, &op_res))
+      return op_res;
+  }
   enlng_bad_operands("plus", a, b);
   return enlng_make_null();
 }
 
+static inline EnlngVal enlng_builtin_to_text(EnlngVal v);
+
+static inline EnlngVal enlng_str_concat_parts(int n, const EnlngVal *parts,
+                                              unsigned int to_text_mask) {
+  if (n <= 0)
+    return enlng_make_string_len("", 0);
+  const char *sptrs[16];
+  size_t slens[16];
+  char ibufs[16][32];
+  EnlngVal held[16];
+  const char **ptrs = sptrs;
+  size_t *lens = slens;
+  EnlngVal *owned = held;
+  bool dyn = (n > 16);
+  if (dyn) {
+    ptrs = (const char **)malloc(sizeof(char *) * (size_t)n);
+    lens = (size_t *)malloc(sizeof(size_t) * (size_t)n);
+    owned = (EnlngVal *)malloc(sizeof(EnlngVal) * (size_t)n);
+  }
+  EnlngVal *rslots[32];
+  for (int i = 0; i < n && i < 16; i++) {
+    held[i] = parts[i];
+    rslots[i] = &held[i];
+  }
+  EnlngRootFrame rf = { enlng_native_roots, rslots, n <= 16 ? n : 16 };
+  if (!dyn)
+    enlng_native_roots = &rf;
+  size_t total = 0;
+  bool all_ascii = true;
+  for (int i = 0; i < n; i++) {
+    EnlngVal v = dyn ? parts[i] : held[i];
+    bool is_explicit_text = (i < 32) && ((to_text_mask & (1u << (unsigned)i)) != 0);
+    if (!is_explicit_text && v.type == ENLNG_VAL_MAP && v.as.m &&
+        v.as.m->is_instance) {
+      EnlngVal tmp_res;
+      if (enlng_oop_call_op(v, "__text__", 0, enlng_make_null(), &tmp_res))
+        v = tmp_res;
+    }
+    if (!is_explicit_text &&
+        (v.type == ENLNG_VAL_LIST || v.type == ENLNG_VAL_MAP)) {
+      if (!dyn)
+        enlng_native_roots = rf.prev;
+      else {
+        for (int j = 0; j < i; j++) {
+          if (parts[j].type == ENLNG_VAL_INT)
+            free((void *)ptrs[j]);
+        }
+        free(ptrs);
+        free(lens);
+        free(owned);
+      }
+      EnlngVal dummy_str = enlng_make_string_len("", 0);
+      if (i == 0)
+        enlng_bad_operands("plus", v, dummy_str);
+      else
+        enlng_bad_operands("plus", dummy_str, v);
+      return enlng_make_null();
+    }
+    if (v.type == ENLNG_VAL_STRING && v.as.s) {
+      EnlngStrHdr *h = enlng_str_hdr(v.as.s);
+      size_t l = h ? (size_t)h->len : strlen(v.as.s);
+      ptrs[i] = v.as.s;
+      lens[i] = l;
+      if (!h || !(h->flags & ENLNG_STR_ASCII))
+        all_ascii = false;
+    } else if (v.type == ENLNG_VAL_INT) {
+      ptrs[i] = enlng_i64_to_str(v.as.i, dyn ? (char *)malloc(32) : ibufs[i], &lens[i]);
+    } else if (v.type == ENLNG_VAL_BOOL) {
+      ptrs[i] = v.as.b ? "true" : "false";
+      lens[i] = v.as.b ? 4u : 5u;
+    } else if (v.type == ENLNG_VAL_NULL) {
+      if (is_explicit_text) {
+        ptrs[i] = "null";
+        lens[i] = 4u;
+      } else {
+        ptrs[i] = "";
+        lens[i] = 0u;
+      }
+    } else {
+      EnlngVal tv = enlng_builtin_to_text(v);
+      owned[i] = tv;
+      EnlngStrHdr *h = enlng_str_hdr(tv.as.s);
+      ptrs[i] = tv.as.s ? tv.as.s : "";
+      lens[i] = h ? (size_t)h->len : strlen(ptrs[i]);
+      if (!h || !(h->flags & ENLNG_STR_ASCII))
+        all_ascii = false;
+    }
+    total += lens[i];
+  }
+  EnlngVal res = enlng_alloc_string(total);
+  char *w = res.as.s;
+  for (int i = 0; i < n; i++) {
+    if (lens[i] > 0) {
+      memcpy(w, ptrs[i], lens[i]);
+      w += lens[i];
+    }
+    if (dyn && parts[i].type == ENLNG_VAL_INT)
+      free((void *)ptrs[i]);
+  }
+  if (all_ascii)
+    (((EnlngStrHdr *)res.as.s) - 1)->flags = ENLNG_STR_ASCII;
+  if (!dyn)
+    enlng_native_roots = rf.prev;
+  else {
+    free(ptrs);
+    free(lens);
+    free(owned);
+  }
+  return res;
+}
+
 static inline EnlngVal enlng_val_add_self(EnlngVal a, EnlngVal b) {
+  if (a.type == ENLNG_VAL_STRING && a.as.s &&
+      b.type == ENLNG_VAL_MAP && b.as.m && b.as.m->is_instance) {
+    EnlngVal tmp_res;
+    if (enlng_oop_call_op(b, "__text__", 0, enlng_make_null(), &tmp_res))
+      b = tmp_res;
+  }
   if (a.type == ENLNG_VAL_STRING && a.as.s &&
       b.type != ENLNG_VAL_LIST && b.type != ENLNG_VAL_MAP) {
     char buf_b[128];
@@ -1977,11 +2571,28 @@ static inline EnlngVal enlng_val_sub(EnlngVal a, EnlngVal b) {
   }
   if (enlng_is_whole(a) && enlng_is_whole(b))
     return enlng_big_op('-', a, b);
+  if (a.type == ENLNG_VAL_TENSOR || b.type == ENLNG_VAL_TENSOR)
+    return enlng_tensor_bin_op('-', a, b);
   if (!enlng_is_num(a) || !enlng_is_num(b)) {
+    EnlngVal op_res;
+    if (a.type == ENLNG_VAL_MAP && a.as.m && a.as.m->is_instance &&
+        enlng_oop_call_op(a, "__sub__", 1, b, &op_res))
+      return op_res;
     enlng_bad_operands("minus", a, b);
     return enlng_make_null();
   }
   return enlng_make_float(enlng_num_d(a) - enlng_num_d(b));
+}
+
+static inline EnlngVal enlng_val_neg(EnlngVal v) {
+  if (v.type == ENLNG_VAL_TENSOR)
+    return enlng_tensor_neg_op(v);
+  if (v.type == ENLNG_VAL_MAP && v.as.m && v.as.m->is_instance) {
+    EnlngVal op_res;
+    if (enlng_oop_call_op(v, "__neg__", 0, enlng_make_null(), &op_res))
+      return op_res;
+  }
+  return enlng_val_sub(enlng_make_int(0), v);
 }
 
 static inline EnlngVal enlng_val_mul(EnlngVal a, EnlngVal b) {
@@ -1993,6 +2604,8 @@ static inline EnlngVal enlng_val_mul(EnlngVal a, EnlngVal b) {
   }
   if (enlng_is_whole(a) && enlng_is_whole(b))
     return enlng_big_op('*', a, b);
+  if (a.type == ENLNG_VAL_TENSOR || b.type == ENLNG_VAL_TENSOR)
+    return enlng_tensor_bin_op('*', a, b);
   /* text times a whole number repeats the text */
   if ((a.type == ENLNG_VAL_STRING && b.type == ENLNG_VAL_INT) ||
       (a.type == ENLNG_VAL_INT && b.type == ENLNG_VAL_STRING)) {
@@ -2013,6 +2626,13 @@ static inline EnlngVal enlng_val_mul(EnlngVal a, EnlngVal b) {
     return res;
   }
   if (!enlng_is_num(a) || !enlng_is_num(b)) {
+    EnlngVal op_res;
+    if (a.type == ENLNG_VAL_MAP && a.as.m && a.as.m->is_instance &&
+        enlng_oop_call_op(a, "__mul__", 1, b, &op_res))
+      return op_res;
+    if (b.type == ENLNG_VAL_MAP && b.as.m && b.as.m->is_instance &&
+        enlng_oop_call_op(b, "__mul__", 1, a, &op_res))
+      return op_res;
     enlng_bad_operands("times", a, b);
     return enlng_make_null();
   }
@@ -2029,7 +2649,13 @@ static inline void enlng_zero_divisor(EnlngVal a, EnlngVal b, const char *op) {
 }
 
 static inline EnlngVal enlng_val_div(EnlngVal a, EnlngVal b) {
+  if (a.type == ENLNG_VAL_TENSOR || b.type == ENLNG_VAL_TENSOR)
+    return enlng_tensor_bin_op('/', a, b);
   if (!enlng_is_num(a) || !enlng_is_num(b)) {
+    EnlngVal op_res;
+    if (a.type == ENLNG_VAL_MAP && a.as.m && a.as.m->is_instance &&
+        enlng_oop_call_op(a, "__div__", 1, b, &op_res))
+      return op_res;
     enlng_bad_operands("divided by", a, b);
     return enlng_make_null();
   }
@@ -2044,6 +2670,10 @@ static inline EnlngVal enlng_val_div(EnlngVal a, EnlngVal b) {
 
 static inline EnlngVal enlng_val_mod(EnlngVal a, EnlngVal b) {
   if (!enlng_is_num(a) || !enlng_is_num(b)) {
+    EnlngVal op_res;
+    if (a.type == ENLNG_VAL_MAP && a.as.m && a.as.m->is_instance &&
+        enlng_oop_call_op(a, "__mod__", 1, b, &op_res))
+      return op_res;
     enlng_bad_operands("mod", a, b);
     return enlng_make_null();
   }
@@ -2084,7 +2714,14 @@ static inline void enlng_print_val(EnlngVal v) {
     }
     printf("]");
     break;
-  case ENLNG_VAL_MAP:
+  case ENLNG_VAL_MAP: {
+    if (v.as.m && v.as.m->is_instance) {
+      EnlngVal op_res;
+      if (enlng_oop_call_op(v, "__text__", 0, enlng_make_null(), &op_res)) {
+        enlng_print_val(op_res);
+        break;
+      }
+    }
     printf("{");
     if (v.as.m) {
       int shown = 0;
@@ -2101,6 +2738,7 @@ static inline void enlng_print_val(EnlngVal v) {
     }
     printf("}");
     break;
+  }
   case ENLNG_VAL_NULL:
     printf("null");
     break;
@@ -2110,6 +2748,24 @@ static inline void enlng_print_val(EnlngVal v) {
   case ENLNG_VAL_BYTES:
     printf("<bytes len=%lu>",
            (unsigned long)(v.as.bytes ? v.as.bytes->len : 0));
+    break;
+  case ENLNG_VAL_GEN:
+    printf("<generator>");
+    break;
+  case ENLNG_VAL_TENSOR: {
+    EnlngTensor *t = v.as.t;
+    if (!t) { printf("null"); break; }
+    printf("tensor(%s, shape=[", t->dtype == ENLNG_TENSOR_F32 ? "f32" : "f64");
+    for (int d = 0; d < t->ndim; d++)
+      printf("%d%s", t->shape[d], d < t->ndim - 1 ? ", " : "");
+    printf("])");
+    break;
+  }
+  case ENLNG_VAL_CELL:
+    if (v.as.cell)
+      enlng_print_val(v.as.cell->value);
+    else
+      printf("null");
     break;
   }
 }
@@ -2387,6 +3043,13 @@ static inline void enlng_buf_val(EnlngBuf *b, EnlngVal v) {
     enlng_buf_add(b, "]");
     break;
   case ENLNG_VAL_MAP: {
+    if (v.as.m && v.as.m->is_instance) {
+      EnlngVal op_res;
+      if (enlng_oop_call_op(v, "__text__", 0, enlng_make_null(), &op_res)) {
+        enlng_buf_val(b, op_res);
+        break;
+      }
+    }
     enlng_buf_add(b, "{");
     int shown = 0;
     for (int i = 0; v.as.m && i < v.as.m->capacity; i++) {
@@ -2412,6 +3075,28 @@ static inline void enlng_buf_val(EnlngBuf *b, EnlngVal v) {
              (unsigned long)(v.as.bytes ? v.as.bytes->len : 0));
     enlng_buf_add(b, tmp);
     break;
+  case ENLNG_VAL_GEN:
+    enlng_buf_add(b, "<generator>");
+    break;
+  case ENLNG_VAL_TENSOR: {
+    EnlngTensor *t = v.as.t;
+    if (!t) { enlng_buf_add(b, "null"); break; }
+    snprintf(tmp, sizeof(tmp), "tensor(%s, shape=[",
+             t->dtype == ENLNG_TENSOR_F32 ? "f32" : "f64");
+    enlng_buf_add(b, tmp);
+    for (int d = 0; d < t->ndim; d++) {
+      snprintf(tmp, sizeof(tmp), "%d%s", t->shape[d], d < t->ndim - 1 ? ", " : "");
+      enlng_buf_add(b, tmp);
+    }
+    enlng_buf_add(b, "])");
+    break;
+  }
+  case ENLNG_VAL_CELL:
+    if (v.as.cell)
+      enlng_buf_val(b, v.as.cell->value);
+    else
+      enlng_buf_add(b, "null");
+    break;
   default:
     enlng_buf_add(b, "null");
   }
@@ -2420,6 +3105,27 @@ static inline void enlng_buf_val(EnlngBuf *b, EnlngVal v) {
 static inline EnlngVal enlng_builtin_to_text(EnlngVal v) {
   if (v.type == ENLNG_VAL_STRING)
     return v;
+  if (v.type == ENLNG_VAL_INT) {
+    char ibuf[32];
+    size_t ilen = 0;
+    const char *p = enlng_i64_to_str(v.as.i, ibuf, &ilen);
+    EnlngVal r = enlng_alloc_string(ilen);
+    memcpy(r.as.s, p, ilen);
+    (((EnlngStrHdr *)r.as.s) - 1)->flags = ENLNG_STR_ASCII;
+    return r;
+  }
+  if (v.type == ENLNG_VAL_BOOL)
+    return enlng_make_string_len(v.as.b ? "true" : "false", v.as.b ? 4u : 5u);
+  if (v.type == ENLNG_VAL_NULL)
+    return enlng_make_string_len("null", 4u);
+  if (v.type == ENLNG_VAL_MAP && v.as.m && v.as.m->is_instance) {
+    EnlngVal op_res;
+    if (enlng_oop_call_op(v, "__text__", 0, enlng_make_null(), &op_res)) {
+      if (op_res.type == ENLNG_VAL_STRING)
+        return op_res;
+      v = op_res;
+    }
+  }
   EnlngBuf b = {NULL, 0, 0};
   enlng_buf_add(&b, "");
   enlng_buf_val(&b, v);
@@ -3059,6 +3765,8 @@ static inline EnlngVal enlng_builtin_type_of(EnlngVal v) {
   case ENLNG_VAL_MAP: return enlng_make_string("map");
   case ENLNG_VAL_FUNC: return enlng_make_string("function");
   case ENLNG_VAL_BYTES: return enlng_make_string("bytes");
+  case ENLNG_VAL_GEN: return enlng_make_string("generator");
+  case ENLNG_VAL_TENSOR: return enlng_make_string("tensor");
   default: return enlng_make_string("null");
   }
 }
@@ -11139,11 +11847,7 @@ static inline EnlngVal enlng_builtin_read_all_input(void) {
 }
 
 /* --- Sentences of 5.6: power, taking apart, kinds, tests, bytes, network -- */
-
-/* Lets the runtime call a function value (the web server calls the
-   program's function for each request). The interpreter and the generated
-   program each set it. */
-static EnlngVal (*enlng_call_hook)(EnlngVal f, int argc, EnlngVal *a) = NULL;
+/* (enlng_call_hook is forward-defined near enlng_throw) */
 
 /* 2 to the power of 10. Whole numbers give a whole number. */
 static inline EnlngVal enlng_builtin_power(EnlngVal a, EnlngVal b) {
@@ -11341,6 +12045,10 @@ static inline EnlngVal enlng_builtin_is_kind(EnlngVal v, EnlngVal kind) {
     r = v.type == ENLNG_VAL_FUNC;
   } else if (strcmp(k, "bytes") == 0) {
     r = v.type == ENLNG_VAL_BYTES;
+  } else if (strcmp(k, "generator") == 0) {
+    r = v.type == ENLNG_VAL_GEN;
+  } else if (strcmp(k, "tensor") == 0) {
+    r = v.type == ENLNG_VAL_TENSOR;
   }
   return enlng_make_bool(r);
 }
@@ -14907,6 +15615,7 @@ static inline void enlng_gc_mark_http_roots(void);
 static inline void enlng_gc_mark_runtime_roots(void) {
   for (int i = 0; i < enlng_gc_nextra; i++)
     enlng_gc_mark_val(enlng_gc_extra[i]);
+  enlng_gc_mark_oop_roots();
   enlng_gc_mark_ffi_roots();
   enlng_gc_mark_signal_roots();
   enlng_gc_mark_concurrency_roots();
@@ -17388,12 +18097,25 @@ static inline void enlng_conc_init(void) {
 }
 #endif
 
+static inline void enlng_conc_enable_mt(void) {
+#if defined(__GNUC__) || defined(__clang__)
+  __atomic_store_n(&enlng_mt_active, 1, __ATOMIC_RELEASE);
+#else
+  enlng_mt_active = 1;
+#endif
+  enlng_conc_init();
+}
+
 static void enlng_heap_lock(void) {
+  if (!enlng_mt_active)
+    return;
   enlng_conc_init();
   enlng_mtx_lock(&enlng_heap_mtx);
 }
 
 static void enlng_heap_unlock(void) {
+  if (!enlng_mt_active)
+    return;
   enlng_mtx_unlock(&enlng_heap_mtx);
 }
 
@@ -17558,9 +18280,13 @@ static inline void enlng_gc_safepoint(void) {
 #if defined(__EMSCRIPTEN__)
   return;
 #elif defined(__GNUC__) || defined(__clang__)
+  if (__builtin_expect(!enlng_mt_active, 1))
+    return;
   if (__builtin_expect(__atomic_load_n(&enlng_stw_requested, __ATOMIC_RELAXED) != 0, 0))
     enlng_gc_safepoint_slow();
 #else
+  if (!enlng_mt_active)
+    return;
   if (*(volatile int *)&enlng_stw_requested != 0)
     enlng_gc_safepoint_slow();
 #endif
@@ -18455,6 +19181,7 @@ static inline EnlngVal enlng_builtin_spawn_task(EnlngVal fn) {
   enlng_mtx_unlock(&enlng_task_tbl_mtx);
 
   fflush(stdout);
+  enlng_conc_enable_mt();
 #if defined(__EMSCRIPTEN__)
   enlng_task_run(tk);
 #elif defined(_WIN32)
@@ -18715,6 +19442,7 @@ static inline EnlngVal enlng_builtin_run_pool(EnlngVal fns, EnlngVal max_workers
 
   int nw = (int64_t)max_workers_val.as.i > (int64_t)n ? n : (int)max_workers_val.as.i;
   fflush(stdout);
+  enlng_conc_enable_mt();
 #if defined(__EMSCRIPTEN__)
   enlng_pool_run_worker(&pc);
 #elif defined(_WIN32)
@@ -18815,6 +19543,7 @@ static inline EnlngVal enlng_builtin_run_together(EnlngVal fns) {
   }
 
   fflush(stdout);
+  enlng_conc_enable_mt();
 #if defined(__EMSCRIPTEN__)
   for (int i = 0; i < n; i++)
     enlng_together_run(&jobs[i]);
@@ -22377,6 +23106,7 @@ static inline EnlngVal enlng_http_server_start_custom(
     enlng_http_standalone_enter_mt();
   enlng_http_active_servers++;
   enlng_http_unlock();
+  enlng_conc_enable_mt();
 
   bool spawn_ok = false;
 #if defined(_WIN32)
@@ -25483,6 +26213,854 @@ static inline EnlngVal enlng_builtin_http_server_start_tls(EnlngVal srv_val,
 
 #endif /* ENLNG_WAVE2_TLS_INC */
 
+/* --- Wave 3 M1 Builtins: Closure Cells, Generators, Typed Errors --- */
+static inline EnlngVal enlng_builtin___cell_new(EnlngVal v) {
+  enlng_str_mark_shared(v);
+  EnlngCell *c = (EnlngCell *)malloc(sizeof(EnlngCell));
+  if (!c)
+    enlng_out_of_memory(sizeof(EnlngCell));
+  enlng_gc_link_bytes(&c->gc, ENLNG_OBJ_CELL, sizeof(EnlngCell));
+  c->value = v;
+  EnlngVal out;
+  out.type = ENLNG_VAL_CELL;
+  out.as.cell = c;
+  return out;
+}
+
+static inline EnlngVal enlng_builtin___cell_get(EnlngVal c) {
+  if (c.type == ENLNG_VAL_CELL && c.as.cell)
+    return c.as.cell->value;
+  return c;
+}
+
+static inline EnlngVal enlng_builtin___cell_set(EnlngVal c, EnlngVal v) {
+  if (c.type == ENLNG_VAL_CELL && c.as.cell) {
+    enlng_str_mark_shared(v);
+    c.as.cell->value = v;
+    return v;
+  }
+  return v;
+}
+
+static inline EnlngVal enlng_builtin___call_val(EnlngVal fn, EnlngVal args) {
+  if (fn.type != ENLNG_VAL_FUNC || !fn.as.fn) {
+    enlng_not_a_function("function", fn);
+    return enlng_make_null();
+  }
+  if (!enlng_call_hook) {
+    enlng_throw("Cannot call function value without an active execution engine.");
+    return enlng_make_null();
+  }
+  if (args.type == ENLNG_VAL_LIST && args.as.l)
+    return enlng_call_hook(fn, args.as.l->count, args.as.l->items);
+  return enlng_call_hook(fn, 0, NULL);
+}
+
+static inline EnlngVal enlng_builtin___gen_new(EnlngVal step_fn, EnlngVal state) {
+  if (step_fn.type != ENLNG_VAL_FUNC)
+    enlng_not_a_function("generator step", step_fn);
+  enlng_str_mark_shared(state);
+  EnlngGen *g = (EnlngGen *)malloc(sizeof(EnlngGen));
+  if (!g)
+    enlng_out_of_memory(sizeof(EnlngGen));
+  enlng_gc_link_bytes(&g->gc, ENLNG_OBJ_GEN, sizeof(EnlngGen));
+  g->step_fn = step_fn;
+  g->state = state;
+  g->done = false;
+  EnlngVal out;
+  out.type = ENLNG_VAL_GEN;
+  out.as.gen = g;
+  return out;
+}
+
+static inline EnlngVal enlng_builtin_next(EnlngVal g) {
+  if (g.type != ENLNG_VAL_GEN || !g.as.gen)
+    enlng_throw("'next' needs a generator.");
+  EnlngVal out = enlng_make_null();
+  if (!enlng_gen_step(g, &out))
+    return enlng_make_null();
+  return out;
+}
+
+static inline EnlngVal enlng_builtin_gen_done(EnlngVal g) {
+  if (g.type != ENLNG_VAL_GEN || !g.as.gen)
+    return enlng_make_bool(true);
+  return enlng_make_bool(g.as.gen->done);
+}
+
+static inline EnlngVal enlng_builtin___fail_typed(EnlngVal typ, EnlngVal msg) {
+  const char *t = (typ.type == ENLNG_VAL_STRING && typ.as.s && typ.as.s[0])
+                      ? typ.as.s
+                      : "RuntimeError";
+  char mbuf[512];
+  const char *m = enlng_val_to_str_buf(msg, mbuf, sizeof(mbuf));
+  enlng_throw_typed(t, m);
+  return enlng_make_null();
+}
+
+static inline EnlngVal enlng_builtin___rethrow(EnlngVal typ, EnlngVal msg) {
+  const char *t = (typ.type == ENLNG_VAL_STRING && typ.as.s && typ.as.s[0])
+                      ? typ.as.s
+                      : "RuntimeError";
+  char mbuf[512];
+  const char *m = enlng_val_to_str_buf(msg, mbuf, sizeof(mbuf));
+  enlng_rethrow_typed(t, m);
+  return enlng_make_null();
+}
+
+static inline EnlngVal enlng_builtin_error_type(void) {
+  return enlng_make_string(enlng_try_stack.eg_type[0] ? enlng_try_stack.eg_type : "RuntimeError");
+}
+
+static inline void enlng_throw_val(EnlngVal m) {
+  if (m.type == ENLNG_VAL_MAP && m.as.m && m.as.m->is_instance) {
+    EnlngVal cv = enlng_map_get_len(m, "__class", 7);
+    EnlngVal mv = enlng_map_get_len(m, "message", 7);
+    if (mv.type == ENLNG_VAL_NULL)
+      mv = enlng_map_get_len(m, "msg", 3);
+    char buf[512];
+    const char *t = (cv.type == ENLNG_VAL_STRING && cv.as.s && cv.as.s[0])
+                        ? cv.as.s
+                        : "RuntimeError";
+    const char *s = (mv.type != ENLNG_VAL_NULL)
+                        ? enlng_val_to_str_buf(mv, buf, sizeof(buf))
+                        : t;
+    enlng_throw_typed(t, s);
+    return;
+  }
+  char buf[512];
+  enlng_throw(enlng_val_to_str_buf(m, buf, sizeof(buf)));
+}
+
+#define ENLNG_M1_BUILTINS(X)                                                  \
+  X(__cell_new, 1) X(__cell_get, 1) X(__cell_set, 2) X(__call_val, 2)         \
+  X(__gen_new, 2) X(next, 1) X(gen_done, 1) X(__oop_reg_op, 3)                \
+  X(__fail_typed, 2) X(__rethrow, 2) X(error_type, 0)
+
+/* =====================================================================
+ *  M4 Contiguous 32B-Aligned Tensor + Portable SIMD (AVX2 / NEON / Scalar)
+ * ===================================================================== */
+
+static inline EnlngVal enlng_make_tensor_val(EnlngTensor *t) {
+  EnlngVal v;
+  v.type = ENLNG_VAL_TENSOR;
+  v.as.t = t;
+  return v;
+}
+
+static inline EnlngTensor *enlng_tensor_alloc_raw(int dtype, int ndim, const int *shape) {
+  if (ndim <= 0 || ndim > ENLNG_TENSOR_MAX_DIMS)
+    enlng_throw("Tensor dimensions must be between 1 and 8.");
+  size_t total = 1;
+  for (int i = 0; i < ndim; i++) {
+    if (shape[i] < 0)
+      enlng_throw("Tensor shape dimension cannot be negative.");
+    if (shape[i] > 0 && total > ((size_t)-1) / (size_t)shape[i])
+      enlng_throw("Tensor element count overflows size limits.");
+    total *= (size_t)shape[i];
+  }
+  size_t esz = (dtype == ENLNG_TENSOR_F32) ? sizeof(float) : sizeof(double);
+  size_t bytes = total * esz;
+  EnlngTensor *t = (EnlngTensor *)calloc(1, sizeof(EnlngTensor));
+  if (!t)
+    enlng_out_of_memory(sizeof(EnlngTensor));
+  t->raw_alloc = calloc(1, bytes + 64u);
+  if (!t->raw_alloc) {
+    free(t);
+    enlng_out_of_memory(bytes + 64u);
+  }
+  t->data = (void *)(((uintptr_t)t->raw_alloc + 31u) & ~(uintptr_t)31u);
+  t->dtype = dtype;
+  t->ndim = ndim;
+  t->size = total;
+  int st = 1;
+  for (int i = ndim - 1; i >= 0; i--) {
+    t->shape[i] = shape[i];
+    t->strides[i] = st;
+    st *= (shape[i] > 0 ? shape[i] : 1);
+  }
+  enlng_gc_link_bytes(&t->gc, ENLNG_OBJ_TENSOR, bytes);
+  return t;
+}
+
+static inline EnlngTensor *enlng_need_tensor(const char *fn, EnlngVal v) {
+  if (v.type == ENLNG_VAL_TENSOR && v.as.t)
+    return v.as.t;
+  char msg[200];
+  snprintf(msg, sizeof(msg), "'%s' needs a tensor, but got %s.", fn, enlng_kind(v));
+  enlng_throw(msg);
+  return NULL;
+}
+
+static inline void enlng_tensor_parse_shape(const char *fn, EnlngVal sv, int *ndim_out, int *shape_out) {
+  if (sv.type == ENLNG_VAL_INT) {
+    if (sv.as.i < 0) enlng_throw("Tensor dimension cannot be negative.");
+    *ndim_out = 1;
+    shape_out[0] = (int)sv.as.i;
+    return;
+  }
+  if (sv.type != ENLNG_VAL_LIST || !sv.as.l || sv.as.l->count <= 0 ||
+      sv.as.l->count > ENLNG_TENSOR_MAX_DIMS) {
+    char msg[200];
+    snprintf(msg, sizeof(msg), "'%s' needs a shape list of 1..8 dimensions.", fn);
+    enlng_throw(msg);
+  }
+  *ndim_out = sv.as.l->count;
+  for (int i = 0; i < sv.as.l->count; i++) {
+    int64_t d = enlng_need_whole(fn, sv.as.l->items[i]);
+    if (d < 0 || d > 2147483647LL)
+      enlng_throw("Tensor shape dimension is out of range.");
+    shape_out[i] = (int)d;
+  }
+}
+
+/* --- SIMD Kernels (f64 / f32) --- */
+static inline void enlng_simd_bin_f64(char op, const double *a, const double *b, double *out, size_t n) {
+  size_t i = 0;
+#if defined(__AVX2__)
+  for (; i + 4 <= n; i += 4) {
+    __m256d va = _mm256_loadu_pd(a + i);
+    __m256d vb = _mm256_loadu_pd(b + i);
+    __m256d vr = (op == '+') ? _mm256_add_pd(va, vb) :
+                 (op == '-') ? _mm256_sub_pd(va, vb) :
+                 (op == '*') ? _mm256_mul_pd(va, vb) :
+                               _mm256_div_pd(va, vb);
+    _mm256_storeu_pd(out + i, vr);
+  }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+  for (; i + 2 <= n; i += 2) {
+    float64x2_t va = vld1q_f64(a + i);
+    float64x2_t vb = vld1q_f64(b + i);
+    float64x2_t vr = (op == '+') ? vaddq_f64(va, vb) :
+                     (op == '-') ? vsubq_f64(va, vb) :
+                     (op == '*') ? vmulq_f64(va, vb) :
+                                   vdivq_f64(va, vb);
+    vst1q_f64(out + i, vr);
+  }
+#endif
+  for (; i < n; i++) {
+    out[i] = (op == '+') ? (a[i] + b[i]) :
+             (op == '-') ? (a[i] - b[i]) :
+             (op == '*') ? (a[i] * b[i]) : (a[i] / b[i]);
+  }
+}
+
+static inline void enlng_simd_bin_f32(char op, const float *a, const float *b, float *out, size_t n) {
+  size_t i = 0;
+#if defined(__AVX2__)
+  for (; i + 8 <= n; i += 8) {
+    __m256 va = _mm256_loadu_ps(a + i);
+    __m256 vb = _mm256_loadu_ps(b + i);
+    __m256 vr = (op == '+') ? _mm256_add_ps(va, vb) :
+                (op == '-') ? _mm256_sub_ps(va, vb) :
+                (op == '*') ? _mm256_mul_ps(va, vb) :
+                              _mm256_div_ps(va, vb);
+    _mm256_storeu_ps(out + i, vr);
+  }
+#elif defined(__ARM_NEON)
+  for (; i + 4 <= n; i += 4) {
+    float32x4_t va = vld1q_f32(a + i);
+    float32x4_t vb = vld1q_f32(b + i);
+    float32x4_t vr = (op == '+') ? vaddq_f32(va, vb) :
+                     (op == '-') ? vsubq_f32(va, vb) :
+                     (op == '*') ? vmulq_f32(va, vb) :
+                                   vdivq_f32(va, vb);
+    vst1q_f32(out + i, vr);
+  }
+#endif
+  for (; i < n; i++) {
+    out[i] = (op == '+') ? (a[i] + b[i]) :
+             (op == '-') ? (a[i] - b[i]) :
+             (op == '*') ? (a[i] * b[i]) : (a[i] / b[i]);
+  }
+}
+
+static inline void enlng_simd_scalar_f64(char op, const double *a, double s, double *out, size_t n, bool s_left) {
+  size_t i = 0;
+#if defined(__AVX2__)
+  if (!s_left && (op == '+' || op == '-' || op == '*' || op == '/')) {
+    __m256d vs = _mm256_set1_pd(s);
+    for (; i + 4 <= n; i += 4) {
+      __m256d va = _mm256_loadu_pd(a + i);
+      __m256d vr = (op == '+') ? _mm256_add_pd(va, vs) :
+                   (op == '-') ? _mm256_sub_pd(va, vs) :
+                   (op == '*') ? _mm256_mul_pd(va, vs) :
+                                 _mm256_div_pd(va, vs);
+      _mm256_storeu_pd(out + i, vr);
+    }
+  }
+#endif
+  for (; i < n; i++) {
+    double l = s_left ? s : a[i], r = s_left ? a[i] : s;
+    out[i] = (op == '+') ? (l + r) : (op == '-') ? (l - r) : (op == '*') ? (l * r) : (l / r);
+  }
+}
+
+static inline void enlng_simd_scalar_f32(char op, const float *a, float s, float *out, size_t n, bool s_left) {
+  size_t i = 0;
+#if defined(__AVX2__)
+  if (!s_left && (op == '+' || op == '-' || op == '*' || op == '/')) {
+    __m256 vs = _mm256_set1_ps(s);
+    for (; i + 8 <= n; i += 8) {
+      __m256 va = _mm256_loadu_ps(a + i);
+      __m256 vr = (op == '+') ? _mm256_add_ps(va, vs) :
+                  (op == '-') ? _mm256_sub_ps(va, vs) :
+                  (op == '*') ? _mm256_mul_ps(va, vs) :
+                                _mm256_div_ps(va, vs);
+      _mm256_storeu_ps(out + i, vr);
+    }
+  }
+#elif defined(__ARM_NEON)
+  if (!s_left && (op == '+' || op == '-' || op == '*')) {
+    float32x4_t vs = vdupq_n_f32(s);
+    for (; i + 4 <= n; i += 4) {
+      float32x4_t va = vld1q_f32(a + i);
+      float32x4_t vr = (op == '+') ? vaddq_f32(va, vs) :
+                       (op == '-') ? vsubq_f32(va, vs) : vmulq_f32(va, vs);
+      vst1q_f32(out + i, vr);
+    }
+  }
+#endif
+  for (; i < n; i++) {
+    float l = s_left ? s : a[i], r = s_left ? a[i] : s;
+    out[i] = (op == '+') ? (l + r) : (op == '-') ? (l - r) : (op == '*') ? (l * r) : (l / r);
+  }
+}
+
+static inline double enlng_simd_dot_f64(const double *a, const double *b, size_t n) {
+  double acc = 0.0;
+  size_t i = 0;
+#if defined(__AVX2__)
+  __m256d vacc = _mm256_setzero_pd();
+  for (; i + 4 <= n; i += 4) {
+    __m256d va = _mm256_loadu_pd(a + i);
+    __m256d vb = _mm256_loadu_pd(b + i);
+    vacc = _mm256_add_pd(vacc, _mm256_mul_pd(va, vb));
+  }
+  double tmp[4];
+  _mm256_storeu_pd(tmp, vacc);
+  acc = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+  float64x2_t vacc = vdupq_n_f64(0.0);
+  for (; i + 2 <= n; i += 2)
+    vacc = vaddq_f64(vacc, vmulq_f64(vld1q_f64(a + i), vld1q_f64(b + i)));
+  acc = vgetq_lane_f64(vacc, 0) + vgetq_lane_f64(vacc, 1);
+#endif
+  for (; i < n; i++)
+    acc += a[i] * b[i];
+  return acc;
+}
+
+static inline double enlng_simd_dot_f32(const float *a, const float *b, size_t n) {
+  double acc = 0.0;
+  size_t i = 0;
+#if defined(__AVX2__)
+  __m256 vacc = _mm256_setzero_ps();
+  for (; i + 8 <= n; i += 8) {
+    __m256 va = _mm256_loadu_ps(a + i);
+    __m256 vb = _mm256_loadu_ps(b + i);
+    vacc = _mm256_add_ps(vacc, _mm256_mul_ps(va, vb));
+  }
+  float tmp[8];
+  _mm256_storeu_ps(tmp, vacc);
+  for (int j = 0; j < 8; j++) acc += (double)tmp[j];
+#elif defined(__ARM_NEON)
+  float32x4_t vacc = vdupq_n_f32(0.0f);
+  for (; i + 4 <= n; i += 4)
+    vacc = vaddq_f32(vacc, vmulq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
+  float tmp[4];
+  vst1q_f32(tmp, vacc);
+  for (int j = 0; j < 4; j++) acc += (double)tmp[j];
+#endif
+  for (; i < n; i++)
+    acc += (double)a[i] * (double)b[i];
+  return acc;
+}
+
+static inline EnlngVal enlng_tensor_bin_op(char op, EnlngVal av, EnlngVal bv) {
+  if (av.type == ENLNG_VAL_TENSOR && bv.type == ENLNG_VAL_TENSOR) {
+    EnlngTensor *ta = av.as.t, *tb = bv.as.t;
+    if (!ta || !tb || ta->dtype != tb->dtype || ta->ndim != tb->ndim || ta->size != tb->size)
+      enlng_throw("Tensor shapes and dtypes must match for element-wise operation.");
+    for (int d = 0; d < ta->ndim; d++)
+      if (ta->shape[d] != tb->shape[d])
+        enlng_throw("Tensor shapes must match for element-wise operation.");
+    EnlngTensor *out = enlng_tensor_alloc_raw(ta->dtype, ta->ndim, ta->shape);
+    if (ta->dtype == ENLNG_TENSOR_F32)
+      enlng_simd_bin_f32(op, (const float *)ta->data, (const float *)tb->data, (float *)out->data, ta->size);
+    else
+      enlng_simd_bin_f64(op, (const double *)ta->data, (const double *)tb->data, (double *)out->data, ta->size);
+    return enlng_make_tensor_val(out);
+  }
+  if (av.type == ENLNG_VAL_TENSOR && enlng_is_num(bv)) {
+    EnlngTensor *ta = av.as.t;
+    double s = enlng_num_d(bv);
+    if (op == '/' && s == 0.0) enlng_throw("Cannot divide tensor by zero.");
+    EnlngTensor *out = enlng_tensor_alloc_raw(ta->dtype, ta->ndim, ta->shape);
+    if (ta->dtype == ENLNG_TENSOR_F32)
+      enlng_simd_scalar_f32(op, (const float *)ta->data, (float)s, (float *)out->data, ta->size, false);
+    else
+      enlng_simd_scalar_f64(op, (const double *)ta->data, s, (double *)out->data, ta->size, false);
+    return enlng_make_tensor_val(out);
+  }
+  if (bv.type == ENLNG_VAL_TENSOR && enlng_is_num(av)) {
+    EnlngTensor *tb = bv.as.t;
+    double s = enlng_num_d(av);
+    EnlngTensor *out = enlng_tensor_alloc_raw(tb->dtype, tb->ndim, tb->shape);
+    if (tb->dtype == ENLNG_TENSOR_F32)
+      enlng_simd_scalar_f32(op, (const float *)tb->data, (float)s, (float *)out->data, tb->size, true);
+    else
+      enlng_simd_scalar_f64(op, (const double *)tb->data, s, (double *)out->data, tb->size, true);
+    return enlng_make_tensor_val(out);
+  }
+  enlng_bad_operands("tensor op", av, bv);
+  return enlng_make_null();
+}
+
+static inline EnlngVal enlng_tensor_neg_op(EnlngVal v) {
+  EnlngTensor *t = enlng_need_tensor("-", v);
+  EnlngTensor *out = enlng_tensor_alloc_raw(t->dtype, t->ndim, t->shape);
+  if (t->dtype == ENLNG_TENSOR_F32) {
+    enlng_simd_scalar_f32('*', (const float *)t->data, -1.0f, (float *)out->data, t->size, false);
+  } else {
+    enlng_simd_scalar_f64('*', (const double *)t->data, -1.0, (double *)out->data, t->size, false);
+  }
+  return enlng_make_tensor_val(out);
+}
+
+static inline void enlng_tensor_infer_list_shape(EnlngVal v, int depth, int *ndim, int *shape) {
+  if (v.type != ENLNG_VAL_LIST || !v.as.l) {
+    if (*ndim == 0) *ndim = depth;
+    else if (*ndim != depth)
+      enlng_throw("Nested list must be rectangular to build a tensor.");
+    return;
+  }
+  if (depth >= ENLNG_TENSOR_MAX_DIMS)
+    enlng_throw("Tensor exceeds maximum supported 8 dimensions.");
+  int cnt = v.as.l->count;
+  if (shape[depth] < 0) shape[depth] = cnt;
+  else if (shape[depth] != cnt)
+    enlng_throw("Nested list must have uniform row lengths to build a tensor.");
+  if (cnt == 0) {
+    if (*ndim == 0) *ndim = depth + 1;
+    return;
+  }
+  for (int i = 0; i < cnt; i++)
+    enlng_tensor_infer_list_shape(v.as.l->items[i], depth + 1, ndim, shape);
+}
+
+static inline void enlng_tensor_fill_from_list(EnlngVal v, int dtype, void *data, size_t *pos) {
+  if (v.type != ENLNG_VAL_LIST || !v.as.l) {
+    double val = enlng_need_num("tensor", v);
+    if (dtype == ENLNG_TENSOR_F32) ((float *)data)[(*pos)++] = (float)val;
+    else ((double *)data)[(*pos)++] = val;
+    return;
+  }
+  for (int i = 0; i < v.as.l->count; i++)
+    enlng_tensor_fill_from_list(v.as.l->items[i], dtype, data, pos);
+}
+
+static inline EnlngVal enlng_tensor_from_data(EnlngVal listv, int dtype) {
+  if (listv.type != ENLNG_VAL_LIST || !listv.as.l)
+    enlng_throw("'tensor' needs a list or nested list of numbers.");
+  int shape[ENLNG_TENSOR_MAX_DIMS];
+  for (int i = 0; i < ENLNG_TENSOR_MAX_DIMS; i++) shape[i] = -1;
+  int ndim = 0;
+  enlng_tensor_infer_list_shape(listv, 0, &ndim, shape);
+  if (ndim <= 0) { ndim = 1; shape[0] = 0; }
+  EnlngTensor *t = enlng_tensor_alloc_raw(dtype, ndim, shape);
+  size_t pos = 0;
+  enlng_tensor_fill_from_list(listv, dtype, t->data, &pos);
+  return enlng_make_tensor_val(t);
+}
+
+static inline EnlngVal enlng_builtin_tensor(EnlngVal listv) {
+  return enlng_tensor_from_data(listv, ENLNG_TENSOR_F64);
+}
+static inline EnlngVal enlng_builtin_tensor_f32(EnlngVal listv) {
+  return enlng_tensor_from_data(listv, ENLNG_TENSOR_F32);
+}
+static inline EnlngVal enlng_builtin_tensor_zeros(EnlngVal sv) {
+  int ndim = 0, shape[ENLNG_TENSOR_MAX_DIMS];
+  enlng_tensor_parse_shape("tensor_zeros", sv, &ndim, shape);
+  return enlng_make_tensor_val(enlng_tensor_alloc_raw(ENLNG_TENSOR_F64, ndim, shape));
+}
+static inline EnlngVal enlng_builtin_tensor_full(EnlngVal sv, EnlngVal fill) {
+  int ndim = 0, shape[ENLNG_TENSOR_MAX_DIMS];
+  enlng_tensor_parse_shape("tensor_full", sv, &ndim, shape);
+  double val = enlng_need_num("tensor_full", fill);
+  EnlngTensor *t = enlng_tensor_alloc_raw(ENLNG_TENSOR_F64, ndim, shape);
+  double *d = (double *)t->data;
+  for (size_t i = 0; i < t->size; i++) d[i] = val;
+  return enlng_make_tensor_val(t);
+}
+static inline EnlngVal enlng_builtin_tensor_ones(EnlngVal sv) {
+  return enlng_builtin_tensor_full(sv, enlng_make_float(1.0));
+}
+static inline EnlngVal enlng_builtin_tensor_arange(EnlngVal startv, EnlngVal stopv, EnlngVal stepv) {
+  double st = enlng_need_num("tensor_arange", startv);
+  double sp = enlng_need_num("tensor_arange", stopv);
+  double d = (stepv.type == ENLNG_VAL_NULL) ? 1.0 : enlng_need_num("tensor_arange", stepv);
+  if (d == 0.0) enlng_throw("'tensor_arange' step cannot be 0.");
+  size_t n = 0;
+  if ((d > 0.0 && sp > st) || (d < 0.0 && sp < st))
+    n = (size_t)ceil((sp - st) / d - 1e-12);
+  int shape[1] = {(int)n};
+  EnlngTensor *t = enlng_tensor_alloc_raw(ENLNG_TENSOR_F64, 1, shape);
+  double *out = (double *)t->data;
+  for (size_t i = 0; i < n; i++) out[i] = st + (double)i * d;
+  return enlng_make_tensor_val(t);
+}
+static inline EnlngVal enlng_builtin_tensor_linspace(EnlngVal startv, EnlngVal stopv, EnlngVal nv) {
+  double st = enlng_need_num("tensor_linspace", startv);
+  double sp = enlng_need_num("tensor_linspace", stopv);
+  int64_t n = enlng_need_whole("tensor_linspace", nv);
+  if (n < 0) enlng_throw("'tensor_linspace' count cannot be negative.");
+  int shape[1] = {(int)n};
+  EnlngTensor *t = enlng_tensor_alloc_raw(ENLNG_TENSOR_F64, 1, shape);
+  double *out = (double *)t->data;
+  if (n == 1) out[0] = st;
+  else if (n > 1) {
+    double step = (sp - st) / (double)(n - 1);
+    for (int64_t i = 0; i < n; i++) out[i] = (i == n - 1) ? sp : st + (double)i * step;
+  }
+  return enlng_make_tensor_val(t);
+}
+static inline EnlngVal enlng_builtin_tensor_eye(EnlngVal nv) {
+  int64_t n = enlng_need_whole("tensor_eye", nv);
+  if (n < 0) enlng_throw("'tensor_eye' size cannot be negative.");
+  int shape[2] = {(int)n, (int)n};
+  EnlngTensor *t = enlng_tensor_alloc_raw(ENLNG_TENSOR_F64, 2, shape);
+  double *out = (double *)t->data;
+  for (int64_t i = 0; i < n; i++) out[(size_t)i * (size_t)n + (size_t)i] = 1.0;
+  return enlng_make_tensor_val(t);
+}
+static inline EnlngVal enlng_builtin_tensor_shape(EnlngVal tv) {
+  EnlngTensor *t = enlng_need_tensor("tensor_shape", tv);
+  EnlngList *l = enlng_list_create();
+  for (int i = 0; i < t->ndim; i++) enlng_list_push(l, enlng_make_int(t->shape[i]));
+  return enlng_make_list(l);
+}
+static inline EnlngVal enlng_builtin_tensor_ndim(EnlngVal tv) {
+  return enlng_make_int(enlng_need_tensor("tensor_ndim", tv)->ndim);
+}
+static inline EnlngVal enlng_builtin_tensor_size(EnlngVal tv) {
+  return enlng_make_int((int64_t)enlng_need_tensor("tensor_size", tv)->size);
+}
+static inline EnlngVal enlng_builtin_tensor_dtype(EnlngVal tv) {
+  EnlngTensor *t = enlng_need_tensor("tensor_dtype", tv);
+  return enlng_make_string(t->dtype == ENLNG_TENSOR_F32 ? "f32" : "f64");
+}
+static inline EnlngVal enlng_builtin_tensor_reshape(EnlngVal tv, EnlngVal sv) {
+  EnlngTensor *t = enlng_need_tensor("tensor_reshape", tv);
+  if (sv.type != ENLNG_VAL_LIST || !sv.as.l || sv.as.l->count <= 0 ||
+      sv.as.l->count > ENLNG_TENSOR_MAX_DIMS)
+    enlng_throw("'tensor_reshape' needs a shape list of 1..8 dimensions.");
+  int shape[ENLNG_TENSOR_MAX_DIMS];
+  int nd = sv.as.l->count, neg_at = -1;
+  size_t known = 1;
+  for (int i = 0; i < nd; i++) {
+    int64_t d = enlng_need_whole("tensor_reshape", sv.as.l->items[i]);
+    if (d == -1) {
+      if (neg_at >= 0) enlng_throw("'tensor_reshape' allows at most one -1 dimension.");
+      neg_at = i;
+      shape[i] = 0;
+    } else if (d < 0) {
+      enlng_throw("'tensor_reshape' dimensions must be positive or -1.");
+    } else {
+      shape[i] = (int)d;
+      known *= (size_t)d;
+    }
+  }
+  if (neg_at >= 0) {
+    if (known == 0 || (t->size % known) != 0)
+      enlng_throw("'tensor_reshape' cannot infer -1 dimension for total element count.");
+    shape[neg_at] = (int)(t->size / known);
+  }
+  size_t total = 1;
+  for (int i = 0; i < nd; i++) total *= (size_t)shape[i];
+  if (total != t->size)
+    enlng_throw("'tensor_reshape' total elements must equal original tensor size.");
+  EnlngTensor *out = enlng_tensor_alloc_raw(t->dtype, nd, shape);
+  size_t bytes = t->size * (t->dtype == ENLNG_TENSOR_F32 ? sizeof(float) : sizeof(double));
+  if (bytes > 0) memcpy(out->data, t->data, bytes);
+  return enlng_make_tensor_val(out);
+}
+static inline EnlngVal enlng_builtin_tensor_transpose(EnlngVal tv) {
+  EnlngTensor *t = enlng_need_tensor("tensor_transpose", tv);
+  if (t->ndim == 1) {
+    EnlngTensor *out = enlng_tensor_alloc_raw(t->dtype, 1, t->shape);
+    size_t bytes = t->size * (t->dtype == ENLNG_TENSOR_F32 ? sizeof(float) : sizeof(double));
+    if (bytes > 0) memcpy(out->data, t->data, bytes);
+    return enlng_make_tensor_val(out);
+  }
+  int nshape[ENLNG_TENSOR_MAX_DIMS];
+  for (int d = 0; d < t->ndim; d++) nshape[d] = t->shape[t->ndim - 1 - d];
+  EnlngTensor *out = enlng_tensor_alloc_raw(t->dtype, t->ndim, nshape);
+  if (t->ndim == 2) {
+    int R = t->shape[0], C = t->shape[1];
+    if (t->dtype == ENLNG_TENSOR_F32) {
+      const float *src = (const float *)t->data; float *dst = (float *)out->data;
+      for (int r = 0; r < R; r++) for (int c = 0; c < C; c++) dst[(size_t)c * (size_t)R + (size_t)r] = src[(size_t)r * (size_t)C + (size_t)c];
+    } else {
+      const double *src = (const double *)t->data; double *dst = (double *)out->data;
+      for (int r = 0; r < R; r++) for (int c = 0; c < C; c++) dst[(size_t)c * (size_t)R + (size_t)r] = src[(size_t)r * (size_t)C + (size_t)c];
+    }
+    return enlng_make_tensor_val(out);
+  }
+  for (size_t idx = 0; idx < out->size; idx++) {
+    size_t rem = idx, src_idx = 0;
+    for (int d = 0; d < out->ndim; d++) {
+      size_t coord = rem / (size_t)out->strides[d];
+      rem %= (size_t)out->strides[d];
+      src_idx += coord * (size_t)t->strides[t->ndim - 1 - d];
+    }
+    if (t->dtype == ENLNG_TENSOR_F32) ((float *)out->data)[idx] = ((const float *)t->data)[src_idx];
+    else ((double *)out->data)[idx] = ((const double *)t->data)[src_idx];
+  }
+  return enlng_make_tensor_val(out);
+}
+static inline size_t enlng_tensor_flat_index(const char *fn, EnlngTensor *t, EnlngVal idxv) {
+  if (idxv.type == ENLNG_VAL_INT) {
+    int64_t idx = idxv.as.i;
+    if (idx < 0) idx += (int64_t)t->size;
+    if (idx < 0 || (size_t)idx >= t->size) enlng_throw("Tensor index out of range.");
+    return (size_t)idx;
+  }
+  if (idxv.type == ENLNG_VAL_LIST && idxv.as.l) {
+    if (idxv.as.l->count != t->ndim)
+      enlng_throw("Coordinate list length does not match tensor dimensions.");
+    size_t flat = 0;
+    for (int d = 0; d < t->ndim; d++) {
+      int64_t c = enlng_need_whole(fn, idxv.as.l->items[d]);
+      if (c < 0) c += t->shape[d];
+      if (c < 0 || c >= t->shape[d]) enlng_throw("Tensor coordinate index out of range.");
+      flat += (size_t)c * (size_t)t->strides[d];
+    }
+    return flat;
+  }
+  enlng_throw("Tensor index must be a whole number or list of coordinates.");
+  return 0;
+}
+static inline EnlngVal enlng_builtin_tensor_get(EnlngVal tv, EnlngVal idxv) {
+  EnlngTensor *t = enlng_need_tensor("tensor_get", tv);
+  size_t flat = enlng_tensor_flat_index("tensor_get", t, idxv);
+  double val = (t->dtype == ENLNG_TENSOR_F32) ? (double)((const float *)t->data)[flat]
+                                              : ((const double *)t->data)[flat];
+  return enlng_make_float(val);
+}
+static inline EnlngVal enlng_builtin_tensor_set(EnlngVal tv, EnlngVal idxv, EnlngVal val) {
+  EnlngTensor *t = enlng_need_tensor("tensor_set", tv);
+  if (t->frozen) enlng_frozen_refuse();
+  size_t flat = enlng_tensor_flat_index("tensor_set", t, idxv);
+  double dv = enlng_need_num("tensor_set", val);
+  if (t->dtype == ENLNG_TENSOR_F32) ((float *)t->data)[flat] = (float)dv;
+  else ((double *)t->data)[flat] = dv;
+  return val;
+}
+static inline EnlngVal enlng_tensor_to_list_rec(const EnlngTensor *t, int dim, size_t offset) {
+  EnlngList *l = enlng_list_create();
+  if (dim == t->ndim - 1) {
+    for (int i = 0; i < t->shape[dim]; i++) {
+      double v = (t->dtype == ENLNG_TENSOR_F32)
+                     ? (double)((const float *)t->data)[offset + (size_t)i]
+                     : ((const double *)t->data)[offset + (size_t)i];
+      enlng_list_push(l, enlng_make_float(v));
+    }
+  } else {
+    for (int i = 0; i < t->shape[dim]; i++)
+      enlng_list_push(l, enlng_tensor_to_list_rec(t, dim + 1, offset + (size_t)i * (size_t)t->strides[dim]));
+  }
+  return enlng_make_list(l);
+}
+static inline EnlngVal enlng_builtin_tensor_to_list(EnlngVal tv) {
+  EnlngTensor *t = enlng_need_tensor("tensor_to_list", tv);
+  if (t->size == 0) return enlng_make_list(enlng_list_create());
+  return enlng_tensor_to_list_rec(t, 0, 0);
+}
+static inline EnlngVal enlng_builtin_tensor_add(EnlngVal a, EnlngVal b) { return enlng_tensor_bin_op('+', a, b); }
+static inline EnlngVal enlng_builtin_tensor_sub(EnlngVal a, EnlngVal b) { return enlng_tensor_bin_op('-', a, b); }
+static inline EnlngVal enlng_builtin_tensor_mul(EnlngVal a, EnlngVal b) { return enlng_tensor_bin_op('*', a, b); }
+static inline EnlngVal enlng_builtin_tensor_div(EnlngVal a, EnlngVal b) { return enlng_tensor_bin_op('/', a, b); }
+static inline EnlngVal enlng_builtin_tensor_scale(EnlngVal a, EnlngVal s) { return enlng_tensor_bin_op('*', a, s); }
+static inline EnlngVal enlng_builtin_tensor_dot(EnlngVal av, EnlngVal bv) {
+  EnlngTensor *ta = enlng_need_tensor("tensor_dot", av);
+  EnlngTensor *tb = enlng_need_tensor("tensor_dot", bv);
+  if (ta->dtype != tb->dtype || ta->size != tb->size)
+    enlng_throw("'tensor_dot' requires tensors with matching dtype and equal size.");
+  double r = (ta->dtype == ENLNG_TENSOR_F32)
+                 ? enlng_simd_dot_f32((const float *)ta->data, (const float *)tb->data, ta->size)
+                 : enlng_simd_dot_f64((const double *)ta->data, (const double *)tb->data, ta->size);
+  return enlng_make_float(r);
+}
+static inline EnlngVal enlng_builtin_tensor_matmul(EnlngVal av, EnlngVal bv) {
+  EnlngTensor *ta = enlng_need_tensor("tensor_matmul", av);
+  EnlngTensor *tb = enlng_need_tensor("tensor_matmul", bv);
+  if (ta->dtype != tb->dtype)
+    enlng_throw("'tensor_matmul' requires matching dtypes.");
+  if (ta->ndim == 1 && tb->ndim == 1)
+    return enlng_builtin_tensor_dot(av, bv);
+  if (ta->ndim == 2 && tb->ndim == 1) {
+    int M = ta->shape[0], K = ta->shape[1];
+    if (K != tb->shape[0]) enlng_throw("'tensor_matmul' inner dimensions do not match.");
+    int oshape[1] = {M};
+    EnlngTensor *out = enlng_tensor_alloc_raw(ta->dtype, 1, oshape);
+    for (int i = 0; i < M; i++) {
+      if (ta->dtype == ENLNG_TENSOR_F32)
+        ((float *)out->data)[i] = (float)enlng_simd_dot_f32((const float *)ta->data + (size_t)i * (size_t)K, (const float *)tb->data, (size_t)K);
+      else
+        ((double *)out->data)[i] = enlng_simd_dot_f64((const double *)ta->data + (size_t)i * (size_t)K, (const double *)tb->data, (size_t)K);
+    }
+    return enlng_make_tensor_val(out);
+  }
+  if (ta->ndim != 2 || tb->ndim != 2 || ta->shape[1] != tb->shape[0])
+    enlng_throw("'tensor_matmul' requires compatible 2D shapes [M,K] and [K,N].");
+  int M = ta->shape[0], K = ta->shape[1], N = tb->shape[1];
+  int oshape[2] = {M, N};
+  EnlngTensor *out = enlng_tensor_alloc_raw(ta->dtype, 2, oshape);
+  if (ta->dtype == ENLNG_TENSOR_F32) {
+    const float *A = (const float *)ta->data, *B = (const float *)tb->data;
+    float *C = (float *)out->data;
+    for (int i = 0; i < M; i++) {
+      for (int k = 0; k < K; k++) {
+        float aik = A[(size_t)i * (size_t)K + (size_t)k];
+        const float *bk = B + (size_t)k * (size_t)N;
+        float *ci = C + (size_t)i * (size_t)N;
+        int j = 0;
+#if defined(__AVX2__)
+        __m256 va = _mm256_set1_ps(aik);
+        for (; j + 8 <= N; j += 8) {
+          __m256 vc = _mm256_loadu_ps(ci + j);
+          __m256 vb = _mm256_loadu_ps(bk + j);
+          _mm256_storeu_ps(ci + j, _mm256_add_ps(vc, _mm256_mul_ps(va, vb)));
+        }
+#endif
+        for (; j < N; j++) ci[j] += aik * bk[j];
+      }
+    }
+  } else {
+    const double *A = (const double *)ta->data, *B = (const double *)tb->data;
+    double *C = (double *)out->data;
+    for (int i = 0; i < M; i++) {
+      for (int k = 0; k < K; k++) {
+        double aik = A[(size_t)i * (size_t)K + (size_t)k];
+        const double *bk = B + (size_t)k * (size_t)N;
+        double *ci = C + (size_t)i * (size_t)N;
+        int j = 0;
+#if defined(__AVX2__)
+        __m256d va = _mm256_set1_pd(aik);
+        for (; j + 4 <= N; j += 4) {
+          __m256d vc = _mm256_loadu_pd(ci + j);
+          __m256d vb = _mm256_loadu_pd(bk + j);
+          _mm256_storeu_pd(ci + j, _mm256_add_pd(vc, _mm256_mul_pd(va, vb)));
+        }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+        float64x2_t va = vdupq_n_f64(aik);
+        for (; j + 2 <= N; j += 2) {
+          float64x2_t vc = vld1q_f64(ci + j);
+          float64x2_t vb = vld1q_f64(bk + j);
+          vst1q_f64(ci + j, vaddq_f64(vc, vmulq_f64(va, vb)));
+        }
+#endif
+        for (; j < N; j++) ci[j] += aik * bk[j];
+      }
+    }
+  }
+  return enlng_make_tensor_val(out);
+}
+static inline EnlngVal enlng_builtin_tensor_sum(EnlngVal tv) {
+  EnlngTensor *t = enlng_need_tensor("tensor_sum", tv);
+  double acc = 0.0;
+  size_t i = 0;
+  if (t->dtype == ENLNG_TENSOR_F32) {
+    const float *d = (const float *)t->data;
+    for (; i < t->size; i++) acc += (double)d[i];
+  } else {
+    const double *d = (const double *)t->data;
+#if defined(__AVX2__)
+    __m256d va = _mm256_setzero_pd();
+    for (; i + 4 <= t->size; i += 4) va = _mm256_add_pd(va, _mm256_loadu_pd(d + i));
+    double tmp[4]; _mm256_storeu_pd(tmp, va); acc = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+#endif
+    for (; i < t->size; i++) acc += d[i];
+  }
+  return enlng_make_float(acc);
+}
+static inline EnlngVal enlng_builtin_tensor_mean(EnlngVal tv) {
+  EnlngTensor *t = enlng_need_tensor("tensor_mean", tv);
+  if (t->size == 0) enlng_throw("'tensor_mean' requires a non-empty tensor.");
+  EnlngVal s = enlng_builtin_tensor_sum(tv);
+  return enlng_make_float(s.as.f / (double)t->size);
+}
+static inline EnlngVal enlng_builtin_tensor_min(EnlngVal tv) {
+  EnlngTensor *t = enlng_need_tensor("tensor_min", tv);
+  if (t->size == 0) enlng_throw("'tensor_min' requires a non-empty tensor.");
+  double m = (t->dtype == ENLNG_TENSOR_F32) ? (double)((const float *)t->data)[0] : ((const double *)t->data)[0];
+  for (size_t i = 1; i < t->size; i++) {
+    double v = (t->dtype == ENLNG_TENSOR_F32) ? (double)((const float *)t->data)[i] : ((const double *)t->data)[i];
+    if (v < m) m = v;
+  }
+  return enlng_make_float(m);
+}
+static inline EnlngVal enlng_builtin_tensor_max(EnlngVal tv) {
+  EnlngTensor *t = enlng_need_tensor("tensor_max", tv);
+  if (t->size == 0) enlng_throw("'tensor_max' requires a non-empty tensor.");
+  double m = (t->dtype == ENLNG_TENSOR_F32) ? (double)((const float *)t->data)[0] : ((const double *)t->data)[0];
+  for (size_t i = 1; i < t->size; i++) {
+    double v = (t->dtype == ENLNG_TENSOR_F32) ? (double)((const float *)t->data)[i] : ((const double *)t->data)[i];
+    if (v > m) m = v;
+  }
+  return enlng_make_float(m);
+}
+static inline EnlngVal enlng_builtin_tensor_relu(EnlngVal tv) {
+  EnlngTensor *t = enlng_need_tensor("tensor_relu", tv);
+  EnlngTensor *out = enlng_tensor_alloc_raw(t->dtype, t->ndim, t->shape);
+  size_t i = 0;
+  if (t->dtype == ENLNG_TENSOR_F32) {
+    const float *a = (const float *)t->data; float *d = (float *)out->data;
+#if defined(__AVX2__)
+    __m256 z = _mm256_setzero_ps();
+    for (; i + 8 <= t->size; i += 8) _mm256_storeu_ps(d + i, _mm256_max_ps(_mm256_loadu_ps(a + i), z));
+#endif
+    for (; i < t->size; i++) d[i] = a[i] > 0.0f ? a[i] : 0.0f;
+  } else {
+    const double *a = (const double *)t->data; double *d = (double *)out->data;
+#if defined(__AVX2__)
+    __m256d z = _mm256_setzero_pd();
+    for (; i + 4 <= t->size; i += 4) _mm256_storeu_pd(d + i, _mm256_max_pd(_mm256_loadu_pd(a + i), z));
+#endif
+    for (; i < t->size; i++) d[i] = a[i] > 0.0 ? a[i] : 0.0;
+  }
+  return enlng_make_tensor_val(out);
+}
+static inline EnlngVal enlng_builtin_tensor_norm(EnlngVal tv) {
+  EnlngTensor *t = enlng_need_tensor("tensor_norm", tv);
+  double sq = (t->dtype == ENLNG_TENSOR_F32)
+                  ? enlng_simd_dot_f32((const float *)t->data, (const float *)t->data, t->size)
+                  : enlng_simd_dot_f64((const double *)t->data, (const double *)t->data, t->size);
+  return enlng_make_float(sqrt(sq));
+}
+static inline EnlngVal enlng_builtin_tensor_simd_backend(void) {
+#if defined(__AVX2__)
+  return enlng_make_string("avx2");
+#elif defined(__ARM_NEON)
+  return enlng_make_string("neon");
+#else
+  return enlng_make_string("scalar");
+#endif
+}
+
+#define ENLNG_M4_BUILTINS(X)                                                  \
+  X(tensor, 1) X(tensor_f32, 1) X(tensor_zeros, 1) X(tensor_ones, 1)          \
+  X(tensor_full, 2) X(tensor_arange, 3) X(tensor_linspace, 3)                 \
+  X(tensor_eye, 1) X(tensor_shape, 1) X(tensor_ndim, 1) X(tensor_size, 1)     \
+  X(tensor_dtype, 1) X(tensor_reshape, 2) X(tensor_transpose, 1)              \
+  X(tensor_get, 2) X(tensor_set, 3) X(tensor_to_list, 1)                      \
+  X(tensor_add, 2) X(tensor_sub, 2) X(tensor_mul, 2) X(tensor_div, 2)         \
+  X(tensor_scale, 2) X(tensor_dot, 2) X(tensor_matmul, 2)                     \
+  X(tensor_sum, 1) X(tensor_mean, 1) X(tensor_min, 1) X(tensor_max, 1)        \
+  X(tensor_relu, 1) X(tensor_norm, 1) X(tensor_simd_backend, 0)
+
 #define ENLNG_MORE_BUILTINS3(X)                                               \
   X(power, 2) X(test_result, 3) X(stop_program, 0) X(take_part, 3)            \
   X(pairs_of, 1) X(is_kind, 2) X(read_bytes, 1) X(write_data, 2)              \
@@ -25513,7 +27091,9 @@ static inline EnlngVal enlng_builtin_http_server_start_tls(EnlngVal srv_val,
   ENLNG_CONCURRENCY_BUILTINS(X)                                               \
   ENLNG_REACTOR_BUILTINS(X)                                                   \
   ENLNG_HTTP_WS_BUILTINS(X)                                                   \
-  ENLNG_TLS_BUILTINS(X)
+  ENLNG_TLS_BUILTINS(X)                                                       \
+  ENLNG_M1_BUILTINS(X)                                                        \
+  ENLNG_M4_BUILTINS(X)
 
 #define ENLNG_MORE_BUILTINS2(X)                                               \
   X(random_seed, 1) X(random_float, 0) X(upper, 1) X(lower, 1) X(trim, 1)     \

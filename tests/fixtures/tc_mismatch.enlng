@@ -1,0 +1,8 @@
+type enlng
+
+remember x: whole number as "not_an_int"
+
+action take_text(s: text) -> text:
+    give s
+
+remember bad as take_text(123)

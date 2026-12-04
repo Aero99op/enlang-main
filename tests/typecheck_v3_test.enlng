@@ -1,0 +1,70 @@
+type enlng
+
+contract Printable:
+    method fmt -> text
+
+interface Greeter:
+    method greet with target: text gives text
+
+class Dog follows Printable, Greeter:
+    remember name: text as "Rex"
+
+    method fmt -> text:
+        give f"Dog({self.name})"
+
+    method greet with target: text gives text:
+        give f"{self.name} greets {target}"
+
+class Puppy inherits from Dog:
+    remember age: whole number as 1
+
+class Rock:
+    remember weight: whole number as 5
+
+class Box<T>:
+    remember value as null
+
+action add_nums(a: whole number, b: int) -> int:
+    give a + b
+
+function make_banner with title: text, repeat_cnt: int as 2 gives text:
+    remember out: text as title
+    when repeat_cnt > 1:
+        out = out + "!"
+    give out
+
+action identity<T>(x: T) -> T:
+    give x
+
+function pair_first<A, B> with first: A, second as < B > giving < A >:
+    give first
+
+test "M2.1 optional types and generics":
+    remember x: whole number as 42
+    remember y: int = 8
+    freeze label: text = "score"
+    remember vals: list<int> as [1, 2, 3]
+    remember opt: any = "dynamic"
+    opt = 123
+
+    check that add_nums(x, y) is 50
+    check that make_banner("hi") is "hi!"
+    check that make_banner("ok", 1) is "ok"
+    check that identity(99) is 99
+    check that identity("abc") is "abc"
+    check that pair_first(10, "ignored") is 10
+    check that f"{label}:{vals[0]}:{opt}" is "score:1:123"
+
+test "M2.2 contracts, interfaces and runtime checks":
+    remember d as new Dog with name as "Bolt"
+    remember p as new Puppy with name as "Tiny", age as 2
+    remember r as new Rock with weight as 10
+    remember b: Box<int> as new Box < int > with value as 42
+
+    check that d is a Printable
+    check that d is a Greeter
+    check that p is a Printable
+    check that r is not a Printable
+    check that call fmt on d is "Dog(Bolt)"
+    check that call greet on d with "Asha" is "Bolt greets Asha"
+    check that b.value is 42

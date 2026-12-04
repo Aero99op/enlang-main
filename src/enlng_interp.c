@@ -124,6 +124,7 @@ static void ifail(Interp *it, int line, const char *fmt, ...) {
     return;
   it->failed = true;
   it->err_line = line;
+  snprintf(enlng_try_stack.eg_type, sizeof(enlng_try_stack.eg_type), "RuntimeError");
   enlng_trace_set_line(line);
   if (enlng_trace_stack.depth > 0)
     enlng_trace_format(enlng_last_trace, sizeof(enlng_last_trace));
@@ -534,18 +535,34 @@ static void dbg_check(Interp *it, IFrame *f, ASTNode *n) {
  * inner function kept follow them. An input left out takes its default. */
 static EnlngVal irun_func(Interp *it, ASTNode *fn, const char *name,
                           EnlngVal *args, int nargs, EnlngVal *caps, int ncap,
-                          int line) {
+                          int line, bool direct_full) {
   EnlngVal result = enlng_make_null();
   int frame_base = it->nframes;
   int own = fn->as.func_def.param_count - fn->as.func_def.hidden_count;
-  int lo = fn->as.func_def.has_defaults ? fn->as.func_def.min_count : own;
-  if (nargs < lo || nargs > own) {
-    if (lo == own)
-      ifail(it, line, "'%s' needs %d input%s but was given %d.", name, own,
-            own == 1 ? "" : "s", nargs);
+  int va = fn->as.func_def.vararg_idx;
+  int kwa = fn->as.func_def.kwarg_idx;
+  int fixed = (va >= 0 && va < own) ? va : ((kwa >= 0 && kwa < own) ? kwa : own);
+  int lo = fn->as.func_def.has_defaults ? fn->as.func_def.min_count : fixed;
+  if (lo > fixed)
+    lo = fixed;
+  if (direct_full) {
+    va = -1;
+    kwa = -1;
+    fixed = own;
+  }
+  if (va >= 0) {
+    if (nargs < lo) {
+      ifail(it, line, "'%s' needs at least %d input%s but was given %d.", name,
+            lo, lo == 1 ? "" : "s", nargs);
+      return result;
+    }
+  } else if (nargs < lo || nargs > fixed) {
+    if (lo == fixed)
+      ifail(it, line, "'%s' needs %d input%s but was given %d.", name, fixed,
+            fixed == 1 ? "" : "s", nargs);
     else
       ifail(it, line, "'%s' needs %d to %d inputs but was given %d.", name, lo,
-            own, nargs);
+            fixed, nargs);
     return result;
   }
   if (it->depth >= INTERP_MAX_DEPTH) {
@@ -565,8 +582,22 @@ static EnlngVal irun_func(Interp *it, ASTNode *fn, const char *name,
   memset(&nf, 0, sizeof(nf));
   nf.v = stackv;
   nf.cap = 16;
-  for (int p = 0; p < own; p++)
-    idefine(&nf, fn->as.func_def.params[p], p < nargs ? args[p] : enlng_make_null());
+  for (int p = 0; p < own; p++) {
+    if (p == va) {
+      EnlngList *vl = enlng_list_create();
+      for (int vi = va; vi < nargs; vi++)
+        enlng_list_push(vl, args[vi]);
+      idefine(&nf, fn->as.func_def.params[p], enlng_make_list(vl));
+    } else if (p == kwa) {
+      idefine(&nf, fn->as.func_def.params[p],
+              (p < nargs && args[p].type == ENLNG_VAL_MAP)
+                  ? args[p]
+                  : enlng_make_map(enlng_map_create()));
+    } else {
+      idefine(&nf, fn->as.func_def.params[p],
+              p < nargs ? args[p] : enlng_make_null());
+    }
+  }
   for (int c = 0; c < ncap; c++)
     idefine(&nf, fn->as.func_def.params[own + c], caps[c]);
   bool *saved_sorted = it->sorted;
@@ -652,7 +683,7 @@ static EnlngVal icall_value(Interp *it, EnlngFunc *h, EnlngVal *args, int argc,
     ifail(it, line, "I don't know a function called '%s'.", h->shown);
     return enlng_make_null();
   }
-  return irun_func(it, fn, h->shown, args, argc, h->caps, h->ncap, line);
+  return irun_func(it, fn, h->shown, args, argc, h->caps, h->ncap, line, false);
 }
 
 static EnlngVal icall(Interp *it, IFrame *f, ASTNode *n) {
@@ -704,7 +735,13 @@ static EnlngVal icall(Interp *it, IFrame *f, ASTNode *n) {
     } else if (held) {
       result = icall_value(it, held, args, argc, n->line);
     } else if (fn) {
-      result = irun_func(it, fn, name, args, argc, NULL, 0, n->line);
+      if (n->as.call_expr.direct_full_args && argc >= fn->as.func_def.param_count) {
+        int own = fn->as.func_def.param_count - fn->as.func_def.hidden_count;
+        result = irun_func(it, fn, name, args, own, args + own,
+                           fn->as.func_def.hidden_count, n->line, true);
+      } else {
+        result = irun_func(it, fn, name, args, argc, NULL, 0, n->line, true);
+      }
     } else {
       int need = enlng_builtin_arity(name);
       if (need < 0) {
@@ -904,7 +941,7 @@ static EnlngVal ieval(Interp *it, IFrame *f, ASTNode *n) {
     if (n->as.unary_expr.op == ENLNG_TOKEN_NOT)
       return enlng_make_bool(!enlng_is_truthy(v));
     if (n->as.unary_expr.op == ENLNG_TOKEN_SUB)
-      return enlng_val_sub(enlng_make_int(0), v);
+      return enlng_val_neg(v);
     return enlng_make_null();
   }
 
@@ -1119,6 +1156,10 @@ static int iexec(Interp *it, IFrame *f, ASTNode *n) {
 
   case AST_FAIL: {
     EnlngVal m = ieval(it, f, n->as.fail_stmt.message);
+    if (m.type == ENLNG_VAL_MAP && m.as.m && m.as.m->is_instance) {
+      enlng_throw_val(m);
+      return EX_OK;
+    }
     char buf[64];
     ifail(it, n->line, "%s", enlng_val_to_str_buf(m, buf, sizeof(buf)));
     return EX_OK;
@@ -1212,14 +1253,15 @@ static int iexec(Interp *it, IFrame *f, ASTNode *n) {
     EnlngVal coll = enlng_each_source(
         n->as.for_each.list_expr ? ieval(it, f, n->as.for_each.list_expr)
                                  : iget(it, f, n->as.for_each.list_name, n->line));
-    int64_t cnt = enlng_count_of(coll);
     int out = EX_OK;
     int base = it->ntmp;
     iroot(it, coll); /* the loop walks it, whoever else holds it */
-    for (int64_t i = 0; i < cnt && !it->failed; i++) {
+    int64_t i = 0;
+    EnlngVal item = enlng_make_null();
+    while (!it->failed && enlng_iter_next(coll, &i, &item)) {
       int saved = f->scope;
       f->scope = f->n;
-      idefine(f, n->as.for_each.item_name, enlng_list_get(coll, i));
+      idefine(f, n->as.for_each.item_name, item);
       int code = EX_OK;
       for (int b = 0; b < n->as.for_each.body_count && !it->failed; b++) {
         code = iexec(it, f, n->as.for_each.body[b]);
@@ -1393,8 +1435,9 @@ static int iexec(Interp *it, IFrame *f, ASTNode *n) {
 /* ------------------------------------------------------------------ run */
 
 static void interp_report(Interp *it) {
+  const char *banner = enlng_try_stack.eg_type[0] ? enlng_try_stack.eg_type : "RuntimeError";
   fflush(stdout);
-  fprintf(stderr, "\n-- Enlang RuntimeError --------------------------------------------------\n");
+  fprintf(stderr, "\n-- Enlang %s --------------------------------------------------\n", banner);
   fprintf(stderr, "Location: %s:%d\n\n", it->file, it->err_line > 0 ? it->err_line : 1);
   if (it->source && it->err_line > 0) {
     const char *p = it->source;
@@ -1552,7 +1595,11 @@ static int interp_main(InterpJob *job) {
         break;
     }
   } else {
+    char tsave[64];
+    snprintf(tsave, sizeof(tsave), "%s",
+             enlng_try_stack.eg_type[0] ? enlng_try_stack.eg_type : "RuntimeError");
     ifail(&it, it.line, "%s", enlng_try_stack.eg_msg);
+    snprintf(enlng_try_stack.eg_type, sizeof(enlng_try_stack.eg_type), "%s", tsave);
   }
   enlng_try_stack.eg_depth = 0;
   if (top.defer_n > 0) {

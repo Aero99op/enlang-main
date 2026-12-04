@@ -1,0 +1,6 @@
+type enlng
+
+action same<T>(a: T, b: T) -> T:
+    give a
+
+remember bad as same(1, "mismatch")

@@ -128,11 +128,21 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="/tmp/asan-stage/bin:$PATH"
-          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng tests/ffi_v2_test.enlng tests/crypto_v2_test.enlng tests/compress_formats_test.enlng tests/os_pkg_test.enlng tests/concurrency_test.enlng tests/async_reactor_test.enlng tests/http_ws_test.enlng tests/tls_test.enlng; do
+          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng tests/ffi_v2_test.enlng tests/crypto_v2_test.enlng tests/compress_formats_test.enlng tests/os_pkg_test.enlng tests/concurrency_test.enlng tests/async_reactor_test.enlng tests/http_ws_test.enlng tests/tls_test.enlng tests/ergonomics_v3_test.enlng tests/typecheck_v3_test.enlng tests/tensor_simd_test.enlng; do
             echo "=== ASan VM: $t ==="
             /tmp/asan-stage/bin/enlng test "$t"
             echo "=== ASan --native: $t ==="
             /tmp/asan-stage/bin/enlng run --native "$t"
+          done
+          /tmp/asan-stage/bin/enlng check tests/typecheck_v3_test.enlng
+          for neg in tests/fixtures/tc_mismatch.enlng tests/fixtures/tc_contract_missing.enlng tests/fixtures/tc_arity.enlng tests/fixtures/tc_generic_mismatch.enlng; do
+            if /tmp/asan-stage/bin/enlng check "$neg"; then
+              echo "Expected enlng check failure on $neg"
+              exit 1
+            fi
+          done
+          for f in tests/ergonomics_v3_test.enlng tests/typecheck_v3_test.enlng tests/tensor_simd_test.enlng; do
+            /tmp/asan-stage/bin/enlng fmt --check "$f"
           done
           FMT_DIR="$(mktemp -d)"
           trap 'rm -rf "$FMT_DIR"' EXIT
@@ -307,11 +317,18 @@ jobs:
           export ENLNG_BIN="$PAR/bin/enlng"
           export PATH="$PAR/bin:$PATH"
           python3 tests/test_interp_parity.py "$PAR/bin/enlng"
-          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng tests/ffi_v2_test.enlng tests/crypto_v2_test.enlng tests/compress_formats_test.enlng tests/os_pkg_test.enlng tests/concurrency_test.enlng tests/async_reactor_test.enlng tests/http_ws_test.enlng tests/tls_test.enlng; do
+          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng tests/ffi_v2_test.enlng tests/crypto_v2_test.enlng tests/compress_formats_test.enlng tests/os_pkg_test.enlng tests/concurrency_test.enlng tests/async_reactor_test.enlng tests/http_ws_test.enlng tests/tls_test.enlng tests/ergonomics_v3_test.enlng tests/typecheck_v3_test.enlng tests/tensor_simd_test.enlng; do
             echo "=== 2026.2 VM: $t ==="
             "$PAR/bin/enlng" test "$t"
             echo "=== 2026.2 --native: $t ==="
             "$PAR/bin/enlng" run --native "$t"
+          done
+          "$PAR/bin/enlng" check tests/typecheck_v3_test.enlng
+          for neg in tests/fixtures/tc_mismatch.enlng tests/fixtures/tc_contract_missing.enlng tests/fixtures/tc_arity.enlng tests/fixtures/tc_generic_mismatch.enlng; do
+            ! "$PAR/bin/enlng" check "$neg"
+          done
+          for f in tests/ergonomics_v3_test.enlng tests/typecheck_v3_test.enlng tests/tensor_simd_test.enlng; do
+            "$PAR/bin/enlng" fmt --check "$f"
           done
           FMT_DIR="$(mktemp -d)"
           printf 'type enlng\nremember   x   as   1+2\nwhen x==3:\n  show x\n' > "$FMT_DIR/messy.enlng"
@@ -576,11 +593,18 @@ jobs:
           export ENLNG_BIN="$PAR/bin/enlng"
           export PATH="$PAR/bin:$PATH"
           python3 tests/test_interp_parity.py "$PAR/bin/enlng"
-          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng tests/ffi_v2_test.enlng tests/crypto_v2_test.enlng tests/compress_formats_test.enlng tests/os_pkg_test.enlng tests/concurrency_test.enlng tests/async_reactor_test.enlng tests/http_ws_test.enlng tests/tls_test.enlng; do
+          for t in tests/bytes_test.enlng tests/crypto_test.enlng tests/process_test.enlng tests/net_upgrade_test.enlng tests/ergonomics_test.enlng tests/unboxed_overflow_test.enlng tests/ffi_v2_test.enlng tests/crypto_v2_test.enlng tests/compress_formats_test.enlng tests/os_pkg_test.enlng tests/concurrency_test.enlng tests/async_reactor_test.enlng tests/http_ws_test.enlng tests/tls_test.enlng tests/ergonomics_v3_test.enlng tests/typecheck_v3_test.enlng tests/tensor_simd_test.enlng; do
             echo "=== 2026.2 VM: $t ==="
             "$PAR/bin/enlng" test "$t"
             echo "=== 2026.2 --native: $t ==="
             "$PAR/bin/enlng" run --native "$t"
+          done
+          "$PAR/bin/enlng" check tests/typecheck_v3_test.enlng
+          for neg in tests/fixtures/tc_mismatch.enlng tests/fixtures/tc_contract_missing.enlng tests/fixtures/tc_arity.enlng tests/fixtures/tc_generic_mismatch.enlng; do
+            ! "$PAR/bin/enlng" check "$neg"
+          done
+          for f in tests/ergonomics_v3_test.enlng tests/typecheck_v3_test.enlng tests/tensor_simd_test.enlng; do
+            "$PAR/bin/enlng" fmt --check "$f"
           done
           FMT_DIR="$(mktemp -d)"
           printf 'type enlng\nremember   x   as   1+2\nwhen x==3:\n  show x\n' > "$FMT_DIR/messy.enlng"
@@ -737,7 +761,10 @@ jobs:
             'tests/concurrency_test.enlng',
             'tests/async_reactor_test.enlng',
             'tests/http_ws_test.enlng',
-            'tests/tls_test.enlng'
+            'tests/tls_test.enlng',
+            'tests/ergonomics_v3_test.enlng',
+            'tests/typecheck_v3_test.enlng',
+            'tests/tensor_simd_test.enlng'
           )
           foreach ($t in $suites) {
             Write-Host "=== Windows VM: $t ==="
@@ -746,6 +773,16 @@ jobs:
             Write-Host "=== Windows --native: $t ==="
             & $enlng run --native $t
             if ($LASTEXITCODE -ne 0) { throw "Windows --native suite failed: $t (exit $LASTEXITCODE)" }
+          }
+          & $enlng check tests/typecheck_v3_test.enlng
+          if ($LASTEXITCODE -ne 0) { throw "Windows enlng check failed (exit $LASTEXITCODE)" }
+          foreach ($neg in @('tests/fixtures/tc_mismatch.enlng','tests/fixtures/tc_contract_missing.enlng','tests/fixtures/tc_arity.enlng','tests/fixtures/tc_generic_mismatch.enlng')) {
+            & $enlng check $neg
+            if ($LASTEXITCODE -eq 0) { throw "Expected enlng check failure on $neg" }
+          }
+          foreach ($f in @('tests/ergonomics_v3_test.enlng','tests/typecheck_v3_test.enlng','tests/tensor_simd_test.enlng')) {
+            & $enlng fmt --check $f
+            if ($LASTEXITCODE -ne 0) { throw "Windows enlng fmt --check failed on $f (exit $LASTEXITCODE)" }
           }
 
   build-posix-installer:

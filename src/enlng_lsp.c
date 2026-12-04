@@ -358,7 +358,8 @@ static int lsp_defs(const char *text, LspDef *out, int max) {
     }
     static const struct { const char *w; int kind; } heads[] = {
         {"function", 12}, {"define", 12}, {"action", 12}, {"method", 6},
-        {"blueprint", 5}, {"class", 5}, {"remember", 13}, {"freeze", 14}};
+        {"blueprint", 5}, {"class", 5}, {"contract", 11}, {"interface", 11},
+        {"remember", 13}, {"freeze", 14}};
     for (size_t h = 0; h < sizeof(heads) / sizeof(heads[0]); h++) {
       if (is_async && heads[h].kind != 12) continue;
       size_t wl = strlen(heads[h].w);
@@ -470,6 +471,50 @@ static const struct { const char *word; const char *doc; } LSP_DOCS[] = {
     {"reactor_remove", "`reactor_remove(reactor, conn)`\nUnregisters `conn` from `reactor`."},
     {"reactor_wait", "`reactor_wait(reactor, timeout_ms)`\nWaits up to `timeout_ms` ms and returns a list of `{\"conn\", \"readable\", \"writable\", \"closed\"}` event maps."},
     {"reactor_close", "`reactor_close(reactor)`\nCloses a reactor handle and releases its OS resources."},
+    /* Wave 3 Ergonomics, Contracts/Generics & SIMD Tensors */
+    {"contract", "`contract Name:`\nDeclares an interface/protocol contract listing required method signatures that classes can adopt with `follows` / `implements`."},
+    {"interface", "`interface Name:`\nCompact synonym for `contract Name:`."},
+    {"follows", "`class C follows ContractName:`\nDeclares that `C` implements `ContractName`, checked statically by `enlng check` and at runtime with `is a`."},
+    {"implements", "`class C implements InterfaceName:`\nCompact synonym for `follows`."},
+    {"yield", "`yield value`\nSuspends execution of a generator function and produces `value` for the next `next(g)` call."},
+    {"produce", "`produce value`\nPlain-English synonym for `yield value` inside a generator function."},
+    {"where", "`when expr is:` / `case when ... where guard:`\nAttaches a guard condition to a structural pattern match arm, or filters a comprehension."},
+    {"gives", "`action f(x: T) gives R:`\nPlain-English return type annotation in function signatures."},
+    {"giving", "`function f with x as <T> giving <R>:`\nAlternate Plain-English return type annotation in function signatures."},
+    {"next", "`next(generator)`\nAdvances a generator to its next `yield`/`produce` value, returning `null` when exhausted."},
+    {"gen_done", "`gen_done(generator)`\nReturns `true` if the generator has finished running."},
+    {"error_type", "`error_type(err)`\nReturns the runtime or custom error type name (e.g. `\"ValueError\"`) caught by `on error`."},
+    {"tensor", "`tensor(nested_list)`\nCreates a 32-byte-aligned contiguous `f64` N-dimensional tensor from nested numbers."},
+    {"tensor_f32", "`tensor_f32(nested_list)`\nCreates a 32-byte-aligned contiguous `f32` N-dimensional tensor from nested numbers."},
+    {"tensor_zeros", "`tensor_zeros(shape)`\nCreates a zero-initialized `f64` tensor of the given shape list."},
+    {"tensor_ones", "`tensor_ones(shape)`\nCreates an `f64` tensor filled with `1.0`."},
+    {"tensor_full", "`tensor_full(shape, value)`\nCreates an `f64` tensor filled with `value`."},
+    {"tensor_arange", "`tensor_arange(start, stop, step)`\nCreates a 1D `f64` tensor with evenly spaced values from `start` up to `< stop`."},
+    {"tensor_linspace", "`tensor_linspace(start, stop, count)`\nCreates a 1D `f64` tensor with `count` evenly spaced points from `start` to `stop`."},
+    {"tensor_eye", "`tensor_eye(n)`\nCreates an `n x n` `f64` identity matrix tensor."},
+    {"tensor_shape", "`tensor_shape(t)`\nReturns the list of axis sizes of tensor `t`."},
+    {"tensor_ndim", "`tensor_ndim(t)`\nReturns the number of dimensions (rank) of tensor `t`."},
+    {"tensor_size", "`tensor_size(t)`\nReturns the total element count of tensor `t`."},
+    {"tensor_dtype", "`tensor_dtype(t)`\nReturns `\"f64\"` or `\"f32\"`."},
+    {"tensor_reshape", "`tensor_reshape(t, new_shape)`\nReturns a new tensor with `new_shape` (supports a single `-1` inferred dimension)."},
+    {"tensor_transpose", "`tensor_transpose(t)`\nTransposes a 2D matrix or reverses the axes of an N-D tensor."},
+    {"tensor_get", "`tensor_get(t, index_or_coords)`\nReads a scalar element by flat index or `[i, j, ...]` coordinates."},
+    {"tensor_set", "`tensor_set(t, index_or_coords, value)`\nWrites a scalar element in a non-frozen tensor."},
+    {"tensor_to_list", "`tensor_to_list(t)`\nConverts a tensor back into nested Enlang lists."},
+    {"tensor_add", "`tensor_add(a, b)`\nElementwise SIMD addition (`tensor + tensor` or `tensor + scalar`)."},
+    {"tensor_sub", "`tensor_sub(a, b)`\nElementwise SIMD subtraction."},
+    {"tensor_mul", "`tensor_mul(a, b)`\nElementwise SIMD multiplication."},
+    {"tensor_div", "`tensor_div(a, b)`\nElementwise SIMD division (rejects division by zero)."},
+    {"tensor_scale", "`tensor_scale(t, scalar)`\nMultiplies all tensor elements by `scalar` using SIMD kernels."},
+    {"tensor_dot", "`tensor_dot(a, b)`\nComputes the dot product of two 1D tensors of matching size using SIMD FMA/multiply-add."},
+    {"tensor_matmul", "`tensor_matmul(a, b)`\nMatrix multiplication supporting 1D@1D, 2D@1D, and 2D@2D tensors via SIMD kernels."},
+    {"tensor_sum", "`tensor_sum(t)`\nSums all elements of tensor `t`."},
+    {"tensor_mean", "`tensor_mean(t)`\nComputes the arithmetic mean of all elements of tensor `t`."},
+    {"tensor_min", "`tensor_min(t)`\nReturns the minimum element of tensor `t`."},
+    {"tensor_max", "`tensor_max(t)`\nReturns the maximum element of tensor `t`."},
+    {"tensor_relu", "`tensor_relu(t)`\nApplies elementwise ReLU (`max(0, x)`) using SIMD kernels."},
+    {"tensor_norm", "`tensor_norm(t)`\nComputes the Euclidean L2 norm of tensor `t`."},
+    {"tensor_simd_backend", "`tensor_simd_backend()`\nReturns the compiled SIMD backend (`\"avx2\"`, `\"neon\"`, or `\"scalar\"`)."},
 };
 
 /* A few built-in functions, to offer when finishing a word. */
@@ -512,17 +557,27 @@ static const char *LSP_BUILTINS[] = {
     "parse_multipart", "http_sse_format",
     "ws_upgrade", "ws_connect", "ws_send_text", "ws_send_bytes", "ws_recv", "ws_ping", "ws_close",
     "tls_available", "tls_info", "tls_connect", "tls_listen", "tls_server_port",
-    "tls_accept", "tls_send", "tls_recv", "tls_close", "tls_peer_info"};
+    "tls_accept", "tls_send", "tls_recv", "tls_close", "tls_peer_info",
+    /* Wave 3 Ergonomics & Tensor SIMD builtins */
+    "next", "gen_done", "error_type",
+    "tensor", "tensor_f32", "tensor_zeros", "tensor_ones", "tensor_full",
+    "tensor_arange", "tensor_linspace", "tensor_eye", "tensor_shape",
+    "tensor_ndim", "tensor_size", "tensor_dtype", "tensor_reshape",
+    "tensor_transpose", "tensor_get", "tensor_set", "tensor_to_list",
+    "tensor_add", "tensor_sub", "tensor_mul", "tensor_div", "tensor_scale",
+    "tensor_dot", "tensor_matmul", "tensor_sum", "tensor_mean", "tensor_min",
+    "tensor_max", "tensor_relu", "tensor_norm", "tensor_simd_backend"};
 
 static const char *LSP_KEYWORDS[] = {
     "remember", "freeze", "show", "display", "when", "otherwise", "for each", "for", "repeat",
     "function", "from", "give", "check that", "test", "try", "on error as", "fail", "use", "stop the program",
-    "run together:", "ask", "swap", "sort", "serve", "blueprint", "class", "method", "global",
-    "defer", "always do:", "async", "await", "wait for",
+    "run together:", "ask", "swap", "sort", "serve", "blueprint", "class", "contract", "interface",
+    "follows", "implements", "method", "global", "defer", "always do:", "async", "await", "wait for",
+    "yield", "produce", "where", "gives", "giving",
     "is a number", "is a whole number", "is a small number", "is a small float",
     "is an unsigned whole number", "is a boolean", "is a bytes",
-    "is a text", "is a list", "is a map", "is a pointer",
-    "small float", "unsigned whole number", "boolean", "bytes",
+    "is a text", "is a list", "is a map", "is a pointer", "is a generator", "is a tensor",
+    "small float", "unsigned whole number", "boolean", "bytes", "generator", "tensor",
     "f32", "u64", "bool", "i64", "i32", "f64", "cstr", "ptr",
     "is in", "contains", "every", "true",
     "false", "null", "and", "or", "not", "plus", "minus", "times", "divided by", "type enlng"};
@@ -595,7 +650,36 @@ static void lsp_diagnose(LspDoc *d) {
     lb_add(&b, "}},\"severity\":1,\"source\":\"enlng\",\"message\":");
     lb_quote(&b, ps.error_msg);
     lb_add(&b, "}");
+  } else {
+    EnlngCheckDiag *diags = NULL;
+    int ndiags = 0;
+    enlng_check_program(prog, &diags, &ndiags);
+    for (int i = 0; i < ndiags; i++) {
+      int line = diags[i].line > 0 ? diags[i].line - 1 : 0, len = 0;
+      const char *l = lsp_line(d->text, line, &len);
+      int s = 0;
+      while (s < len && (l[s] == ' ' || l[s] == '\t')) s++;
+      if (i > 0) lb_add(&b, ",");
+      lb_add(&b, "{\"range\":{\"start\":{\"line\":");
+      lb_int(&b, line);
+      lb_add(&b, ",\"character\":");
+      lb_int(&b, lsp_byte_to_col(l, s));
+      lb_add(&b, "},\"end\":{\"line\":");
+      lb_int(&b, line);
+      lb_add(&b, ",\"character\":");
+      lb_int(&b, lsp_byte_to_col(l, len));
+      lb_add(&b, "}},\"severity\":");
+      lb_int(&b, diags[i].severity);
+      lb_add(&b, ",\"code\":");
+      lb_quote(&b, diags[i].code);
+      lb_add(&b, ",\"source\":\"enlng\",\"message\":");
+      lb_quote(&b, diags[i].message);
+      lb_add(&b, "}");
+    }
+    free(diags);
+    ast_free(prog);
   }
+  lexer_free(&lx);
   lb_add(&b, "]}}");
   lsp_send(b.s);
   free(b.s);

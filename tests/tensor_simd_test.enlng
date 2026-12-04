@@ -1,0 +1,199 @@
+type enlng
+# Enlng Wave 3 M4: Contiguous 32B-Aligned Tensor & Portable SIMD Verification Suite
+
+action approx_eq(a, b, tol):
+    remember diff as a - b
+    when diff < 0.0:
+        change diff to -diff
+    give diff <= tol
+
+test "Tensor creation, metadata, equality, and freeze":
+    remember vec1 as tensor([1.0, 2.0, 3.0, 4.0])
+    check that type_of(vec1) is "tensor"
+    check that vec1 is a tensor
+    check that tensor_dtype(vec1) is "f64"
+    check that tensor_ndim(vec1) is 1
+    check that tensor_size(vec1) is 4
+    check that count of vec1 is 4
+    check that tensor_shape(vec1) is [4]
+    check that tensor_to_list(vec1) is [1.0, 2.0, 3.0, 4.0]
+
+    remember vec_same as tensor([1, 2, 3, 4])
+    check that vec1 is vec_same
+
+    remember mat2d as tensor([[1, 2, 3], [4, 5, 6]])
+    check that tensor_ndim(mat2d) is 2
+    check that tensor_shape(mat2d) is [2, 3]
+    check that tensor_size(mat2d) is 6
+    check that tensor_get(mat2d, [1, 2]) is 6.0
+    check that tensor_get(mat2d, 4) is 5.0
+
+    remember tf as tensor_f32([1.5, 2.5, 3.5])
+    check that tensor_dtype(tf) is "f32"
+    check that tensor_size(tf) is 3
+    check that approx_eq(tensor_get(tf, 1), 2.5, 0.0001) is true
+
+    remember tz as tensor_zeros([2, 3])
+    check that tensor_shape(tz) is [2, 3]
+    check that tensor_sum(tz) is 0.0
+
+    remember to_arr as tensor_ones([2, 2])
+    check that tensor_sum(to_arr) is 4.0
+
+    remember tfull as tensor_full([3, 2], 7.0)
+    check that tensor_sum(tfull) is 42.0
+
+    remember trng as tensor_arange(0.0, 5.0, 1.0)
+    check that tensor_to_list(trng) is [0.0, 1.0, 2.0, 3.0, 4.0]
+
+    remember tlin as tensor_linspace(0.0, 1.0, 5)
+    check that tensor_size(tlin) is 5
+    check that approx_eq(tensor_get(tlin, 2), 0.5, 0.000001) is true
+    check that approx_eq(tensor_get(tlin, 4), 1.0, 0.000001) is true
+
+    remember teye as tensor_eye(3)
+    check that tensor_shape(teye) is [3, 3]
+    check that tensor_sum(teye) is 3.0
+    check that tensor_get(teye, [1, 1]) is 1.0
+    check that tensor_get(teye, [0, 2]) is 0.0
+
+    tensor_set(vec1, 2, 9.0)
+    check that tensor_get(vec1, 2) is 9.0
+
+    freeze vec_frozen as vec1
+    remember froze_ok as false
+    try:
+        tensor_set(vec_frozen, 0, 99.0)
+    on error as err:
+        change froze_ok to true
+    check that froze_ok is true
+
+test "Tensor reshape, transpose, and indexing":
+    remember base as tensor_arange(1.0, 7.0, 1.0)
+    remember r23 as tensor_reshape(base, [2, 3])
+    check that tensor_shape(r23) is [2, 3]
+    check that tensor_get(r23, [0, 2]) is 3.0
+    check that tensor_get(r23, [1, 0]) is 4.0
+
+    remember r_infer as tensor_reshape(base, [3, -1])
+    check that tensor_shape(r_infer) is [3, 2]
+    check that tensor_get(r_infer, [2, 1]) is 6.0
+
+    remember r_tr as tensor_transpose(r23)
+    check that tensor_shape(r_tr) is [3, 2]
+    check that tensor_get(r_tr, [0, 1]) is 4.0
+    check that tensor_get(r_tr, [2, 0]) is 3.0
+    check that tensor_get(r_tr, [2, 1]) is 6.0
+
+    remember t3d as tensor_reshape(tensor_arange(0.0, 8.0, 1.0), [2, 2, 2])
+    remember t3d_tr as tensor_transpose(t3d)
+    check that tensor_shape(t3d_tr) is [2, 2, 2]
+    check that tensor_get(t3d_tr, [1, 0, 0]) is 1.0
+
+test "SIMD elementwise arithmetic, operator overloads, and reductions (f64 and f32)":
+    remember a as tensor_arange(1.0, 18.0, 1.0)
+    remember b as tensor_full([17], 2.0)
+
+    remember added as a + b
+    remember subbed as a - b
+    remember mulled as a * b
+    remember divved as mulled / b
+    remember scaled as tensor_scale(a, 3.0)
+    remember negated as -b
+
+    check that tensor_size(added) is 17
+    check that approx_eq(tensor_get(added, 0), 3.0, 0.000001) is true
+    check that approx_eq(tensor_get(added, 16), 19.0, 0.000001) is true
+    check that approx_eq(tensor_get(subbed, 16), 15.0, 0.000001) is true
+    check that approx_eq(tensor_get(divved, 16), 17.0, 0.000001) is true
+    check that approx_eq(tensor_get(scaled, 16), 51.0, 0.000001) is true
+    check that approx_eq(tensor_get(negated, 0), -2.0, 0.000001) is true
+
+    remember c_add as tensor_add(a, 10.0)
+    remember c_sub as tensor_sub(20.0, a)
+    remember c_mul as 2.0 * a
+    remember c_div as a / 2.0
+    check that approx_eq(tensor_get(c_add, 5), 16.0, 0.000001) is true
+    check that approx_eq(tensor_get(c_sub, 0), 19.0, 0.000001) is true
+    check that approx_eq(tensor_get(c_mul, 16), 34.0, 0.000001) is true
+    check that approx_eq(tensor_get(c_div, 3), 2.0, 0.000001) is true
+
+    # Sum 1..17 = 17*18/2 = 153
+    check that approx_eq(tensor_sum(a), 153.0, 0.000001) is true
+    check that approx_eq(tensor_mean(a), 9.0, 0.000001) is true
+    check that approx_eq(tensor_min(a), 1.0, 0.000001) is true
+    check that approx_eq(tensor_max(a), 17.0, 0.000001) is true
+
+    remember signed_t as tensor([-3.0, 0.0, 4.0, -1.5, 2.5, -0.1, 6.0, -8.0, 5.0])
+    remember rel as tensor_relu(signed_t)
+    check that tensor_get(rel, 0) is 0.0
+    check that tensor_get(rel, 2) is 4.0
+    check that tensor_get(rel, 6) is 6.0
+    check that tensor_get(rel, 7) is 0.0
+
+    remember nvec as tensor([3.0, 4.0])
+    check that approx_eq(tensor_norm(nvec), 5.0, 0.000001) is true
+
+    # f32 path (>8 elements to cover SIMD AVX2/NEON + tail loops)
+    remember f1 as tensor_f32([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0])
+    remember f2 as tensor_f32([-2.0, 1.0, -1.0, 2.0, -3.0, 4.0, 1.0, -2.0, 3.0, -4.0, 5.0])
+    remember f_sum as f1 + f2
+    check that tensor_dtype(f_sum) is "f32"
+    check that approx_eq(tensor_get(f_sum, 0), -1.0, 0.0001) is true
+    check that approx_eq(tensor_get(f_sum, 10), 16.0, 0.0001) is true
+    check that approx_eq(tensor_dot(f1, f2), 47.0, 0.001) is true
+    check that approx_eq(tensor_sum(f1), 66.0, 0.001) is true
+    check that approx_eq(tensor_min(f2), -4.0, 0.001) is true
+    check that approx_eq(tensor_max(f2), 5.0, 0.001) is true
+    remember f_rel as tensor_relu(f2)
+    check that approx_eq(tensor_get(f_rel, 0), 0.0, 0.0001) is true
+    check that approx_eq(tensor_get(f_rel, 10), 5.0, 0.0001) is true
+
+test "Tensor dot, matmul (1D@1D, 2D@1D, non-square 2D@2D), backend, and error safety":
+    remember v1 as tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
+    remember v2 as tensor([9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0])
+    # 1*9 + 2*8 + 3*7 + 4*6 + 5*5 + 6*4 + 7*3 + 8*2 + 9*1 = 165
+    check that approx_eq(tensor_dot(v1, v2), 165.0, 0.000001) is true
+    check that approx_eq(tensor_matmul(v1, v2), 165.0, 0.000001) is true
+
+    remember matA as tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    remember vec_x as tensor([10.0, 20.0, 30.0])
+    remember mv as tensor_matmul(matA, vec_x)
+    check that tensor_shape(mv) is [2]
+    check that approx_eq(tensor_get(mv, 0), 140.0, 0.000001) is true
+    check that approx_eq(tensor_get(mv, 1), 320.0, 0.000001) is true
+
+    remember matB as tensor([[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]])
+    remember mm as tensor_matmul(matA, matB)
+    check that tensor_shape(mm) is [2, 2]
+    check that approx_eq(tensor_get(mm, [0, 0]), 58.0, 0.000001) is true
+    check that approx_eq(tensor_get(mm, [0, 1]), 64.0, 0.000001) is true
+    check that approx_eq(tensor_get(mm, [1, 0]), 139.0, 0.000001) is true
+    check that approx_eq(tensor_get(mm, [1, 1]), 154.0, 0.000001) is true
+
+    remember mfA as tensor_f32([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    remember mfB as tensor_f32([[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]])
+    remember mmf as tensor_matmul(mfA, mfB)
+    check that tensor_dtype(mmf) is "f32"
+    check that tensor_shape(mmf) is [2, 2]
+    check that approx_eq(tensor_get(mmf, [0, 0]), 58.0, 0.001) is true
+    check that approx_eq(tensor_get(mmf, [1, 1]), 154.0, 0.001) is true
+
+    remember backend_name as tensor_simd_backend()
+    check that (backend_name is "avx2") or (backend_name is "neon") or (backend_name is "scalar")
+
+    remember mismatch_err as false
+    try:
+        remember bad as tensor([1.0, 2.0]) + tensor([1.0, 2.0, 3.0])
+    on error as e1:
+        change mismatch_err to true
+    check that mismatch_err is true
+
+    remember divzero_err as false
+    try:
+        remember bad2 as tensor([1.0, 2.0]) / 0.0
+    on error as e2:
+        change divzero_err to true
+    check that divzero_err is true
+
+    show "simd_backend=" + backend_name
